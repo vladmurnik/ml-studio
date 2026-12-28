@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -38,6 +38,220 @@ import {
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
+const ICON_PATHS: Record<string, ReactNode> = {
+  play: <polygon points="8 5 19 12 8 19 8 5" fill="currentColor" stroke="none" />,
+  save: (
+    <>
+      <path d="M5 3h11l3 3v15H5z" />
+      <path d="M8 3v6h8V3" />
+      <rect x="8" y="14" width="8" height="7" rx="0.5" />
+    </>
+  ),
+  history: (
+    <>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
+    </>
+  ),
+  code: (
+    <>
+      <path d="m8 8-4 4 4 4" />
+      <path d="m16 8 4 4-4 4" />
+      <path d="m13.5 5-3 14" />
+    </>
+  ),
+  braces: (
+    <>
+      <path d="M8 4H6a2 2 0 0 0-2 2v3a2 2 0 0 1-2 2 2 2 0 0 1 2 2v3a2 2 0 0 0 2 2h2" />
+      <path d="M16 4h2a2 2 0 0 1 2 2v3a2 2 0 0 0 2 2 2 2 0 0 0-2 2v3a2 2 0 0 1-2 2h-2" />
+    </>
+  ),
+  database: (
+    <>
+      <ellipse cx="12" cy="5" rx="8" ry="3" />
+      <path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" />
+      <path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  upload: (
+    <>
+      <path d="M12 16V4" />
+      <path d="m7 9 5-5 5 5" />
+      <path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" />
+    </>
+  ),
+  arrowRight: (
+    <>
+      <path d="M5 12h14" />
+      <path d="m13 6 6 6-6 6" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 7h16" />
+      <path d="M9 7V4h6v3" />
+      <path d="m6 7 1 13h10l1-13" />
+      <path d="M10 11v5M14 11v5" />
+    </>
+  ),
+  pencil: (
+    <>
+      <path d="M4 20h4l11-11-4-4L4 16v4z" />
+      <path d="m13.5 6.5 4 4" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </>
+  ),
+  refresh: (
+    <>
+      <path d="M20 7v5h-5" />
+      <path d="M4 17v-5h5" />
+      <path d="M6.1 8.2A7 7 0 0 1 18.8 10M17.9 15.8A7 7 0 0 1 5.2 14" />
+    </>
+  ),
+  sliders: (
+    <>
+      <path d="M4 7h10M18 7h2M4 17h2M10 17h10" />
+      <circle cx="16" cy="7" r="2" />
+      <circle cx="8" cy="17" r="2" />
+    </>
+  ),
+  merge: (
+    <>
+      <circle cx="6" cy="6" r="2.2" />
+      <circle cx="6" cy="18" r="2.2" />
+      <circle cx="18" cy="12" r="2.2" />
+      <path d="M8 7.5c5 0 5 4 8 4" />
+      <path d="M8 16.5c5 0 5-4 8-4" />
+    </>
+  ),
+  cpu: (
+    <>
+      <rect x="6" y="6" width="12" height="12" rx="2" />
+      <rect x="9.5" y="9.5" width="5" height="5" rx="0.5" />
+      <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+    </>
+  ),
+  flag: (
+    <>
+      <path d="M5 21V4" />
+      <path d="M5 4h11l-2 4 2 4H5" />
+    </>
+  ),
+  chart: (
+    <>
+      <rect x="4" y="10" width="4" height="10" rx="1" />
+      <rect x="10" y="4" width="4" height="16" rx="1" />
+      <rect x="16" y="13" width="4" height="7" rx="1" />
+    </>
+  ),
+  workflow: (
+    <>
+      <rect x="3" y="3" width="6" height="6" rx="1.5" />
+      <rect x="15" y="3" width="6" height="6" rx="1.5" />
+      <rect x="9" y="15" width="6" height="6" rx="1.5" />
+      <path d="M6 9v2a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9" />
+      <path d="M12 13v2" />
+    </>
+  ),
+  check: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m8 12 2.5 2.5L16 9" />
+    </>
+  ),
+  alert: (
+    <>
+      <path d="M12 3 2.5 20h19L12 3z" />
+      <path d="M12 9v5" />
+      <circle cx="12" cy="17" r="0.6" fill="currentColor" />
+    </>
+  ),
+  close: <path d="m6 6 12 12M18 6 6 18" />,
+  sparkles: (
+    <>
+      <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+      <path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="m12 3 9 5-9 5-9-5 9-5z" />
+      <path d="m3 12 9 5 9-5" />
+      <path d="m3 16 9 5 9-5" />
+    </>
+  ),
+};
+
+function Icon({
+  name,
+  size = 16,
+  className = "",
+}: {
+  name: keyof typeof ICON_PATHS | string;
+  size?: number;
+  className?: string;
+}) {
+  return (
+    <svg
+      className={`icon ${className}`}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {ICON_PATHS[name] || ICON_PATHS.workflow}
+    </svg>
+  );
+}
+
+function LogoMark({ size = 32 }: { size?: number }) {
+  return (
+    <span className="logo-mark" style={{ width: size, height: size }} aria-hidden="true">
+      <svg viewBox="0 0 32 32" width={size * 0.7} height={size * 0.7} fill="none">
+        <path d="M9 10.5 16 7l7 3.5v9L16 23l-7-3.5z" stroke="white" strokeWidth="1.6" strokeLinejoin="round" opacity=".9" />
+        <circle cx="16" cy="7" r="2.1" fill="white" />
+        <circle cx="9" cy="10.5" r="1.7" fill="white" opacity=".8" />
+        <circle cx="23" cy="10.5" r="1.7" fill="white" opacity=".8" />
+        <circle cx="16" cy="15.2" r="2.2" fill="white" />
+        <circle cx="11" cy="20" r="1.7" fill="white" opacity=".8" />
+        <circle cx="21" cy="20" r="1.7" fill="white" opacity=".8" />
+      </svg>
+    </span>
+  );
+}
+
+const CATEGORY_META: Record<string, { key: string; icon: string }> = {
+  "Источники данных": { key: "sources", icon: "database" },
+  "Подготовка данных": { key: "prep", icon: "sliders" },
+  "Совмещение и выборка": { key: "combine", icon: "merge" },
+  "Модели и оценка": { key: "model", icon: "cpu" },
+  "Служебные": { key: "utility", icon: "flag" },
+};
+
+function categoryMeta(category: string) {
+  return CATEGORY_META[category] || { key: "default", icon: "workflow" };
+}
+
+function plural(count: number, one: string, few: string, many: string): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} ${one}`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} ${few}`;
+  return `${count} ${many}`;
+}
+
 function BlockNode({ id, data, selected }: any) {
   const def: BlockDef | undefined = data.def;
   const status = data.status || "";
@@ -45,12 +259,21 @@ function BlockNode({ id, data, selected }: any) {
   if (!def) {
     return <div className="block-node">Неизвестный блок: {data.blockType}</div>;
   }
+  const cat = categoryMeta(def.category);
   return (
-    <div className={`block-node ${selected ? "selected" : ""} status-${status}`}>
+    <div className={`block-node cat-${cat.key} ${selected ? "selected" : ""} status-${status}`}>
       <div className="block-head">
-        <span className="block-cat">{def.category}</span>
+        <span className="block-cat">
+          <span className="cat-dot" />
+          {def.category}
+        </span>
         <div className="block-head-right">
-          {status && <span className={`node-status ${status}`}>{statusLabel(status)}</span>}
+          {status && (
+            <span className={`node-status ${status}`}>
+              <span className="status-dot" />
+              {statusLabel(status)}
+            </span>
+          )}
           <button
             type="button"
             className="block-delete"
@@ -62,11 +285,16 @@ function BlockNode({ id, data, selected }: any) {
               onDelete(id);
             }}
           >
-            ×
+            <Icon name="close" size={12} />
           </button>
         </div>
       </div>
-      <div className="block-title">{def.label}</div>
+      <div className="block-main">
+        <span className="block-icon">
+          <Icon name={cat.icon} size={15} />
+        </span>
+        <div className="block-title">{def.label}</div>
+      </div>
       {data.stale && <div className="block-stale">контрольная точка устарела</div>}
       {data.error && (
         <div className="block-error" title={data.error}>
@@ -127,6 +355,14 @@ function toFlowNode(n: GraphNode, defs: Record<string, BlockDef>) {
   };
 }
 
+function formatCell(v: unknown): string {
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "number" && !Number.isInteger(v)) {
+    return String(Number(v.toFixed(4)));
+  }
+  return String(v);
+}
+
 function columnsLabel(count: number): string {
   const mod10 = count % 10;
   const mod100 = count % 100;
@@ -144,7 +380,12 @@ function toFlowEdge(e: GraphEdge) {
     targetHandle: e.targetHandle,
     data: { columns: cols },
     label: cols ? columnsLabel(cols.length) : undefined,
-    markerEnd: { type: MarkerType.ArrowClosed, color: "#7f8fb5" },
+    labelStyle: { fill: "#aab9d8", fontSize: 10, fontWeight: 600 },
+    labelBgStyle: { fill: "#0d1527", stroke: "#263655", strokeWidth: 1 },
+    labelBgPadding: [6, 3] as [number, number],
+    labelBgBorderRadius: 6,
+    markerEnd: { type: MarkerType.ArrowClosed, color: "#6880b0", width: 16, height: 16 },
+    style: { stroke: "#4c608c", strokeWidth: 1.6 },
   };
 }
 
@@ -203,12 +444,16 @@ function decorateEdges(edgesArg: any[], validation: Validation | null) {
       if (e.edge_id) (errorsByEdge[e.edge_id] ||= []).push(e.message);
     }
   }
-  return edgesArg.map((e) => ({
-    ...e,
-    data: { ...e.data, error: errorsByEdge[e.id]?.join("; ") },
-    style: errorsByEdge[e.id] ? { stroke: "#ef6b6b", strokeWidth: 2 } : undefined,
-    labelStyle: errorsByEdge[e.id] ? { fill: "#ef9a9a" } : { fill: "#aab6d3" },
-  }));
+  return edgesArg.map((e) => {
+    const error = errorsByEdge[e.id]?.join("; ");
+    return {
+      ...e,
+      data: { ...e.data, error },
+      style: error ? { stroke: "#ef6b7a", strokeWidth: 2 } : e.style,
+      markerEnd: error ? { ...(e.markerEnd || {}), color: "#ef6b7a" } : e.markerEnd,
+      labelStyle: error ? { ...(e.labelStyle || {}), fill: "#ffadb6" } : e.labelStyle,
+    };
+  });
 }
 
 function schemaSummary(schema: Schema | undefined) {
@@ -303,10 +548,27 @@ export default function App() {
   };
 
   if (fatal && !blocks.length) {
-    return <div className="center-screen error-screen">Ошибка подключения к API: {fatal}</div>;
+    return (
+      <div className="center-screen error-screen">
+        <div className="splash-card">
+          <div className="splash-icon error"><Icon name="alert" size={26} /></div>
+          <h2>Нет связи с API</h2>
+          <p>{fatal}</p>
+        </div>
+      </div>
+    );
   }
   if (loading) {
-    return <div className="center-screen">Загрузка ML Studio…</div>;
+    return (
+      <div className="center-screen">
+        <div className="splash-card">
+          <LogoMark size={48} />
+          <h2>ML Studio</h2>
+          <p>Загрузка рабочего пространства…</p>
+          <div className="splash-progress"><span /></div>
+        </div>
+      </div>
+    );
   }
   if (projectId && blocks.length) {
     return (
@@ -405,66 +667,152 @@ function ProjectsPage({
 
   return (
     <div className="projects-page">
-      <header className="projects-header">
-        <div>
-          <h1>ML Studio</h1>
-          <p className="muted">Визуальные ML-пайплайны из SQL в Python. Локально, без облака.</p>
-        </div>
-        <div className="new-project">
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Название проекта"
-            onKeyDown={(e) => {
-              if (e.key === "Enter") createProject();
-            }}
-          />
-          <button className="primary" onClick={createProject} disabled={busy || importing}>
-            Создать проект
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".json,application/json"
-            hidden
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              if (file) importProject(file);
-            }}
-          />
-          <button type="button" onClick={() => fileRef.current?.click()} disabled={busy || importing}>
-            {importing ? "Импорт…" : "Импорт JSON"}
-          </button>
-        </div>
-      </header>
-      {(err || error) && <div className="banner error">{err || error}</div>}
-      {projects.length === 0 && (
-        <div className="empty-projects">
-          <h3>Проектов пока нет</h3>
-          <p className="muted">Создайте проект и добавьте первый SQL-источник.</p>
-        </div>
-      )}
-      <div className="project-grid">
-        {projects.map((p) => (
-          <div className="project-card" key={p.id}>
-            <div className="project-card-head">
-              <h3>{p.name}</h3>
-              <span className="pill">{p.node_count} блоков</span>
-            </div>
-            <p className="muted">
-              {p.edge_count} связей · изменён {formatTime(p.updated_at)}
-            </p>
-            <div className="project-card-actions">
-              <button className="primary" onClick={() => onOpen(p.id)}>
-                Открыть
-              </button>
-              <button className="ghost danger-text" onClick={() => removeProject(p.id, p.name)}>
-                Удалить
-              </button>
+      <div className="projects-aurora" aria-hidden="true" />
+      <div className="projects-shell">
+        <header className="landing-nav">
+          <div className="brand">
+            <LogoMark size={36} />
+            <div className="brand-copy">
+              <span className="brand-name">ML Studio</span>
+              <span className="brand-tag">pipeline workspace</span>
             </div>
           </div>
-        ))}
+          <div className="landing-nav-meta">
+            <span className="local-status"><span className="status-dot" />Локальный режим</span>
+            <span className="nav-sep" />
+            <span>данные не покидают компьютер</span>
+          </div>
+        </header>
+
+        <section className="hero">
+          <div className="hero-copy">
+            <div className="eyebrow"><Icon name="sparkles" size={14} /> Визуальный конструктор ML-пайплайнов</div>
+            <h1>
+              От SQL-запроса
+              <br />
+              до модели <span>на одном холсте</span>
+            </h1>
+            <p className="hero-lead">
+              Собирайте пайплайны из готовых блоков, запускайте с кэшем и контрольными точками
+              и выгружайте читаемый Python-скрипт.
+            </p>
+            <div className="hero-features">
+              <span><Icon name="database" size={14} /> SQLite · PostgreSQL · MySQL</span>
+              <span><Icon name="cpu" size={14} /> scikit-learn</span>
+              <span><Icon name="play" size={14} /> Кэш и checkpoints</span>
+              <span><Icon name="code" size={14} /> Экспорт Python</span>
+            </div>
+          </div>
+
+          <div className="create-card">
+            <div className="create-card-head">
+              <div className="create-icon"><Icon name="plus" size={20} /></div>
+              <div>
+                <h2>Новый проект</h2>
+                <p>Начните с чистого холста или импортируйте готовый граф.</p>
+              </div>
+            </div>
+            <label className="create-label" htmlFor="project-name">Название проекта</label>
+            <input
+              id="project-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Например, Churn Prediction"
+              onKeyDown={(e) => {
+                if (e.key === "Enter") createProject();
+              }}
+            />
+            <button className="primary create-submit" onClick={createProject} disabled={busy || importing}>
+              <Icon name="plus" size={16} />
+              {busy ? "Создание…" : "Создать проект"}
+            </button>
+            <div className="create-divider"><span>или</span></div>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".json,application/json"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) importProject(file);
+              }}
+            />
+            <button
+              type="button"
+              className="import-button"
+              onClick={() => fileRef.current?.click()}
+              disabled={busy || importing}
+            >
+              <Icon name="upload" size={16} />
+              {importing ? "Импорт…" : "Импорт JSON"}
+            </button>
+            <p className="create-hint">Файлы, кэш и артефакты остаются на этом компьютере.</p>
+          </div>
+        </section>
+
+        <section className="projects-section">
+          <div className="section-heading">
+            <div>
+              <span className="section-kicker">Рабочее пространство</span>
+              <h2>Проекты <span className="count-badge">{projects.length}</span></h2>
+            </div>
+            <button className="ghost small" onClick={() => onReload()}>
+              <Icon name="refresh" size={14} />
+              Обновить
+            </button>
+          </div>
+          {(err || error) && (
+            <div className="banner error">
+              <span><Icon name="alert" size={15} /> {err || error}</span>
+            </div>
+          )}
+          {projects.length === 0 && (
+            <div className="empty-projects">
+              <div className="empty-projects-icon"><Icon name="workflow" size={26} /></div>
+              <h3>Проектов пока нет</h3>
+              <p className="muted">Создайте проект и добавьте первый SQL-источник.</p>
+            </div>
+          )}
+          <div className="project-grid">
+            {projects.map((p) => (
+              <article className="project-card" key={p.id}>
+                <div className="project-card-head">
+                  <div className="project-icon"><Icon name="workflow" size={19} /></div>
+                  <div className="project-card-title">
+                    <h3>{p.name}</h3>
+                    <span className="project-id">{p.id}</span>
+                  </div>
+                  {p.id === "demo" && <span className="pill demo-pill">Демо</span>}
+                </div>
+                <div className="project-stats">
+                  <span><strong>{plural(p.node_count, "блок", "блока", "блоков")}</strong></span>
+                  <span><strong>{plural(p.edge_count, "связь", "связи", "связей")}</strong></span>
+                  <span className="project-updated"><Icon name="history" size={13} /> {formatTime(p.updated_at)}</span>
+                </div>
+                <div className="project-card-actions">
+                  <button className="primary" onClick={() => onOpen(p.id)}>
+                    Открыть
+                    <Icon name="arrowRight" size={15} />
+                  </button>
+                  <button
+                    className="ghost icon-button delete-project"
+                    title="Удалить проект"
+                    aria-label={`Удалить проект ${p.name}`}
+                    onClick={() => removeProject(p.id, p.name)}
+                  >
+                    <Icon name="trash" size={16} />
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <footer className="landing-footer">
+          <span>ML Studio</span>
+          <span>Локальный запуск · Python 3.11+</span>
+        </footer>
       </div>
     </div>
   );
@@ -575,6 +923,14 @@ function ProjectEditor({
                 const dec2 = decorateNodes(flowNodes, res.validation, full);
                 setNodes(dec2.nodes);
                 setEdges(decorateEdges(flowEdges, res.validation));
+                const evaluated = Object.entries(full.nodes || {}).find(
+                  ([nid, rn]: [string, any]) =>
+                    rn?.status === "success" &&
+                    rn?.metrics &&
+                    Object.keys(rn.metrics).length > 0 &&
+                    flowNodes.some((n) => n.id === nid)
+                );
+                if (evaluated) setSelectedNodeId(evaluated[0]);
               }
             } catch {
               // ignore old run load errors
@@ -992,60 +1348,65 @@ function ProjectEditor({
   return (
     <div className="editor-page">
       <header className="topbar">
-        <button
-          className="ghost"
-          onClick={() => {
-            if (dirty && !window.confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
-            onBack();
-          }}
-        >
-          ← Проекты
-        </button>
-        <div className="project-title">
-          {renaming ? (
-            <form
-              className="rename-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitRename();
-              }}
-            >
-              <input
-                autoFocus
-                value={renameValue}
-                onChange={(e) => setRenameValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") cancelRename();
+        <div className="topbar-left">
+          <button
+            className="ghost back-button"
+            onClick={() => {
+              if (dirty && !window.confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
+              onBack();
+            }}
+          >
+            <Icon name="arrowRight" size={15} className="icon-back" />
+            Проекты
+          </button>
+          <span className="topbar-divider" />
+          <LogoMark size={28} />
+          <div className="project-title">
+            {renaming ? (
+              <form
+                className="rename-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitRename();
                 }}
-                aria-label="Новое название проекта"
-                disabled={renameBusy}
-              />
-              <button type="submit" className="small primary" disabled={renameBusy || !renameValue.trim()}>
-                OK
-              </button>
-              <button type="button" className="small ghost" onClick={cancelRename} disabled={renameBusy}>
-                ×
-              </button>
-            </form>
-          ) : (
-            <>
-              <strong>{project?.name || "Проект"}</strong>
-              <button
-                type="button"
-                className="ghost icon-button"
-                title="Переименовать проект"
-                aria-label="Переименовать проект"
-                onClick={startRename}
-                disabled={!project}
               >
-                ✎
-              </button>
-            </>
-          )}
-          {dirty && <span className="dirty-badge">не сохранено</span>}
+                <input
+                  autoFocus
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") cancelRename();
+                  }}
+                  aria-label="Новое название проекта"
+                  disabled={renameBusy}
+                />
+                <button type="submit" className="small primary" disabled={renameBusy || !renameValue.trim()}>
+                  OK
+                </button>
+                <button type="button" className="small ghost" onClick={cancelRename} disabled={renameBusy}>
+                  ×
+                </button>
+              </form>
+            ) : (
+              <>
+                <strong>{project?.name || "Проект"}</strong>
+                <button
+                  type="button"
+                  className="ghost icon-button"
+                  title="Переименовать проект"
+                  aria-label="Переименовать проект"
+                  onClick={startRename}
+                  disabled={!project}
+                >
+                  <Icon name="pencil" size={14} />
+                </button>
+              </>
+            )}
+            {dirty && <span className="dirty-badge">не сохранено</span>}
+          </div>
         </div>
         <div className="top-actions">
-          <label className="check-label" title="Заново выполнить SQL-источники и зависящие от них узлы">
+          <label className="check-label refresh-toggle" title="Заново выполнить SQL-источники и зависящие от них узлы">
             <input
               type="checkbox"
               checked={refreshSources}
@@ -1054,9 +1415,11 @@ function ProjectEditor({
             Перечитать источники
           </label>
           <button onClick={() => saveGraph(false)} disabled={running}>
+            <Icon name="save" size={14} />
             Сохранить{dirty ? " *" : ""}
           </button>
-          <button className="primary" onClick={() => startRun()} disabled={running}>
+          <button className="primary run-button" onClick={() => startRun()} disabled={running}>
+            <Icon name="play" size={14} />
             {running ? "Выполняется…" : "Запустить"}
           </button>
           {running && (
@@ -1064,36 +1427,53 @@ function ProjectEditor({
               Стоп
             </button>
           )}
+          <span className="topbar-divider" />
           <button
             onClick={() => {
               setHistoryOpen(true);
               loadHistory();
             }}
           >
+            <Icon name="history" size={14} />
             История
           </button>
-          <button onClick={openExport}>Экспорт Python</button>
+          <button onClick={openExport}>
+            <Icon name="code" size={14} />
+            Экспорт Python
+          </button>
           <button onClick={exportJson} disabled={exportJsonBusy}>
+            <Icon name="braces" size={14} />
             {exportJsonBusy ? "Экспорт…" : "Экспорт JSON"}
           </button>
-          <button onClick={() => setConnectionsOpen(true)}>Подключения</button>
+          <button onClick={() => setConnectionsOpen(true)}>
+            <Icon name="database" size={14} />
+            Подключения
+          </button>
         </div>
       </header>
 
       {(error || notice) && (
         <div className={`banner ${error ? "error" : "info"}`}>
-          <span>{error || notice}</span>
+          <span className="banner-content">
+            <Icon name={error ? "alert" : "check"} size={15} />
+            {error || notice}
+          </span>
           <button className="banner-close" onClick={() => { setError(""); setNotice(""); }}>
-            ×
+            <Icon name="close" size={14} />
           </button>
         </div>
       )}
 
       <div className="workspace">
         <aside className="palette">
-          <div className="palette-title">Библиотека блоков</div>
+          <div className="palette-head">
+            <div className="palette-title">Библиотека блоков</div>
+            <span className="pill outline-pill">{blocks.length} блоков</span>
+          </div>
           <div className="palette-subtitle">Нажмите на блок, чтобы добавить его на холст</div>
+
           <div className="palette-search">
+            <Icon name="search" size={14} />
             <input
               type="search"
               value={paletteSearch}
@@ -1107,8 +1487,9 @@ function ProjectEditor({
           )}
           {Object.entries(grouped).map(([category, list]) => {
             const collapsed = !searching && !!collapsedCats[category];
+            const cat = categoryMeta(category);
             return (
-              <section className={`palette-group ${collapsed ? "collapsed" : ""}`} key={category}>
+              <section className={`palette-group cat-${cat.key} ${collapsed ? "collapsed" : ""}`} key={category}>
                 <button
                   type="button"
                   className="palette-cat"
@@ -1119,16 +1500,17 @@ function ProjectEditor({
                     }
                   }}
                 >
-                  <span className="palette-caret">{collapsed ? "▸" : "▾"}</span>
+                  <span className="palette-cat-icon"><Icon name={cat.icon} size={13} /></span>
                   <span className="palette-cat-label">{category}</span>
                   <span className="palette-count">{list.length}</span>
+                  <span className="palette-caret">{collapsed ? "▸" : "▾"}</span>
                 </button>
                 {!collapsed && (
                   <div className="palette-list">
                     {list.map((b) => (
                       <button className="palette-item" key={b.type} title={b.description} onClick={() => addBlock(b)}>
                         <span>{b.label}</span>
-                        <span className="palette-plus">+</span>
+                        <span className="palette-plus"><Icon name="plus" size={13} /></span>
                       </button>
                     ))}
                   </div>
@@ -1140,6 +1522,16 @@ function ProjectEditor({
 
         <main className="center-col">
           <div className="canvas-wrap">
+            <div className="canvas-meta">
+              <span className={`canvas-validity ${validation ? (validation.ok ? "ok" : "bad") : ""}`}>
+                <Icon name={validation?.ok ? "check" : "alert"} size={14} />
+                {validation ? (validation.ok ? "Граф валиден" : "Есть ошибки") : "Проверка…"}
+              </span>
+              <span className="canvas-meta-sep" />
+              <span>{plural(nodes.length, "блок", "блока", "блоков")}</span>
+              <span className="canvas-meta-sep" />
+              <span>{plural(edges.length, "связь", "связи", "связей")}</span>
+            </div>
             <DeleteBlockContext.Provider value={deleteNodeById}>
               <ReactFlow
                 nodes={nodes}
@@ -1164,15 +1556,16 @@ function ProjectEditor({
                 isValidConnection={isValidConnection}
                 nodeTypes={nodeTypes}
                 fitView
-                fitViewOptions={{ padding: 0.2 }}
+                fitViewOptions={{ padding: 0.08, maxZoom: 1 }}
                 minZoom={0.2}
                 maxZoom={1.8}
                 deleteKeyCode={["Backspace", "Delete"]}
+                connectionLineStyle={{ stroke: "#6e9eff", strokeWidth: 1.8 }}
                 proOptions={{ hideAttribution: true }}
               >
-                <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#27324f" />
+                <Background variant={BackgroundVariant.Dots} gap={22} size={1.3} color="#2b3a5a" />
                 <Controls />
-                <MiniMap pannable zoomable nodeColor="#3b4a72" maskColor="rgba(9,13,24,0.65)" />
+                <MiniMap pannable zoomable nodeColor="#3d507a" nodeStrokeColor="#5f78ad" maskColor="rgba(8,12,23,0.72)" />
               </ReactFlow>
             </DeleteBlockContext.Provider>
           </div>
@@ -1214,29 +1607,34 @@ function ProjectEditor({
             />
           ) : (
             <div className="inspector-empty">
+              <div className="inspector-empty-icon"><Icon name="workflow" size={24} /></div>
               <h3>Инспектор</h3>
               <p className="muted">Выберите блок или связь на холсте, чтобы настроить параметры.</p>
-              <p className="muted">
-                Соединяйте блоки за порты. После сохранения на связи таблицы появится выбор колонок.
-              </p>
-              <p className="muted">
-                Удалить блок можно крестиком в его заголовке, кнопкой в инспекторе или клавишей Delete.
+              <div className="hint-list">
+                <div><span>1</span> Выберите блок</div>
+                <div><span>2</span> Настройте параметры или колонки на связи</div>
+                <div><span>3</span> Запустите граф и смотрите метрики</div>
+              </div>
+              <p className="muted small">
+                Соединяйте блоки за порты. Удалить блок можно крестиком, кнопкой в инспекторе или клавишей Delete.
               </p>
             </div>
           )}
 
-          <div className="validation-box">
+          <div className={`validation-box ${validation ? (validation.ok ? "ok" : "bad") : ""}`}>
             <div className="section-title">Проверка графа</div>
-            {validation?.ok && <div className="ok-text">Граф валиден</div>}
+            {validation?.ok && (
+              <div className="ok-text"><Icon name="check" size={15} /> Граф валиден</div>
+            )}
             {validation && !validation.ok && (
               <div className="error-list">
                 {validation.errors.map((e, i) => (
-                  <div
-                    className="error-item"
-                    key={i}
-                  >
-                    {e.message}
-                    {e.node_id && <span className="muted"> · {e.node_id}</span>}
+                  <div className="error-item" key={i}>
+                    <Icon name="alert" size={14} />
+                    <span>
+                      {e.message}
+                      {e.node_id && <span className="muted"> · {e.node_id}</span>}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -1249,8 +1647,13 @@ function ProjectEditor({
         <div className="modal-backdrop" onClick={closeModal}>
           <div className="modal wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3>История запусков и метрики</h3>
-              <button className="ghost" onClick={closeModal}>×</button>
+              <div>
+                <h3>История запусков и метрики</h3>
+                <p className="modal-subtitle">Сравнивайте запуски и открывайте результаты прошлых вычислений.</p>
+              </div>
+              <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={closeModal}>
+                <Icon name="close" size={16} />
+              </button>
             </div>
             <HistoryTable
               history={history}
@@ -1277,7 +1680,10 @@ function ProjectEditor({
         <div className="modal-backdrop" onClick={closeModal}>
           <div className="modal wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3>Экспорт Python</h3>
+              <div>
+                <h3>Экспорт Python</h3>
+                <p className="modal-subtitle">Тот же код, который выполняет runtime. Запускается без ML Studio.</p>
+              </div>
               <div className="modal-actions">
                 {exportCopyStatus && <span className="muted small">{exportCopyStatus}</span>}
                 <button
@@ -1292,6 +1698,7 @@ function ProjectEditor({
                     }
                   }}
                 >
+                  <Icon name="layers" size={14} />
                   Копировать
                 </button>
                 <button
@@ -1309,7 +1716,9 @@ function ProjectEditor({
                 >
                   Скачать .py
                 </button>
-                <button className="ghost" onClick={closeModal}>×</button>
+                <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={closeModal}>
+                  <Icon name="close" size={16} />
+                </button>
               </div>
             </div>
             <pre className="code-block">{exportCode}</pre>
@@ -1354,24 +1763,31 @@ function NodeInspector({
   running: boolean;
 }) {
   const schemaByPort = validation?.schemas?.[node.id] || {};
+  const cat = categoryMeta(def.category);
   return (
     <div className="inspector-content">
       <div className="inspector-head">
-        <div>
-          <h3>{def.label}</h3>
-          <p className="muted small">{def.description}</p>
+        <div className="inspector-heading">
+          <span className={`inspector-block-icon cat-${cat.key}`}>
+            <Icon name={cat.icon} size={18} />
+          </span>
+          <div>
+            <h3>{def.label}</h3>
+            <p className="muted small">{def.description}</p>
+          </div>
         </div>
         <button
           type="button"
-          className="danger small inspector-delete"
+          className="ghost small inspector-delete"
           title="Удалить выбранный блок (Delete)"
           onClick={onDelete}
           disabled={running}
         >
-          Удалить блок
+          <Icon name="trash" size={14} />
+          Удалить
         </button>
       </div>
-      <div className="node-id muted small">{node.id}</div>
+      <div className="node-id muted small">ID · {node.id}</div>
       {node.data.error && <div className="box error">{node.data.error}</div>}
       {node.data.stale && (
         <div className="box warn">Контрольная точка устарела: вход изменился, но пока используется закреплённый снимок.</div>
@@ -1632,15 +2048,31 @@ function ResultPanel({
     <section className="result-panel">
       <div className="result-head">
         <div className="result-title">
-          Результат{selectedDef ? `: ${selectedDef.label}` : ""}
-          {preview?.run_id && <span className="muted small"> · запуск {preview.run_id}</span>}
+          <span className="result-icon"><Icon name="chart" size={15} /></span>
+          <span className="result-heading-text">
+            Результат{selectedDef ? `: ${selectedDef.label}` : ""}
+          </span>
+          {preview?.run_id && <span className="result-run meta-chip">{preview.run_id}</span>}
           {preview?.stale && <span className="badge warn">checkpoint устарел</span>}
           {nodeRun?.status && <span className={`node-status ${nodeRun.status}`}>{statusLabel(nodeRun.status)}</span>}
         </div>
-        <button className="ghost small" onClick={onOpenHistory}>История</button>
+        <button className="ghost small" onClick={onOpenHistory}>
+          <Icon name="history" size={14} />
+          История
+        </button>
       </div>
-      {!selectedNode && <div className="muted result-empty">Выберите блок, чтобы увидеть его схему, метрики и первые строки результата.</div>}
-      {selectedNode && previewLoading && <div className="result-empty muted">Загрузка результата…</div>}
+      {!selectedNode && (
+        <div className="result-empty result-empty-rich">
+          <div className="result-empty-icon"><Icon name="chart" size={22} /></div>
+          <div>
+            <strong>Здесь появится результат</strong>
+            <span>Выберите блок, чтобы увидеть метрики, схему и первые строки данных.</span>
+          </div>
+        </div>
+      )}
+      {selectedNode && previewLoading && (
+        <div className="result-empty muted result-loading"><span className="spinner" /> Загрузка результата…</div>
+      )}
       {selectedNode && !previewLoading && previewError && (
         <div className={nodeRun?.status === "failed" ? "result-empty error-text" : "result-empty muted"}>
           {nodeRun?.status === "failed"
@@ -1666,8 +2098,10 @@ function ResultPanel({
           )}
           {preview.kind === "table" && preview.columns && (
             <div className="preview-wrap">
-              <div className="muted small preview-meta">
-                {preview.total_rows} строк · показаны первые {preview.rows?.length || 0} · порт {preview.port}
+              <div className="preview-meta">
+                <span className="meta-chip"><Icon name="layers" size={12} /> {plural(preview.total_rows, "строка", "строки", "строк")}</span>
+                <span className="meta-chip">показаны первые {preview.rows?.length || 0}</span>
+                <span className="meta-chip">порт {preview.port}</span>
               </div>
               <div className="table-scroll">
                 <table className="preview-table">
@@ -1684,7 +2118,9 @@ function ResultPanel({
                     {(preview.rows || []).map((row, i) => (
                       <tr key={i}>
                         {row.map((v, j) => (
-                          <td key={j}>{v === null || v === undefined ? "NULL" : String(v)}</td>
+                          <td key={j} className={v === null || v === undefined ? "cell-null" : ""}>
+                            {formatCell(v)}
+                          </td>
                         ))}
                       </tr>
                     ))}
@@ -1695,7 +2131,7 @@ function ResultPanel({
           )}
           {preview.kind === "model" && (
             <div className="model-preview">
-              <div className="muted small">Обученная модель</div>
+              <div className="model-preview-title"><span className="block-icon"><Icon name="cpu" size={15} /></span> Обученная модель</div>
               {preview.meta && (
                 <div className="kv">
                   <div><span className="muted">Тип:</span> {preview.meta.model_type}</div>
@@ -1870,8 +2306,13 @@ function ConnectionsModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h3>Подключения к базам данных</h3>
-          <button className="ghost" onClick={onClose}>×</button>
+          <div>
+            <h3>Подключения к базам данных</h3>
+            <p className="modal-subtitle">SQLite, PostgreSQL и MySQL. Пароль читается из переменной окружения.</p>
+          </div>
+          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
+            <Icon name="close" size={16} />
+          </button>
         </div>
         <div className="connections-list">
           {connections.map((c) => (
