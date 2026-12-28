@@ -38,6 +38,7 @@ def build_plan(
     refresh_sources: bool = False,
     refresh_checkpoints: list[str] | None = None,
     refresh_nonce: str = "",
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     order: list[str] = validation["order"]
     params_map: dict[str, dict[str, Any]] = validation["params"]
@@ -73,6 +74,19 @@ def build_plan(
             "params": params_map.get(nid, {}),
             "inputs": in_payload,
         }
+        if node.type == "sql_source":
+            connection_id = params_map.get(nid, {}).get("connection_id") or ""
+            conn = store.get_connection(connection_id) if connection_id else None
+            if conn:
+                config_payload["connection"] = {
+                    "kind": conn.get("kind"),
+                    "host": conn.get("host"),
+                    "port": conn.get("port"),
+                    "database": conn.get("database"),
+                    "username": conn.get("username"),
+                    "password_env": conn.get("password_env"),
+                    "options": conn.get("options"),
+                }
         if refresh_sources and node.type == "sql_source":
             config_payload["refresh"] = refresh_nonce
         normal_fp = _hash(config_payload)
@@ -83,10 +97,10 @@ def build_plan(
         checkpoint_pin = False
 
         if node.type == "checkpoint":
-            pin = store.get_pin(nid)
+            pin = store.get_pin(nid, project_id)
             if pin and nid not in refresh_checkpoints:
                 pin_fp = pin["output_fingerprint"]
-                pin_dir = store.checkpoint_dir(nid, pin_fp)
+                pin_dir = store.checkpoint_dir(nid, pin_fp, project_id)
                 if _cache_complete(pin_dir, block.outputs, node.type):
                     effective_fp = pin_fp
                     directory = pin_dir
@@ -95,10 +109,10 @@ def build_plan(
                     checkpoint_pin = True
                 else:
                     action = "execute"
-                    directory = store.checkpoint_dir(nid, normal_fp)
+                    directory = store.checkpoint_dir(nid, normal_fp, project_id)
             else:
                 action = "execute"
-                directory = store.checkpoint_dir(nid, normal_fp)
+                directory = store.checkpoint_dir(nid, normal_fp, project_id)
         else:
             if _cache_complete(store.cache_dir(effective_fp), block.outputs, node.type):
                 action = "cache"

@@ -201,8 +201,8 @@ def db_kinds_for_api() -> list[dict[str, Any]]:
 MODEL_TYPES: dict[str, dict[str, Any]] = {
     # --- regression ---
     "linear_regression": {"label": "Linear Regression", "task": "regression", "cls": "LinearRegression", "module": "linear_model", "random_state": False},
-    "ridge": {"label": "Ridge", "task": "regression", "cls": "Ridge", "module": "linear_model", "random_state": False},
-    "lasso": {"label": "Lasso", "task": "regression", "cls": "Lasso", "module": "linear_model", "random_state": False},
+    "ridge": {"label": "Ridge", "task": "regression", "cls": "Ridge", "module": "linear_model", "random_state": True},
+    "lasso": {"label": "Lasso", "task": "regression", "cls": "Lasso", "module": "linear_model", "random_state": True},
     "elastic_net": {"label": "Elastic Net", "task": "regression", "cls": "ElasticNet", "module": "linear_model", "random_state": True},
     "sgd_regressor": {"label": "SGD Regressor", "task": "regression", "cls": "SGDRegressor", "module": "linear_model", "random_state": True},
     "huber_regressor": {"label": "Huber Regressor", "task": "regression", "cls": "HuberRegressor", "module": "linear_model", "random_state": False, "defaults": {"max_iter": 500}},
@@ -227,7 +227,7 @@ MODEL_TYPES: dict[str, dict[str, Any]] = {
     "hist_gradient_boosting_classifier": {"label": "HistGradientBoosting Classifier", "task": "classification", "cls": "HistGradientBoostingClassifier", "module": "ensemble", "random_state": True},
     "ada_boost_classifier": {"label": "AdaBoost Classifier", "task": "classification", "cls": "AdaBoostClassifier", "module": "ensemble", "random_state": True},
     "knn_classifier": {"label": "KNeighbors Classifier", "task": "classification", "cls": "KNeighborsClassifier", "module": "neighbors", "random_state": False},
-    "svc": {"label": "Support Vector Classifier (SVC)", "task": "classification", "cls": "SVC", "module": "svm", "random_state": False, "defaults": {"probability": True}},
+    "svc": {"label": "Support Vector Classifier (SVC)", "task": "classification", "cls": "SVC", "module": "svm", "random_state": True, "defaults": {"probability": True}},
     "linear_svc": {"label": "Linear SVC", "task": "classification", "cls": "LinearSVC", "module": "svm", "random_state": True, "defaults": {"max_iter": 5000}},
     "gaussian_nb": {"label": "Gaussian Naive Bayes", "task": "classification", "cls": "GaussianNB", "module": "naive_bayes", "random_state": False},
     "mlp_classifier": {"label": "MLP Classifier", "task": "classification", "cls": "MLPClassifier", "module": "neural_network", "random_state": True, "defaults": {"max_iter": 500}},
@@ -603,15 +603,22 @@ def parse_aggregations(value: str) -> list[tuple[str, str]]:
 def parse_hyperparams(raw: str) -> dict[str, Any]:
     if not (raw or "").strip():
         return {}
+    def _reject_constant(token: str) -> Any:
+        raise BlockError(f"hyperparams: недопустимое числовое значение {token}")
+
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, parse_constant=_reject_constant)
     except json.JSONDecodeError as e:
         raise BlockError(f"hyperparams: некорректный JSON ({e.msg})")
+    except ValueError as e:
+        raise BlockError(str(e))
     if not isinstance(value, dict):
         raise BlockError("hyperparams: ожидается JSON-объект")
-    for key in value:
+    for key, item in value.items():
         if not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key):
             raise BlockError(f"hyperparams: некорректное имя параметра: {key}")
+        if isinstance(item, float) and not (item == item and abs(item) != float("inf")):
+            raise BlockError(f"hyperparams: недопустимое значение параметра {key}")
     return value
 
 
@@ -627,6 +634,19 @@ def is_numeric_type(t: str) -> bool:
     )
 
 
+_SENSITIVE_OPTION_MARKERS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "credential",
+    "apikey",
+    "api_key",
+    "private_key",
+)
+
+
 def parse_connection_options(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         value = raw
@@ -640,12 +660,64 @@ def parse_connection_options(raw: Any) -> dict[str, Any]:
             raise BlockError(f"options: некорректный JSON ({e.msg})")
     if not isinstance(value, dict):
         raise BlockError("options: ожидается JSON-объект")
-    return {str(k): v for k, v in value.items()}
+    result = {str(k): v for k, v in value.items()}
+    for key in result:
+        low = key.lower()
+        if any(marker in low for marker in _SENSITIVE_OPTION_MARKERS):
+            raise BlockError(
+                f"options: ключ «{key}» похож на секрет; пароли и токены задавайте через password_env"
+            )
+    return result
+
+
+def validate_password_env(value: str | None) -> str | None:
+    name = (value or "").strip()
+    if not name:
+        return None
+    if not re.fullmatch(r"MLSTUDIO_[A-Z0-9_]+", name):
+        raise BlockError(
+            "password_env должен начинаться с MLSTUDIO_ и содержать только A-Z, 0-9 и _"
+        )
+    return name
+
+
+def validate_connection_port(value: Any) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise BlockError("port должен быть целым числом от 1 до 65535") from exc
+    if not (1 <= port <= 65535):
+        raise BlockError("port должен быть от 1 до 65535")
+    return port
 
 
 def connection_options_json(raw: Any) -> str | None:
     options = parse_connection_options(raw)
     return json.dumps(options, ensure_ascii=False) if options else None
+
+
+def _is_sensitive_option_key(key: str) -> bool:
+    low = key.lower()
+    return any(marker in low for marker in _SENSITIVE_OPTION_MARKERS)
+
+
+def safe_connection_options_json(raw: Any) -> str | None:
+    """Return options JSON for export/compiler, dropping legacy secret-like keys."""
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        value: Any = raw
+    else:
+        try:
+            value = json.loads(str(raw))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+    if not isinstance(value, dict):
+        return None
+    cleaned = {str(k): v for k, v in value.items() if not _is_sensitive_option_key(str(k))}
+    return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
 
 
 def db_engine_from_profile(profile: dict[str, Any]):
@@ -658,19 +730,25 @@ def db_engine_from_profile(profile: dict[str, Any]):
     if kind == "duckdb":
         return create_engine("duckdb:///" + str(database))
     options = parse_connection_options(profile.get("options"))
-    password = os.environ.get(profile.get("password_env") or "", "") if profile.get("password_env") else ""
+    password_env = validate_password_env(profile.get("password_env"))
+    password = os.environ.get(password_env or "", "")
+    port = validate_connection_port(profile.get("port"))
     driver = DB_KINDS[kind]["driver"]
     if kind == "oracle":
-        query = dict(options)
-        if "service_name" not in query and "sid" not in query:
+        query = {str(k): str(v) for k, v in options.items()}
+        oracle_db = None
+        if "sid" in query and "service_name" not in query:
+            oracle_db = query.pop("sid")
+        elif "service_name" not in query:
             query["service_name"] = str(database)
         url = URL.create(
             driver,
             username=profile.get("username") or None,
             password=password or None,
             host=profile.get("host") or None,
-            port=int(profile["port"]) if profile.get("port") else None,
-            query={k: str(v) for k, v in query.items()},
+            port=port,
+            database=oracle_db,
+            query=query,
         )
         return create_engine(url)
     if kind == "snowflake":
@@ -689,7 +767,7 @@ def db_engine_from_profile(profile: dict[str, Any]):
         username=profile.get("username") or None,
         password=password or None,
         host=profile.get("host") or None,
-        port=int(profile["port"]) if profile.get("port") else None,
+        port=port,
         database=str(database),
         query={k: str(v) for k, v in options.items()} or None,
     )
@@ -710,6 +788,25 @@ def _type_from_scalar(value: Any) -> str:
     if isinstance(value, (float, Decimal)):
         return "DOUBLE"
     if isinstance(value, (datetime, date)):
+        return "TIMESTAMP"
+    return "VARCHAR"
+
+
+def _normalize_db_type(raw: str) -> str:
+    t = (raw or "").strip().upper()
+    if t.startswith("BOOL") or t == "BIT":
+        return "BOOLEAN"
+    if any(
+        t.startswith(p)
+        for p in (
+            "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
+            "UINTEGER", "UBIGINT", "UHUGEINT", "INT", "DECIMAL", "NUMERIC", "NUMBER",
+        )
+    ) and "INTERVAL" not in t:
+        return "BIGINT" if not any(t.startswith(p) for p in ("DECIMAL", "NUMERIC", "NUMBER")) else "DOUBLE"
+    if any(t.startswith(p) for p in ("FLOAT", "DOUBLE", "REAL", "MONEY", "SMALLMONEY")):
+        return "DOUBLE"
+    if any(t.startswith(p) for p in ("DATE", "TIME", "DATETIME", "TIMESTAMP", "SMALLDATETIME")):
         return "TIMESTAMP"
     return "VARCHAR"
 
@@ -781,14 +878,39 @@ def edge_rows_error(rows: dict[str, Any]) -> str | None:
     mode = rows.get("mode")
     if mode not in ROWS_MODES:
         return f"Неизвестный режим строк: {mode}"
-    if mode in ("first", "range"):
-        if rows.get("limit") is None or rows.get("limit") <= 0:
-            return "Укажите положительное число строк"
-        if rows.get("offset", 0) < 0:
-            return "Смещение строк не может быть отрицательным"
-    if mode == "filter" and not rows.get("filter"):
+    limit = rows.get("limit")
+    offset = rows.get("offset", 0)
+    flt = (rows.get("filter") or "").strip()
+    if offset < 0:
+        return "Смещение строк не может быть отрицательным"
+    if limit is not None and limit <= 0:
+        return "Укажите положительное число строк"
+    if mode == "all" and (limit is not None or offset != 0 or flt):
+        return "Для режима «Все строки» не задавайте лимит, смещение или фильтр"
+    if mode in ("first", "range") and limit is None:
+        return "Укажите положительное число строк"
+    if mode == "first" and offset:
+        return "Смещение доступно только для режима range"
+    if mode == "filter" and not flt:
         return "Укажите SQL-условие для фильтра строк"
+    if mode == "filter" and (limit is not None or offset != 0):
+        return "В режиме фильтра нельзя задавать лимит и смещение"
     return None
+
+
+def model_supports_proba(model_type: str, hyperparams: dict[str, Any] | None = None) -> bool:
+    info = MODEL_TYPES.get(model_type)
+    if not info or info.get("task") != "classification":
+        return False
+    merged = dict(info.get("defaults", {}))
+    merged.update(hyperparams or {})
+    if model_type == "svc":
+        return bool(merged.get("probability"))
+    if model_type == "sgd_classifier":
+        return str(merged.get("loss", "log_loss")) in ("log_loss", "modified_huber")
+    module = importlib.import_module("sklearn." + info["module"])
+    estimator_cls = getattr(module, info["cls"])
+    return callable(getattr(estimator_cls, "predict_proba", None))
 
 
 def edge_sql(base_sql: str, columns: list[str] | None, rows: dict[str, Any]) -> str:
@@ -916,6 +1038,20 @@ def build_sql(
         if not left_on or len(left_on) != len(right_on):
             raise BlockError("Ключи JOIN: укажите одинаковое число колонок слева и справа")
         cond = " AND ".join(f"l.{q(a)} = r.{q(b)}" for a, b in zip(left_on, right_on))
+        if input_schemas and "left" in input_schemas and "right" in input_schemas:
+            left_names = [c["name"] for c in input_schemas["left"]]
+            right_names = [c["name"] for c in input_schemas["right"]]
+            duplicate_keys = set(left_names) & set(right_names) & set(right_on)
+            left_parts = []
+            for name in left_names:
+                if name in duplicate_keys:
+                    left_parts.append(f"COALESCE(l.{q(name)}, r.{q(name)}) AS {q(name)}")
+                else:
+                    left_parts.append(f"l.{q(name)}")
+            right_parts = [f"r.{q(name)}" for name in right_names if name not in right_on]
+            return {
+                "out": f"SELECT {', '.join(left_parts + right_parts)} FROM {rel['left']} AS l {join_kw} {rel['right']} AS r ON {cond}"
+            }
         exclude = ", ".join(q(c) for c in right_on)
         return {"out": f"SELECT l.*, r.* EXCLUDE ({exclude}) FROM {rel['left']} AS l {join_kw} {rel['right']} AS r ON {cond}"}
     if block_type == "union":
@@ -1021,6 +1157,10 @@ def _describe_with_duckdb(
 
 def _model_info_from_record(record: dict[str, Any]) -> dict[str, Any]:
     meta = record.get("meta") or {}
+    if "has_proba" in meta:
+        has_proba = bool(meta["has_proba"])
+    else:
+        has_proba = model_supports_proba(record["model_type"], meta.get("hyperparams") or {})
     return {
         "kind": "model",
         "task": record["task"],
@@ -1028,6 +1168,7 @@ def _model_info_from_record(record: dict[str, Any]) -> dict[str, Any]:
         "features": list(record.get("features") or []),
         "model_type": record["model_type"],
         "target_type": meta.get("target_type") or ("DOUBLE" if record["task"] == "regression" else "VARCHAR"),
+        "has_proba": has_proba,
     }
 
 
@@ -1051,39 +1192,91 @@ def infer_schemas(
         engine = db_engine_from_profile(profile)
         dialect = engine.dialect.name
         try:
-            if dialect == "mssql":
-                wrapped = f"SELECT TOP 500 * FROM (\n{query}\n) AS __mlstudio_q"
-            elif dialect == "oracle":
-                wrapped = f"SELECT * FROM (\n{query}\n) __mlstudio_q FETCH FIRST 500 ROWS ONLY"
-            else:
-                wrapped = f"SELECT * FROM (\n{query}\n) AS __mlstudio_q LIMIT 500"
             with engine.connect() as conn:
-                df = pd.read_sql(text(wrapped), conn)
-                schema = schema_from_df(df)
-                col_names = [str(c) for c in df.columns]
-                for idx, col_name in enumerate(col_names):
-                    if col_names.count(col_name) != 1 or not df.iloc[:, idx].isna().all():
-                        continue
-                    quoted_col = engine.dialect.identifier_preparer.quote(col_name)
-                    if dialect == "mssql":
-                        probe_sql = (
-                            f"SELECT TOP 1 {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
-                            f"WHERE {quoted_col} IS NOT NULL"
-                        )
-                    elif dialect == "oracle":
-                        probe_sql = (
-                            f"SELECT {quoted_col} FROM (\n{query}\n) __mlstudio_q "
-                            f"WHERE {quoted_col} IS NOT NULL FETCH FIRST 1 ROWS ONLY"
-                        )
+                if dialect == "mssql":
+                    escaped = query.replace("'", "''")
+                    meta_sql = (
+                        "SELECT name, system_type_name FROM sys.dm_exec_describe_first_result_set("
+                        f"N'{escaped}', NULL, 0) WHERE is_hidden = 0 ORDER BY column_ordinal"
+                    )
+                    rows = conn.execute(text(meta_sql)).fetchall()
+                    if not rows:
+                        raise BlockError("Запрос не вернул колонок")
+                    schema = [
+                        {"name": str(r[0]), "type": _normalize_db_type(str(r[1] or ""))}
+                        for r in rows
+                    ]
+                else:
+                    if dialect == "oracle":
+                        wrapped = f"SELECT * FROM (\n{query}\n) __mlstudio_q FETCH FIRST 500 ROWS ONLY"
                     else:
-                        probe_sql = (
-                            f"SELECT {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
-                            f"WHERE {quoted_col} IS NOT NULL LIMIT 1"
-                        )
-                    probe = text(probe_sql)
-                    value = conn.execute(probe).scalar()
-                    if value is not None:
-                        schema[idx]["type"] = _type_from_scalar(value)
+                        wrapped = f"SELECT * FROM (\n{query}\n) AS __mlstudio_q LIMIT 500"
+                    df = pd.read_sql(text(wrapped), conn)
+                    schema = schema_from_df(df)
+                    if len(df) == 0 and dialect == "duckdb":
+                        desc = conn.execute(text(f"DESCRIBE SELECT * FROM (\n{query}\n) AS __mlstudio_q")).fetchall()
+                        if desc:
+                            schema = [
+                                {"name": str(r[0]), "type": _normalize_db_type(str(r[1]))}
+                                for r in desc
+                            ]
+                    elif len(df) == 0 and dialect == "sqlite":
+                        try:
+                            conn.exec_driver_sql(f"CREATE TEMP VIEW __mlstudio_probe AS {query}")
+                            info = conn.exec_driver_sql("PRAGMA table_info(__mlstudio_probe)").fetchall()
+                            if info:
+                                sqlite_map = {
+                                    "INTEGER": "BIGINT",
+                                    "INT": "BIGINT",
+                                    "REAL": "DOUBLE",
+                                    "FLOAT": "DOUBLE",
+                                    "DOUBLE": "DOUBLE",
+                                    "NUMERIC": "DOUBLE",
+                                    "DECIMAL": "DOUBLE",
+                                    "TEXT": "VARCHAR",
+                                    "VARCHAR": "VARCHAR",
+                                    "CHAR": "VARCHAR",
+                                    "CLOB": "VARCHAR",
+                                    "BLOB": "VARCHAR",
+                                    "BOOLEAN": "BOOLEAN",
+                                    "DATE": "TIMESTAMP",
+                                    "DATETIME": "TIMESTAMP",
+                                }
+                                schema = [
+                                    {
+                                        "name": str(r[1]),
+                                        "type": sqlite_map.get(str(r[2] or "").upper().split("(")[0].strip(), "VARCHAR"),
+                                    }
+                                    for r in info
+                                ]
+                        except Exception:
+                            pass
+                        finally:
+                            try:
+                                conn.exec_driver_sql("DROP VIEW IF EXISTS temp.__mlstudio_probe")
+                            except Exception:
+                                pass
+                    col_names = [str(c) for c in df.columns]
+                    for idx, col_name in enumerate(col_names):
+                        if col_names.count(col_name) != 1 or not df.iloc[:, idx].isna().all():
+                            continue
+                        quoted_col = engine.dialect.identifier_preparer.quote(col_name)
+                        if dialect == "oracle":
+                            probe_sql = (
+                                f"SELECT {quoted_col} FROM (\n{query}\n) __mlstudio_q "
+                                f"WHERE {quoted_col} IS NOT NULL FETCH FIRST 1 ROWS ONLY"
+                            )
+                        else:
+                            probe_sql = (
+                                f"SELECT {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
+                                f"WHERE {quoted_col} IS NOT NULL LIMIT 1"
+                            )
+                        probe = text(probe_sql)
+                        value = conn.execute(probe).scalar()
+                        if value is not None:
+                            schema[idx]["type"] = _type_from_scalar(value)
+        except BlockError:
+            raise
         except Exception as e:
             raise BlockError(f"Ошибка SQL: {str(e).splitlines()[0][:400]}")
         finally:
@@ -1119,6 +1312,11 @@ def infer_schemas(
             return {"out": _describe_with_duckdb(block_type, params, {"left": left, "right": right})}
         if [c["name"] for c in left] != [c["name"] for c in right]:
             raise BlockError("UNION: колонки и их порядок должны совпадать")
+        for lcol, rcol in zip(left, right):
+            if lcol["type"] != rcol["type"]:
+                raise BlockError(
+                    f"UNION: тип колонки {lcol['name']} не совпадает ({lcol['type']} и {rcol['type']})"
+                )
         return {"out": [dict(c) for c in left]}
 
     if block_type == "split":
@@ -1162,6 +1360,8 @@ def infer_schemas(
             if not features:
                 raise BlockError("Нет числовых колонок для признаков")
         hyperparams = parse_hyperparams(params.get("hyperparams") or "{}")
+        merged_params = dict(info.get("defaults", {}))
+        merged_params.update(hyperparams)
         if hyperparams:
             module = importlib.import_module("sklearn." + info["module"])
             estimator_cls = getattr(module, info["cls"])
@@ -1179,6 +1379,7 @@ def infer_schemas(
                 "features": features,
                 "model_type": model_type,
                 "target_type": target_type,
+                "has_proba": model_supports_proba(model_type, merged_params),
             }
         }
 
@@ -1198,6 +1399,9 @@ def infer_schemas(
         pred_col = (params.get("prediction_column") or "prediction").strip() or "prediction"
         if pred_col in data_names:
             raise BlockError(f"Колонка предсказания уже существует: {pred_col}")
+        has_proba = bool(model.get("has_proba", False))
+        if has_proba and pred_col + "_proba" in data_names:
+            raise BlockError(f"Колонка вероятности уже существует: {pred_col}_proba")
         if block_type == "evaluate":
             target = model.get("target")
             if target not in data_names:
@@ -1208,7 +1412,7 @@ def infer_schemas(
         if not pred_type or pred_type.upper() in ("UNKNOWN",):
             pred_type = "VARCHAR" if model.get("task") == "classification" else "DOUBLE"
         out = [dict(c) for c in data] + [{"name": pred_col, "type": pred_type}]
-        if model.get("task") == "classification":
+        if model.get("task") == "classification" and has_proba:
             out.append({"name": pred_col + "_proba", "type": "DOUBLE"})
         return {"out": out}
 

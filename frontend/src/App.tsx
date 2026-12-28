@@ -476,10 +476,15 @@ function decorateEdges(edgesArg: any[], validation: Validation | null) {
     const error = errorsByEdge[e.id]?.join("; ");
     return {
       ...e,
+      className: error ? "edge-error" : undefined,
       data: { ...e.data, error },
-      style: error ? { stroke: "#ef6b7a", strokeWidth: 2 } : e.style,
-      markerEnd: error ? { ...(e.markerEnd || {}), color: "#ef6b7a" } : e.markerEnd,
-      labelStyle: error ? { ...(e.labelStyle || {}), fill: "#ffadb6" } : e.labelStyle,
+      style: error ? { stroke: "#ef6b7a", strokeWidth: 2 } : { stroke: "#4c608c", strokeWidth: 1.6 },
+      markerEnd: error
+        ? { ...(e.markerEnd || {}), color: "#ef6b7a" }
+        : { type: MarkerType.ArrowClosed, color: "#6880b0", width: 16, height: 16 },
+      labelStyle: error
+        ? { ...(e.labelStyle || {}), fill: "#ffadb6" }
+        : { fill: "#aab9d8", fontSize: 10, fontWeight: 600 },
     };
   });
 }
@@ -618,7 +623,9 @@ export default function App() {
     <ProjectsPage
       projects={projects}
       onOpen={openProject}
-      onReload={loadProjects}
+      onReload={async () => {
+        await Promise.all([loadProjects(), refreshBase()]);
+      }}
       error={fatal}
     />
   );
@@ -729,7 +736,7 @@ function ProjectsPage({
               и выгружайте читаемый Python-скрипт.
             </p>
             <div className="hero-features">
-              <span><Icon name="database" size={14} /> SQLite · PostgreSQL · MySQL</span>
+              <span><Icon name="database" size={14} /> SQLite · DuckDB · PostgreSQL · MySQL · SQL Server · Oracle · ClickHouse · Snowflake</span>
               <span><Icon name="cpu" size={14} /> scikit-learn</span>
               <span><Icon name="play" size={14} /> Кэш и checkpoints</span>
               <span><Icon name="code" size={14} /> Экспорт Python</span>
@@ -900,6 +907,7 @@ function ProjectEditor({
   const [exportFailed, setExportFailed] = useState(false);
   const pollRef = useRef<number | null>(null);
   const startingRef = useRef(false);
+  const saveSeqRef = useRef(0);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
@@ -913,6 +921,18 @@ function ProjectEditor({
       return [];
     }
   }, [projectId]);
+
+  const refreshValidation = useCallback(async () => {
+    try {
+      const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
+      setProject(res.project);
+      setValidation(res.validation);
+      setNodes((ns: any[]) => decorateNodes(ns, res.validation, run).nodes);
+      setEdges((es: any[]) => decorateEdges(es, res.validation));
+    } catch {
+      // Keep current UI state if refresh fails; base refresh already reports errors.
+    }
+  }, [projectId, run, setNodes, setEdges]);
 
   useEffect(() => {
     let cancelled = false;
@@ -947,13 +967,15 @@ function ProjectEditor({
         setActiveRunId(null);
         const runs = await loadHistory();
         if (!cancelled) {
-          const latest = runs.find((r) => r.status === "success");
+          const active = runs.find((r) => ["queued", "running"].includes(r.status));
+          const latest = active || runs.find((r) => r.status === "success");
           if (latest) {
             try {
               const full = await api<Run>(`/api/runs/${latest.id}`);
               if (!cancelled) {
                 setActiveRunId(full.id);
                 setRun(full);
+                if (active) setRunning(true);
                 const dec2 = decorateNodes(flowNodes, res.validation, full);
                 setNodes(dec2.nodes);
                 setEdges(decorateEdges(flowEdges, res.validation));
@@ -996,12 +1018,17 @@ function ProjectEditor({
 
   const saveWith = useCallback(
     async (nodesArg: any[], edgesArg: any[], quiet = false): Promise<Validation | null> => {
+      const seq = ++saveSeqRef.current;
       try {
         const graph = toApiGraph(nodesArg, edgesArg);
         const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}/graph`, {
           method: "PUT",
           body: JSON.stringify(graph),
         });
+        if (seq !== saveSeqRef.current) {
+          // A newer save is in flight or finished: never overwrite fresher local state.
+          return res.validation;
+        }
         setProject(res.project);
         setValidation(res.validation);
         const dec = decorateNodes(nodesArg, res.validation, run);
@@ -1012,7 +1039,7 @@ function ProjectEditor({
         if (!quiet) setNotice(res.validation.ok ? "Сохранено" : "Сохранено, но есть ошибки проверки");
         return res.validation;
       } catch (e) {
-        setError(errorMessage(e));
+        if (seq === saveSeqRef.current) setError(errorMessage(e));
         return null;
       }
     },
@@ -1108,7 +1135,15 @@ function ProjectEditor({
     return () => {
       cancelled = true;
     };
-  }, [projectId, selectedNodeId, activeRunId, run?.status, run?.finished_at, run?.id]);
+  }, [
+    projectId,
+    selectedNodeId,
+    activeRunId,
+    run?.status,
+    run?.finished_at,
+    run?.id,
+    selectedNodeId ? run?.nodes?.[selectedNodeId]?.status : undefined,
+  ]);
 
   const startRun = useCallback(
     async (targetNodeId?: string, refreshCheckpoints?: string[]) => {
@@ -1201,10 +1236,20 @@ function ProjectEditor({
     if (!src || !dst || src.id === dst.id) return false;
     const sp = src.data.def?.outputs?.find((p: any) => p.name === conn.sourceHandle);
     const tp = dst.data.def?.inputs?.find((p: any) => p.name === conn.targetHandle);
-    return !!sp && !!tp && sp.type === tp.type;
+    if (!sp || !tp || sp.type !== tp.type) return false;
+    return !edges.some(
+      (e: any) =>
+        e.target === conn.target &&
+        (e.targetHandle || "in") === (conn.targetHandle || "in") &&
+        e.id !== conn.edgeId
+    );
   };
 
   const onDelete = ({ nodes: deletedNodes = [], edges: deletedEdges = [] }: any) => {
+    if (running) {
+      setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы изменить граф");
+      return;
+    }
     const nodeIds = new Set(deletedNodes.map((n: any) => n.id));
     const edgeIds = new Set(deletedEdges.map((e: any) => e.id));
     const nextNodes = nodes.filter((n: any) => !nodeIds.has(n.id));
@@ -1262,12 +1307,16 @@ function ProjectEditor({
 
   const deleteEdgeById = useCallback(
     (edgeId: string) => {
+      if (running) {
+        setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы удалить связь");
+        return;
+      }
       const edge = edges.find((e: any) => e.id === edgeId);
       if (!edge) return;
       setSelectedEdgeId(null);
       onDelete({ nodes: [], edges: [edge] });
     },
-    [edges, onDelete]
+    [edges, running, onDelete]
   );
 
   const openExport = async () => {
@@ -1777,6 +1826,7 @@ function ProjectEditor({
           onClose={closeModal}
           onRefresh={async () => {
             await onRefreshData();
+            await refreshValidation();
           }}
         />
       )}
@@ -2009,6 +2059,24 @@ function EdgeInspector({
   const knownSelected = allCols.filter((c) => current.includes(c.name)).map((c) => c.name);
   const checkedCount = isAll ? allCols.length : knownSelected.length;
   const rows = edgeRowsOf(edge.data);
+  const [filterDraft, setFilterDraft] = useState(rows.row_filter || "");
+  const [offsetDraft, setOffsetDraft] = useState(rows.row_offset ?? 0);
+
+  useEffect(() => {
+    setFilterDraft(rows.row_filter || "");
+    setOffsetDraft(rows.row_offset ?? 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edge.id]);
+
+  useEffect(() => {
+    if (rows.rows_mode !== "filter") return;
+    if (filterDraft === (rows.row_filter || "")) return;
+    const timer = window.setTimeout(() => {
+      onRows({ row_filter: filterDraft });
+    }, 500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterDraft, rows.rows_mode]);
 
   const toggle = (name: string) => {
     const base = isAll ? allCols.map((c) => c.name) : knownSelected;
@@ -2056,12 +2124,15 @@ function EdgeInspector({
                 value={rows.rows_mode}
                 onChange={(e) => {
                   const mode = e.target.value;
-                  onRows({
-                    rows_mode: mode,
-                    row_limit: mode === "all" || mode === "filter" ? null : rows.row_limit || 100,
-                    row_offset: mode === "range" ? rows.row_offset || 0 : 0,
-                    row_filter: mode === "filter" ? rows.row_filter : "",
-                  });
+                  if (mode === "all") {
+                    onRows({ rows_mode: mode, row_limit: null, row_offset: 0, row_filter: "" });
+                  } else if (mode === "filter") {
+                    onRows({ rows_mode: mode, row_limit: null, row_offset: 0, row_filter: filterDraft });
+                  } else if (mode === "first") {
+                    onRows({ rows_mode: mode, row_limit: rows.row_limit || 100, row_offset: 0, row_filter: "" });
+                  } else {
+                    onRows({ rows_mode: mode, row_limit: rows.row_limit || 100, row_offset: offsetDraft, row_filter: "" });
+                  }
                 }}
               >
                 <option value="all">Все строки</option>
@@ -2090,8 +2161,12 @@ function EdgeInspector({
                 <input
                   type="number"
                   min={0}
-                  value={rows.row_offset ?? 0}
-                  onChange={(e) => onRows({ row_offset: Number(e.target.value || 0) })}
+                  value={offsetDraft}
+                  onChange={(e) => {
+                    const value = Number(e.target.value || 0);
+                    setOffsetDraft(value);
+                    onRows({ row_offset: value });
+                  }}
                 />
               </label>
             )}
@@ -2099,8 +2174,16 @@ function EdgeInspector({
               <label className="field span-2">
                 <span className="field-label">SQL-условие WHERE (DuckDB)</span>
                 <input
-                  value={rows.row_filter}
-                  onChange={(e) => onRows({ row_filter: e.target.value })}
+                  value={filterDraft}
+                  onChange={(e) => setFilterDraft(e.target.value)}
+                  onBlur={() => {
+                    if (filterDraft !== (rows.row_filter || "")) onRows({ row_filter: filterDraft });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && filterDraft !== (rows.row_filter || "")) {
+                      onRows({ row_filter: filterDraft });
+                    }
+                  }}
                   placeholder="amount > 100 AND region = 'North'"
                 />
               </label>
@@ -2457,6 +2540,7 @@ function ConnectionsModal({
                   {c.kind} · {c.database}
                   {c.host ? ` · ${c.host}${c.port ? ":" + c.port : ""}` : ""}
                   {c.password_env ? ` · пароль из $${c.password_env}` : ""}
+                  {c.options ? ` · параметры: ${c.options}` : ""}
                 </div>
               </div>
               <button className="ghost danger-text small" onClick={() => remove(c.id, c.name)}>
@@ -2492,7 +2576,7 @@ function ConnectionsModal({
               </label>
               <label className="field">
                 <span className="field-label">Port</span>
-                <input type="number" value={port} onChange={(e) => setPort(e.target.value)} placeholder={kindInfo?.default_port ? String(kindInfo.default_port) : "8123"} />
+                <input type="number" value={port} onChange={(e) => setPort(e.target.value)} placeholder={kindInfo?.default_port ? String(kindInfo.default_port) : ""} />
               </label>
               <label className="field">
                 <span className="field-label">Пользователь</span>

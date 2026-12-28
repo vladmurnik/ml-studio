@@ -10,6 +10,9 @@ from .blocks import (
     connection_options_json,
     db_kinds_for_api,
     normalize_db_kind,
+    safe_connection_options_json,
+    validate_connection_port,
+    validate_password_env,
 )
 from .graph import Graph, graph_to_payload, topological_sort, validate_graph
 from .storage import Store, now_iso
@@ -92,8 +95,9 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
             continue
         seen_ids.add(connection_id)
         item = {field: connection.get(field) for field in CONNECTION_EXPORT_FIELDS}
-        if connection.get("options"):
-            item["options"] = connection.get("options")
+        safe_options = safe_connection_options_json(connection.get("options"))
+        if safe_options:
+            item["options"] = safe_options
         connections.append(item)
     return {
         "format": EXPORT_FORMAT,
@@ -203,6 +207,8 @@ def _connection_data(connection: ImportConnection) -> tuple[str, dict[str, Any]]
     try:
         kind = normalize_db_kind(connection.kind)
         options = connection_options_json(connection.options) if connection.options else None
+        port = validate_connection_port(connection.port)
+        password_env = validate_password_env(connection.password_env)
     except BlockError as exc:
         raise ProjectImportError(f"Подключение {conn_id}: {exc}") from exc
     if not (connection.name or "").strip():
@@ -216,10 +222,10 @@ def _connection_data(connection: ImportConnection) -> tuple[str, dict[str, Any]]
         "name": connection.name,
         "kind": kind,
         "host": connection.host or None,
-        "port": connection.port,
+        "port": port,
         "database": connection.database.strip(),
         "username": connection.username or None,
-        "password_env": connection.password_env or None,
+        "password_env": password_env,
         "options": options,
     }
     return conn_id, data

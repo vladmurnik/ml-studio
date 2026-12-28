@@ -192,6 +192,23 @@ def test_checkpoint_pin_stale_refresh_and_model_input(tmp_path: Path):
     df = pd.read_parquet(pred_path)
     assert "prediction" in df.columns and len(df) > 0
 
+    # exported script is self-contained: embedded model artifact and SQLite source
+    code = compile_graph(pg, pv, store)["code"]
+    script = tmp_path / "moved_pipeline.py"
+    script.write_text(code, encoding="utf-8")
+    model_path = Path(store.get_model(model_id)["path"])
+    demo_db = Path(store.list_connections()[0]["database"])
+    model_path.unlink()
+    Path(str(model_path) + ".meta.json").unlink()
+    demo_db.unlink()
+    workdir = tmp_path / "moved_run"
+    workdir.mkdir()
+    proc = subprocess.run([sys.executable, str(script)], cwd=workdir, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    out_files = list((workdir / "out").glob("*pred_out.parquet"))
+    assert out_files
+    assert "prediction" in pd.read_parquet(out_files[0]).columns
+
 
 def test_sqlite_leading_nulls_and_transform_blocks(tmp_path: Path):
     import sqlite3
@@ -492,7 +509,7 @@ def test_path_traversal_node_ids_are_safe(tmp_path: Path):
     r = store.create_run("demo", graph)
     assert execute_run(r["id"], store) == 0
     assert not (tmp_path / "escape").exists()
-    assert store.get_pin("../../escape") is not None
+    assert store.get_pin("../../escape", "demo") is not None
     assert list((tmp_path / "data" / "checkpoints").rglob("pin.json"))
 
 
@@ -625,3 +642,229 @@ def test_evaluate_metrics_are_strict_json(tmp_path: Path):
         raise ValueError(value)
 
     json.loads(text, parse_constant=reject)
+
+
+def test_checkpoint_pins_are_project_scoped_and_project_delete_keeps_models(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path / "data")
+    dbs = []
+    for i, value in enumerate((1, 2)):
+        db = tmp_path / f"cp{i}.sqlite"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE t (x INTEGER)")
+        con.execute("INSERT INTO t VALUES (?)", (value,))
+        con.commit()
+        con.close()
+        dbs.append(db)
+    cids = [
+        store.add_connection({"name": f"C{i}", "kind": "sqlite", "database": str(db)})["id"]
+        for i, db in enumerate(dbs)
+    ]
+    graph_dict = {
+        "nodes": [
+            {"id": "src", "type": "sql_source", "params": {"connection_id": cids[0], "query": "SELECT x FROM t"}, "position": {"x": 0, "y": 0}},
+            {"id": "cp", "type": "checkpoint", "params": {}, "position": {"x": 0, "y": 0}},
+            {"id": "train", "type": "train", "params": {"model_type": "linear_regression", "target": "x", "features": "x", "hyperparams": "{}", "seed": 1}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "cp", "targetHandle": "in"},
+            {"id": "e2", "source": "cp", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    # train features cannot equal target; use a second column instead
+    graph_dict["nodes"][0]["params"]["query"] = "SELECT x, x * 2 AS y FROM t"
+    graph_dict["nodes"][2]["params"].update({"target": "y", "features": "x"})
+    p1 = store.create_project("P1", graph_dict, project_id="p1")
+    graph2 = json.loads(json.dumps(graph_dict))
+    graph2["nodes"][0]["params"]["connection_id"] = cids[1]
+    p2 = store.create_project("P2", graph2, project_id="p2")
+    r1 = store.create_run(p1["id"], graph_dict)
+    assert execute_run(r1["id"], store) == 0
+    pin1 = store.get_pin("cp", "p1")
+    assert pin1 is not None and store.get_pin("cp", "p2") is None
+
+    r2 = store.create_run(p2["id"], graph2)
+    assert execute_run(r2["id"], store) == 0
+    run2 = store.get_run(r2["id"])
+    assert run2["nodes"]["cp"]["status"] == "success"
+    df2 = pd.read_parquet(run2["nodes"]["cp"]["outputs"]["out"])
+    assert df2["x"].tolist() == [2]
+    pin1_after = store.get_pin("cp", "p1")
+    assert pin1_after["output_fingerprint"] == pin1["output_fingerprint"]
+
+    # project delete removes only its own checkpoints, and keeps global saved models
+    r2b = store.create_run(p2["id"], graph2)
+    assert execute_run(r2b["id"], store) == 0
+    models_before = store.list_models()
+    assert models_before
+    store.delete_project(p2["id"])
+    assert not (store.checkpoint_root / "p2").exists()
+    assert store.get_pin("cp", "p1") is not None
+    assert store.list_models()
+    assert all(m["path"] and Path(m["path"]).exists() for m in store.list_models())
+
+
+def test_sql_source_cache_invalidates_when_connection_profile_changes(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path / "data")
+    cid = "conn_same"
+    paths = []
+    for value in (1, 2):
+        db = tmp_path / f"src{value}.sqlite"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE t (x INTEGER)")
+        con.execute("INSERT INTO t VALUES (?)", (value,))
+        con.commit()
+        con.close()
+        paths.append(db)
+    store.add_connection({"name": "A", "kind": "sqlite", "database": str(paths[0])}, connection_id=cid)
+    graph = {
+        "nodes": [{"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x FROM t"}, "position": {"x": 0, "y": 0}}],
+        "edges": [],
+    }
+    project = store.create_project("Cache", graph)
+    r1 = store.create_run(project["id"], graph)
+    assert execute_run(r1["id"], store) == 0
+    out1 = pd.read_parquet(store.get_run(r1["id"])["nodes"]["src"]["outputs"]["out"])
+    assert out1["x"].tolist() == [1]
+
+    store.delete_connection(cid)
+    store.add_connection({"name": "B", "kind": "sqlite", "database": str(paths[1])}, connection_id=cid)
+    r2 = store.create_run(project["id"], graph)
+    assert execute_run(r2["id"], store) == 0
+    run2 = store.get_run(r2["id"])
+    assert run2["nodes"]["src"]["status"] == "success"
+    out2 = pd.read_parquet(run2["nodes"]["src"]["outputs"]["out"])
+    assert out2["x"].tolist() == [2]
+
+
+def test_classification_proba_schema_matches_runtime(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path / "data")
+    db = tmp_path / "clf.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x DOUBLE, y INTEGER)")
+    con.executemany("INSERT INTO t VALUES (?, ?)", [(float(i), i % 2) for i in range(40)])
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "C", "kind": "sqlite", "database": str(db)})["id"]
+    nodes = [
+        {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x, y FROM t"}, "position": {"x": 0, "y": 0}},
+        {"id": "train", "type": "train", "params": {"model_type": "linear_svc", "target": "y", "features": "x", "hyperparams": "{}", "seed": 1}, "position": {"x": 0, "y": 0}},
+        {"id": "pred", "type": "predict", "params": {"prediction_column": "prediction"}, "position": {"x": 0, "y": 0}},
+        {"id": "calc", "type": "derive", "params": {"column": "score", "expression": "CAST(prediction AS BIGINT) + 1"}, "position": {"x": 0, "y": 0}},
+    ]
+    edges = [
+        {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        {"id": "e2", "source": "train", "sourceHandle": "model", "target": "pred", "targetHandle": "model"},
+        {"id": "e3", "source": "src", "sourceHandle": "out", "target": "pred", "targetHandle": "data"},
+        {"id": "e4", "source": "pred", "sourceHandle": "out", "target": "calc", "targetHandle": "in"},
+    ]
+    graph = {"nodes": nodes, "edges": edges}
+    validation = validate_graph(Graph.model_validate(graph), store)
+    assert validation["ok"], validation["errors"]
+    assert "prediction_proba" not in [c["name"] for c in validation["schemas"]["pred"]["out"]]
+    run = store.create_run(store.create_project("P", graph)["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    df = pd.read_parquet(result["nodes"]["pred"]["outputs"]["out"])
+    assert "prediction" in df.columns and "prediction_proba" not in df.columns
+
+    bad = json.loads(json.dumps(graph))
+    bad["nodes"][3]["params"]["expression"] = "prediction_proba"
+    bad_val = validate_graph(Graph.model_validate(bad), store)
+    assert not bad_val["ok"]
+
+    # input column named prediction_proba must be rejected to prevent duplicate/overwrite
+    dup = json.loads(json.dumps(graph))
+    dup["nodes"][0]["params"]["query"] = "SELECT x, y, x AS prediction_proba FROM t"
+    dup["nodes"][1]["params"]["model_type"] = "logistic_regression"
+    dup_val = validate_graph(Graph.model_validate(dup), store)
+    assert not dup_val["ok"]
+
+
+def test_empty_sql_schema_union_types_right_join_and_validation_guards(tmp_path: Path):
+    import duckdb
+
+    store = Store(tmp_path / "data")
+    db = tmp_path / "edge.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE items (id INTEGER, val DOUBLE, grp VARCHAR)")
+    con.executemany("INSERT INTO items VALUES (?, ?, ?)", [(1, 1.5, "a"), (2, 2.5, "b")])
+    con.execute("CREATE TABLE l (id INTEGER, lv VARCHAR)")
+    con.execute("CREATE TABLE r (id INTEGER, rv VARCHAR)")
+    con.executemany("INSERT INTO l VALUES (?, ?)", [(1, "L")])
+    con.executemany("INSERT INTO r VALUES (?, ?)", [(2, "R")])
+    con.close()
+    cid = store.add_connection({"name": "D", "kind": "duckdb", "database": str(db)})["id"]
+
+    def src(node_id, query):
+        return {"id": node_id, "type": "sql_source", "params": {"connection_id": cid, "query": query}, "position": {"x": 0, "y": 0}}
+
+    empty_graph = {"nodes": [src("src", "SELECT id, val, grp FROM items WHERE 1=0")], "edges": []}
+    v = validate_graph(Graph.model_validate(empty_graph), store)
+    assert v["ok"], v["errors"]
+    schema = {c["name"]: c["type"] for c in v["schemas"]["src"]["out"]}
+    assert schema["id"] == "BIGINT" and schema["val"] == "DOUBLE" and schema["grp"] == "VARCHAR"
+
+    union_graph = {
+        "nodes": [src("a", "SELECT id FROM items"), src("b", "SELECT grp AS id FROM items"), {"id": "u", "type": "union", "params": {}, "position": {"x": 0, "y": 0}}],
+        "edges": [
+            {"id": "e1", "source": "a", "sourceHandle": "out", "target": "u", "targetHandle": "left"},
+            {"id": "e2", "source": "b", "sourceHandle": "out", "target": "u", "targetHandle": "right"},
+        ],
+    }
+    uv = validate_graph(Graph.model_validate(union_graph), store)
+    assert not uv["ok"]
+    assert any("UNION" in e["message"] for e in uv["errors"])
+
+    join_graph = {
+        "nodes": [
+            src("left", "SELECT id, lv FROM l"),
+            src("right", "SELECT id, rv FROM r"),
+            {"id": "j", "type": "join", "params": {"how": "right", "left_on": "id", "right_on": "id"}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "left", "sourceHandle": "out", "target": "j", "targetHandle": "left"},
+            {"id": "e2", "source": "right", "sourceHandle": "out", "target": "j", "targetHandle": "right"},
+        ],
+    }
+    jv = validate_graph(Graph.model_validate(join_graph), store)
+    assert jv["ok"], jv["errors"]
+    jr = store.create_run(store.create_project("J", join_graph)["id"], join_graph)
+    assert execute_run(jr["id"], store) == 0
+    jdf = pd.read_parquet(store.get_run(jr["id"])["nodes"]["j"]["outputs"]["out"])
+    assert jdf.loc[jdf["rv"] == "R", "id"].tolist() == [2]
+
+    # hidden row fields are rejected for all/model ports
+    bad_rows = {"nodes": [src("a", "SELECT id FROM items")], "edges": []}
+    bad_rows["nodes"].append({"id": "cp", "type": "checkpoint", "params": {}, "position": {"x": 0, "y": 0}})
+    bad_rows["edges"].append({"id": "e", "source": "a", "sourceHandle": "out", "target": "cp", "targetHandle": "in", "rows_mode": "all", "row_offset": -1})
+    assert not validate_graph(Graph.model_validate(bad_rows), store)["ok"]
+
+    # hyperparams reject NaN and connection port bounds are validated
+    from mlstudio.blocks import BlockError, parse_hyperparams, validate_connection_port
+
+    try:
+        parse_hyperparams('{"alpha": NaN}')
+        raise AssertionError("NaN must be rejected")
+    except BlockError:
+        pass
+    for bad_port in (0, -1, 70000, 10**100):
+        try:
+            validate_connection_port(bad_port)
+            raise AssertionError(f"port {bad_port} must be rejected")
+        except BlockError:
+            pass
+    # oracle sid goes into DSN database instead of being ignored
+    from mlstudio.blocks import db_engine_from_profile
+
+    eng = db_engine_from_profile(
+        {"kind": "oracle", "host": "h", "port": 1521, "database": "svc", "username": "u", "options": '{"sid": "ORCL"}'}
+    )
+    assert eng.url.database == "ORCL"
+    eng.dispose()

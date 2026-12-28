@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import json
 import pprint
 import re
+from pathlib import Path
 from typing import Any
 
 from .blocks import (
@@ -12,6 +14,7 @@ from .blocks import (
     edge_rows_spec,
     parse_hyperparams,
     quote_ident,
+    safe_connection_options_json,
     split_csv,
 )
 from .graph import Graph
@@ -194,6 +197,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 "target": target,
                 "features": features,
                 "target_type": model_info.get("target_type", "DOUBLE"),
+                "has_proba": bool(model_info.get("has_proba", False)),
                 "seed": int(params.get("seed") or 0),
                 "hyperparams": hp,
             }
@@ -217,9 +221,11 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             model_id = params.get("model_id") or ""
             lines = [
                 f"def {fn}(inputs, outputs, connections):",
-                f'    src = MODEL_ARTIFACTS[{model_id!r}]["path"]',
-                '    shutil.copyfile(src, outputs["model"])',
-                '    shutil.copyfile(src + ".meta.json", outputs["model"] + ".meta.json")',
+                f'    art = MODEL_ARTIFACTS[{model_id!r}]',
+                '    with open(outputs["model"], "wb") as f:',
+                '        f.write(base64.b64decode(art["artifact_b64"]))',
+                '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
+                '        f.write(art["meta_text"])',
             ]
             functions_code.append("\n".join(lines))
             continue
@@ -274,10 +280,19 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
         raise ValueError(f"Не умею генерировать код для блока: {block_type}")
 
-    # Connections and model artifacts
+    # Connections (only those used by the graph) and embedded model artifacts
+    used_connections: set[str] = set()
+    for node in graph.nodes:
+        if node.type == "sql_source":
+            cid = params_map.get(node.id, {}).get("connection_id")
+            if cid:
+                used_connections.add(cid)
     connections = {}
+    embedded_files: dict[str, str] = {}
     for c in store.list_connections():
-        connections[c["id"]] = {
+        if c["id"] not in used_connections:
+            continue
+        entry = {
             "name": c["name"],
             "kind": c["kind"],
             "host": c.get("host"),
@@ -285,15 +300,31 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             "database": c.get("database"),
             "username": c.get("username"),
             "password_env": c.get("password_env"),
-            "options": c.get("options"),
+            "options": safe_connection_options_json(c.get("options")),
         }
+        if str(c.get("kind") or "").lower() in ("sqlite", "duckdb", "sqlite3"):
+            db_path = Path(str(c.get("database") or ""))
+            if db_path.is_file():
+                embedded_files[c["id"]] = base64.b64encode(db_path.read_bytes()).decode("ascii")
+                entry["embedded_key"] = c["id"]
+        connections[c["id"]] = entry
     model_artifacts: dict[str, dict[str, str]] = {}
     for node in graph.nodes:
         if node.type == "model_input":
             p = params_map.get(node.id, {})
             mid = p.get("model_id") or ""
             rec = store.get_model(mid) if mid else None
-            model_artifacts[mid] = {"path": rec["path"] if rec else ""}
+            if rec and Path(rec["path"]).is_file():
+                meta_text = ""
+                meta_path = Path(str(rec["path"]) + ".meta.json")
+                if meta_path.is_file():
+                    meta_text = meta_path.read_text(encoding="utf-8")
+                model_artifacts[mid] = {
+                    "artifact_b64": base64.b64encode(Path(rec["path"]).read_bytes()).decode("ascii"),
+                    "meta_text": meta_text,
+                }
+            else:
+                model_artifacts[mid] = {"artifact_b64": "", "meta_text": "{}"}
 
     model_imports: dict[str, list[str]] = {}
     for info in MODEL_TYPES.values():
@@ -307,10 +338,13 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
     helpers = '''# -*- coding: utf-8 -*-
 # Сгенерировано ML Studio. Скрипт самостоятельный: запускается без backend.
+import base64
 import json
 import math
 import os
+import re
 import shutil
+import tempfile
 
 import duckdb
 import joblib
@@ -384,7 +418,22 @@ def _parse_options(raw):
     return json.loads(text_value) if text_value else {}
 
 
+def _materialize_embedded(profile):
+    key = profile.get("embedded_key")
+    if not key or key not in EMBEDDED_FILES:
+        return profile
+    suffix = ".duckdb" if str(profile.get("kind") or "").lower() == "duckdb" else ".sqlite"
+    tmp_dir = tempfile.mkdtemp(prefix="mlstudio_db_")
+    path = os.path.join(tmp_dir, "data" + suffix)
+    with open(path, "wb") as f:
+        f.write(base64.b64decode(EMBEDDED_FILES[key]))
+    profile = dict(profile)
+    profile["database"] = path
+    return profile
+
+
 def _make_engine(profile):
+    profile = _materialize_embedded(profile)
     kind = str(profile.get("kind") or "").strip().lower()
     aliases = {
         "sqlite3": "sqlite",
@@ -414,11 +463,21 @@ def _make_engine(profile):
     if not driver:
         raise ValueError("Неизвестный тип подключения: " + str(kind))
     options = _parse_options(profile.get("options"))
-    password = os.environ.get(profile.get("password_env") or "", "") if profile.get("password_env") else ""
-    port = int(profile["port"]) if profile.get("port") else None
+    password_env = str(profile.get("password_env") or "").strip()
+    if password_env and not re.fullmatch(r"MLSTUDIO_[A-Z0-9_]+", password_env):
+        raise ValueError("password_env должен начинаться с MLSTUDIO_")
+    password = os.environ.get(password_env, "") if password_env else ""
+    port = None
+    if profile.get("port"):
+        port = int(profile["port"])
+        if not (1 <= port <= 65535):
+            raise ValueError("port должен быть от 1 до 65535")
     if kind == "oracle":
         query = {str(k): str(v) for k, v in options.items()}
-        if "service_name" not in query and "sid" not in query:
+        oracle_db = None
+        if "sid" in query and "service_name" not in query:
+            oracle_db = query.pop("sid")
+        elif "service_name" not in query:
             query["service_name"] = str(database)
         return create_engine(
             URL.create(
@@ -427,6 +486,7 @@ def _make_engine(profile):
                 password=password or None,
                 host=profile.get("host") or None,
                 port=port,
+                database=oracle_db,
                 query=query,
             )
         )
@@ -488,6 +548,7 @@ def _make_engine(profile):
         [
             helpers.rstrip(),
             f"CONNECTIONS = {connections_src}",
+            f"EMBEDDED_FILES = {embedded_files!r}",
             f"MODEL_ARTIFACTS = {models_src}",
             *functions_code,
             "\n".join(main_lines),

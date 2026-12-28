@@ -26,7 +26,10 @@ from .blocks import (
     connection_options_json,
     db_kinds_for_api,
     normalize_db_kind,
+    safe_connection_options_json,
     sql_literal,
+    validate_connection_port,
+    validate_password_env,
 )
 from .compiler import compile_graph
 from .graph import Graph, graph_to_payload, validate_graph
@@ -56,7 +59,7 @@ class ConnectionCreate(BaseModel):
     database: str | None = None
     username: str | None = None
     password_env: str | None = None
-    options: str | None = None
+    options: Any = None
 
 
 def _jsonable(value: Any) -> Any:
@@ -86,9 +89,17 @@ def create_app(store: Store | None = None) -> FastAPI:
     store = store or Store()
     app = FastAPI(title="ML Studio", version=__version__)
     app.state.store = store
+    cors_origins = [
+        item.strip()
+        for item in os.environ.get(
+            "MLSTUDIO_CORS_ORIGINS",
+            "http://127.0.0.1:8000,http://localhost:8000",
+        ).split(",")
+        if item.strip()
+    ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cors_origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -161,13 +172,20 @@ def create_app(store: Store | None = None) -> FastAPI:
     # ---------- connections ----------
     @app.get("/api/connections")
     def list_connections() -> list[dict[str, Any]]:
-        return store.list_connections()
+        items = []
+        for conn in store.list_connections():
+            safe = dict(conn)
+            safe["options"] = safe_connection_options_json(conn.get("options"))
+            items.append(safe)
+        return items
 
     @app.post("/api/connections")
     def add_connection(body: ConnectionCreate) -> dict[str, Any]:
         try:
             kind = normalize_db_kind(body.kind)
             options = connection_options_json(body.options) if body.options else None
+            port = validate_connection_port(body.port)
+            password_env = validate_password_env(body.password_env)
         except BlockError as exc:
             raise HTTPException(400, str(exc)) from exc
         if not body.name.strip():
@@ -180,6 +198,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         data = body.model_dump()
         data["kind"] = kind
         data["options"] = options
+        data["port"] = port
+        data["password_env"] = password_env
         data["database"] = body.database.strip() if body.database else None
         return store.add_connection(data)
 

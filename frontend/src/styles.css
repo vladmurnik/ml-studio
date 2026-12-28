@@ -1647,9 +1647,14 @@ code {
   transition: stroke 0.14s ease;
 }
 
-.react-flow__edge:hover .react-flow__edge-path,
-.react-flow__edge.selected .react-flow__edge-path {
+.react-flow__edge:not(.edge-error):hover .react-flow__edge-path,
+.react-flow__edge:not(.edge-error).selected .react-flow__edge-path {
   stroke: #78b1ff !important;
+  stroke-width: 2 !important;
+}
+
+.react-flow__edge.edge-error .react-flow__edge-path {
+  stroke: #ef6b7a !important;
   stroke-width: 2 !important;
 }
 

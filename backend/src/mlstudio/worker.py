@@ -95,6 +95,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
             refresh_sources=bool(run.get("refresh_sources")),
             refresh_checkpoints=run.get("refresh_checkpoints") or [],
             refresh_nonce=run_id + ":" + now_iso(),
+            project_id=project_id,
         )
         compiled = compile_graph(graph, validation, store)
         run_dir = store.run_dir(run_id)
@@ -156,7 +157,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                     shutil.rmtree(tmp_dir, ignore_errors=True)
 
                     if node.type == "checkpoint":
-                        store.save_pin(nid, p["computed_fingerprint"], p["fingerprint"])
+                        store.save_pin(nid, p["computed_fingerprint"], p["fingerprint"], project_id)
                     if node.type == "train":
                         _register_model(store, project_id, nid, run_id, str(target_dir / "model.joblib"))
                     outputs = _output_paths(target_dir, block.outputs)

@@ -29,7 +29,7 @@ def test_export_json_format_used_connections_and_no_secrets(tmp_path: Path):
             "port": 5432,
             "database": "unused",
             "username": "unused",
-            "password_env": "UNUSED_PASSWORD",
+            "password_env": "MLSTUDIO_UNUSED_PASSWORD",
         }
     )
     password_env = "MLSTUDIO_TEST_DB_PASSWORD"
@@ -261,7 +261,7 @@ def test_db_kinds_api_and_connection_options_roundtrip(tmp_path: Path):
             "host": "acct.snowflakecomputing.com",
             "database": "ANALYTICS",
             "username": "ANALYST",
-            "password_env": "SNOWFLAKE_PASSWORD",
+            "password_env": "MLSTUDIO_SNOWFLAKE_PASSWORD",
             "options": '{"warehouse": "WH", "role": "READER"}',
         },
     )
@@ -317,3 +317,62 @@ def test_import_validates_connection_fields(tmp_path: Path):
     response = client.post("/api/projects/import", json=missing_db)
     assert response.status_code == 400
     assert "базу" in str(response.json()["detail"]).lower()
+
+
+def test_connection_security_and_field_validation(tmp_path: Path):
+    store = Store(tmp_path / "data")
+    client = TestClient(create_app(store))
+
+    bad_password = client.post(
+        "/api/connections",
+        json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "password_env": "HOME"},
+    )
+    assert bad_password.status_code == 400
+    assert "MLSTUDIO_" in bad_password.text
+
+    bad_secret_option = client.post(
+        "/api/connections",
+        json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "options": {"password": "secret"}},
+    )
+    assert bad_secret_option.status_code == 400
+    assert "секрет" in bad_secret_option.text
+
+    for bad_port in (0, 70000, 10**100):
+        resp = client.post(
+            "/api/connections",
+            json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "port": bad_port},
+        )
+        assert resp.status_code == 400, (bad_port, resp.text)
+
+    ok = client.post(
+        "/api/connections",
+        json={
+            "name": "Snowflake",
+            "kind": "snowflake",
+            "host": "acct.snowflakecomputing.com",
+            "database": "ANALYTICS",
+            "username": "ANALYST",
+            "password_env": "MLSTUDIO_SNOWFLAKE_PASSWORD",
+            "options": {"warehouse": "WH", "role": "READER"},
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert '"warehouse"' in ok.json()["options"]
+
+    source = Store(tmp_path / "source")
+    base_doc = _export(TestClient(create_app(source)), "demo")
+
+    doc_bad_pw = copy.deepcopy(base_doc)
+    doc_bad_pw["connections"][0]["password_env"] = "HOME"
+    r = client.post("/api/projects/import", json=doc_bad_pw)
+    assert r.status_code == 400 and "MLSTUDIO_" in r.text
+
+    doc_bad_opt = copy.deepcopy(base_doc)
+    doc_bad_opt["connections"][0]["options"] = {"api_token": "abc"}
+    r = client.post("/api/projects/import", json=doc_bad_opt)
+    assert r.status_code == 400 and "секрет" in r.text
+
+    doc_bad_port = copy.deepcopy(base_doc)
+    doc_bad_port["connections"][0]["port"] = 100000
+    r = client.post("/api/projects/import", json=doc_bad_port)
+    assert r.status_code == 400

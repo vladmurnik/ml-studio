@@ -233,7 +233,13 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
                     inputs[port] = [dict(c) for c in src_schema]
             else:
                 rows = edge_rows_spec(edge)
-                if edge.columns or rows["mode"] != "all":
+                if (
+                    edge.columns
+                    or rows["mode"] != "all"
+                    or rows["limit"] is not None
+                    or rows["offset"] != 0
+                    or rows["filter"]
+                ):
                     errors.append({"edge_id": edge.id, "message": "Выбор колонок и строк недоступен для порта модели"})
                     inputs_ok = False
                     continue

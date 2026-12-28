@@ -199,20 +199,15 @@ class Store:
     def delete_project(self, project_id: str) -> None:
         with self.connect() as conn:
             run_rows = conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()
-            model_rows = conn.execute("SELECT path FROM models WHERE project_id = ?", (project_id,)).fetchall()
             conn.execute("DELETE FROM run_nodes WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)", (project_id,))
             conn.execute("DELETE FROM run_metrics WHERE project_id = ?", (project_id,))
-            conn.execute("DELETE FROM models WHERE project_id = ?", (project_id,))
+            # Saved models form a global reusable library; keep artifacts for other projects.
+            conn.execute("UPDATE models SET project_id = NULL WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM runs WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         for row in run_rows:
             shutil.rmtree(self.runs_root / safe_path_component(row["id"]), ignore_errors=True)
-        for row in model_rows:
-            for suffix in ("", ".meta.json"):
-                try:
-                    os.remove(row["path"] + suffix)
-                except OSError:
-                    pass
+        shutil.rmtree(self.checkpoint_root / safe_path_component(project_id), ignore_errors=True)
 
     # ---------- connections ----------
     def list_connections(self) -> list[dict[str, Any]]:
@@ -226,11 +221,13 @@ class Store:
         return dict(row) if row else None
 
     def add_connection(self, data: dict[str, Any], connection_id: str | None = None) -> dict[str, Any]:
+        from .blocks import connection_options_json, validate_connection_port, validate_password_env
+
         conn_id = connection_id or "conn_" + uuid.uuid4().hex[:8]
+        options = connection_options_json(data.get("options"))
+        port = validate_connection_port(data.get("port"))
+        password_env = validate_password_env(data.get("password_env"))
         with self.connect() as conn:
-            options = data.get("options")
-            if isinstance(options, dict):
-                options = json.dumps(options, ensure_ascii=False)
             conn.execute(
                 "INSERT OR IGNORE INTO connections (id, name, kind, host, port, database, username, password_env, options, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -239,11 +236,11 @@ class Store:
                     data.get("name") or "Без имени",
                     data.get("kind") or "sqlite",
                     data.get("host") or None,
-                    int(data["port"]) if data.get("port") not in (None, "") else None,
+                    port,
                     data.get("database") or None,
                     data.get("username") or None,
-                    data.get("password_env") or None,
-                    options or None,
+                    password_env,
+                    options,
                     now_iso(),
                 ),
             )
@@ -426,24 +423,34 @@ class Store:
     def cache_dir(self, fingerprint: str) -> Path:
         return self.cache_root / safe_path_component(fingerprint)
 
-    def checkpoint_dir(self, node_id: str, output_fingerprint: str) -> Path:
-        return self.checkpoint_root / safe_path_component(node_id) / safe_path_component(output_fingerprint)
+    def _checkpoint_base(self, node_id: str, project_id: str | None) -> Path:
+        scope = safe_path_component(project_id or "_default")
+        return self.checkpoint_root / scope / safe_path_component(node_id)
 
-    def get_pin(self, node_id: str) -> dict[str, Any] | None:
-        path = self.checkpoint_root / safe_path_component(node_id) / "pin.json"
+    def checkpoint_dir(self, node_id: str, output_fingerprint: str, project_id: str | None = None) -> Path:
+        return self._checkpoint_base(node_id, project_id) / safe_path_component(output_fingerprint)
+
+    def get_pin(self, node_id: str, project_id: str | None = None) -> dict[str, Any] | None:
+        path = self._checkpoint_base(node_id, project_id) / "pin.json"
         if not path.exists():
             return None
         try:
             pin = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return None
-        output_dir = self.checkpoint_dir(node_id, pin.get("output_fingerprint", ""))
+        output_dir = self.checkpoint_dir(node_id, pin.get("output_fingerprint", ""), project_id)
         if not output_dir.exists() or not (output_dir / ".complete").exists():
             return None
         return pin
 
-    def save_pin(self, node_id: str, source_fingerprint: str, output_fingerprint: str) -> None:
-        path = self.checkpoint_root / safe_path_component(node_id)
+    def save_pin(
+        self,
+        node_id: str,
+        source_fingerprint: str,
+        output_fingerprint: str,
+        project_id: str | None = None,
+    ) -> None:
+        path = self._checkpoint_base(node_id, project_id)
         path.mkdir(parents=True, exist_ok=True)
         (path / "pin.json").write_text(
             json.dumps({"source_fingerprint": source_fingerprint, "output_fingerprint": output_fingerprint, "updated_at": now_iso()}),
