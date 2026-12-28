@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -36,20 +36,38 @@ import {
   Validation,
 } from "./api";
 
-function BlockNode({ data, selected }: any) {
+const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
+
+function BlockNode({ id, data, selected }: any) {
   const def: BlockDef | undefined = data.def;
   const status = data.status || "";
+  const onDelete = useContext(DeleteBlockContext);
   if (!def) {
     return <div className="block-node">Неизвестный блок: {data.blockType}</div>;
   }
   return (
-    <div className={`block-node ${selected ? "selected" : ""} status-${status} cat-${def.category}`}>
+    <div className={`block-node ${selected ? "selected" : ""} status-${status}`}>
       <div className="block-head">
         <span className="block-cat">{def.category}</span>
-        {status && <span className={`node-status ${status}`}>{statusLabel(status)}</span>}
+        <div className="block-head-right">
+          {status && <span className={`node-status ${status}`}>{statusLabel(status)}</span>}
+          <button
+            type="button"
+            className="block-delete"
+            title="Удалить блок"
+            aria-label="Удалить блок"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(id);
+            }}
+          >
+            ×
+          </button>
+        </div>
       </div>
       <div className="block-title">{def.label}</div>
-      {data.stale && <div className="block-stale">checkpoint устарел</div>}
+      {data.stale && <div className="block-stale">контрольная точка устарела</div>}
       {data.error && (
         <div className="block-error" title={data.error}>
           {data.error}
@@ -442,6 +460,7 @@ function ProjectEditor({
   const [exportOpen, setExportOpen] = useState(false);
   const [exportCode, setExportCode] = useState("");
   const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
@@ -763,6 +782,19 @@ function ProjectEditor({
     saveWith(nextNodes, nextEdges, true);
   };
 
+  const deleteNodeById = useCallback(
+    (nodeId: string) => {
+      if (running) {
+        setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы удалить блок");
+        return;
+      }
+      const node = nodes.find((n: any) => n.id === nodeId);
+      if (!node) return;
+      onDelete({ nodes: [node], edges: [] });
+    },
+    [nodes, running, onDelete]
+  );
+
   const updateParam = (key: string, value: any) => {
     if (!selectedNodeId) return;
     setNodes((ns: any[]) =>
@@ -893,55 +925,76 @@ function ProjectEditor({
 
       <div className="workspace">
         <aside className="palette">
-          <div className="palette-title">Блоки</div>
-          {Object.entries(grouped).map(([category, list]) => (
-            <div className="palette-group" key={category}>
-              <div className="palette-cat">{category}</div>
-              {list.map((b) => (
-                <button className="palette-item" key={b.type} title={b.description} onClick={() => addBlock(b)}>
-                  <span>{b.label}</span>
-                  <span className="palette-plus">+</span>
+          <div className="palette-title">Библиотека блоков</div>
+          <div className="palette-subtitle">Нажмите на блок, чтобы добавить его на холст</div>
+          {Object.entries(grouped).map(([category, list]) => {
+            const collapsed = !!collapsedCats[category];
+            return (
+              <section className={`palette-group ${collapsed ? "collapsed" : ""}`} key={category}>
+                <button
+                  type="button"
+                  className="palette-cat"
+                  aria-expanded={!collapsed}
+                  onClick={() =>
+                    setCollapsedCats((prev) => ({ ...prev, [category]: !prev[category] }))
+                  }
+                >
+                  <span className="palette-caret">{collapsed ? "▸" : "▾"}</span>
+                  <span className="palette-cat-label">{category}</span>
+                  <span className="palette-count">{list.length}</span>
                 </button>
-              ))}
-            </div>
-          ))}
+                {!collapsed && (
+                  <div className="palette-list">
+                    {list.map((b) => (
+                      <button className="palette-item" key={b.type} title={b.description} onClick={() => addBlock(b)}>
+                        <span>{b.label}</span>
+                        <span className="palette-plus">+</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })}
         </aside>
 
         <main className="center-col">
           <div className="canvas-wrap">
-            <ReactFlow
-              nodes={nodes}
-              edges={edges}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
-              onConnect={onConnect}
-              onNodeClick={(_e, node) => {
-                setSelectedNodeId(node.id);
-                setSelectedEdgeId(null);
-              }}
-              onEdgeClick={(_e, edge) => {
-                setSelectedEdgeId(edge.id);
-                setSelectedNodeId(null);
-              }}
-              onPaneClick={() => {
-                setSelectedNodeId(null);
-                setSelectedEdgeId(null);
-              }}
-              onDelete={onDelete}
-              onNodeDragStop={() => setDirty(true)}
-              isValidConnection={isValidConnection}
-              nodeTypes={nodeTypes}
-              fitView
-              fitViewOptions={{ padding: 0.2 }}
-              minZoom={0.2}
-              maxZoom={1.8}
-              deleteKeyCode={["Backspace", "Delete"]}
-              proOptions={{ hideAttribution: true }}
-            >
-              <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#27324f" />
-              <Controls />
-              <MiniMap pannable zoomable nodeColor="#3b4a72" maskColor="rgba(9,13,24,0.65)" />
-            </ReactFlow>
+            <DeleteBlockContext.Provider value={deleteNodeById}>
+              <ReactFlow
+                nodes={nodes}
+                edges={edges}
+                onNodesChange={onNodesChange}
+                onEdgesChange={onEdgesChange}
+                onConnect={onConnect}
+                onNodeClick={(_e, node) => {
+                  setSelectedNodeId(node.id);
+                  setSelectedEdgeId(null);
+                }}
+                onEdgeClick={(_e, edge) => {
+                  setSelectedEdgeId(edge.id);
+                  setSelectedNodeId(null);
+                }}
+                onPaneClick={() => {
+                  setSelectedNodeId(null);
+                  setSelectedEdgeId(null);
+                }}
+                onDelete={onDelete}
+                onNodeDragStop={() => setDirty(true)}
+                isValidConnection={isValidConnection}
+                nodeTypes={nodeTypes}
+                fitView
+                fitViewOptions={{ padding: 0.2 }}
+                minZoom={0.2}
+                maxZoom={1.8}
+                deleteKeyCode={["Backspace", "Delete"]}
+                proOptions={{ hideAttribution: true }}
+              >
+                <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#27324f" />
+                <Controls />
+                <MiniMap pannable zoomable nodeColor="#3b4a72" maskColor="rgba(9,13,24,0.65)" />
+              </ReactFlow>
+            </DeleteBlockContext.Provider>
           </div>
           <ResultPanel
             preview={preview}
@@ -968,6 +1021,7 @@ function ProjectEditor({
               onParam={updateParam}
               onRunToNode={() => startRun(selectedNode.id)}
               onRefreshCheckpoint={() => startRun(selectedNode.id, [selectedNode.id])}
+              onDelete={() => deleteNodeById(selectedNode.id)}
               running={running}
             />
           ) : selectedEdge ? (
@@ -976,6 +1030,7 @@ function ProjectEditor({
               nodes={nodes}
               validation={validation}
               onColumns={(cols) => updateEdgeColumns(selectedEdge, cols)}
+              onDelete={() => onDelete({ nodes: [], edges: [selectedEdge] })}
             />
           ) : (
             <div className="inspector-empty">
@@ -983,6 +1038,9 @@ function ProjectEditor({
               <p className="muted">Выберите блок или связь на холсте, чтобы настроить параметры.</p>
               <p className="muted">
                 Соединяйте блоки за порты. После сохранения на связи таблицы появится выбор колонок.
+              </p>
+              <p className="muted">
+                Удалить блок можно крестиком в его заголовке, кнопкой в инспекторе или клавишей Delete.
               </p>
             </div>
           )}
@@ -1101,6 +1159,7 @@ function NodeInspector({
   onParam,
   onRunToNode,
   onRefreshCheckpoint,
+  onDelete,
   running,
 }: {
   node: any;
@@ -1111,6 +1170,7 @@ function NodeInspector({
   onParam: (key: string, value: any) => void;
   onRunToNode: () => void;
   onRefreshCheckpoint: () => void;
+  onDelete: () => void;
   running: boolean;
 }) {
   const schemaByPort = validation?.schemas?.[node.id] || {};
@@ -1121,11 +1181,20 @@ function NodeInspector({
           <h3>{def.label}</h3>
           <p className="muted small">{def.description}</p>
         </div>
+        <button
+          type="button"
+          className="danger small inspector-delete"
+          title="Удалить выбранный блок (Delete)"
+          onClick={onDelete}
+          disabled={running}
+        >
+          Удалить блок
+        </button>
       </div>
       <div className="node-id muted small">{node.id}</div>
       {node.data.error && <div className="box error">{node.data.error}</div>}
       {node.data.stale && (
-        <div className="box warn">Checkpoint устарел: вход изменился, но пока используется закреплённый снимок.</div>
+        <div className="box warn">Контрольная точка устарела: вход изменился, но пока используется закреплённый снимок.</div>
       )}
 
       <div className="section-title">Параметры</div>
@@ -1147,10 +1216,11 @@ function NodeInspector({
         </button>
         {def.type === "checkpoint" && (
           <button className="small" onClick={onRefreshCheckpoint} disabled={running}>
-            Пересчитать checkpoint
+            Пересчитать контрольную точку
           </button>
         )}
       </div>
+      <div className="muted small">Блок также можно удалить клавишей Delete или Backspace на холсте.</div>
 
       <div className="section-title">Выходные схемы</div>
       {def.outputs.map((p) => (
@@ -1275,11 +1345,13 @@ function EdgeInspector({
   nodes,
   validation,
   onColumns,
+  onDelete,
 }: {
   edge: any;
   nodes: any[];
   validation: Validation | null;
   onColumns: (cols: string[] | null) => void;
+  onDelete: () => void;
 }) {
   const srcNode = nodes.find((n) => n.id === edge.source);
   const dstNode = nodes.find((n) => n.id === edge.target);
@@ -1307,10 +1379,22 @@ function EdgeInspector({
 
   return (
     <div className="inspector-content">
-      <h3>Связь</h3>
-      <p className="muted small">
-        {srcNode?.data?.def?.label || edge.source} → {dstNode?.data?.def?.label || edge.target}
-      </p>
+      <div className="inspector-head">
+        <div>
+          <h3>Связь</h3>
+          <p className="muted small">
+            {srcNode?.data?.def?.label || edge.source} → {dstNode?.data?.def?.label || edge.target}
+          </p>
+        </div>
+        <button
+          type="button"
+          className="danger small inspector-delete"
+          title="Удалить выбранную связь (Delete)"
+          onClick={onDelete}
+        >
+          Удалить связь
+        </button>
+      </div>
       <div className="muted small">
         {edge.sourceHandle} → {edge.targetHandle}
       </div>

@@ -153,8 +153,8 @@ MODEL_PORT = _port("model", "Модель", "model")
 BLOCKS: dict[str, BlockDef] = {
     "sql_source": BlockDef(
         type="sql_source",
-        label="SQL-источник",
-        category="Источники",
+        label="SQL-запрос",
+        category="Источники данных",
         description="Запрос к PostgreSQL, MySQL или SQLite. Результат сохраняется в Parquet.",
         inputs=[],
         outputs=[_port("out", "Данные", "table")],
@@ -167,7 +167,7 @@ BLOCKS: dict[str, BlockDef] = {
     "model_input": BlockDef(
         type="model_input",
         label="Сохранённая модель",
-        category="Источники",
+        category="Источники данных",
         description="Загружает обученную модель из истории запусков.",
         inputs=[],
         outputs=[_port("model", "Модель", "model")],
@@ -177,7 +177,7 @@ BLOCKS: dict[str, BlockDef] = {
     "filter": BlockDef(
         type="filter",
         label="Фильтр",
-        category="Обработка",
+        category="Подготовка данных",
         description="Оставляет строки, где SQL-условие истинно.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -186,8 +186,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "derive": BlockDef(
         type="derive",
-        label="Новая колонка",
-        category="Обработка",
+        label="Вычисляемая колонка",
+        category="Подготовка данных",
         description="Добавляет вычисляемую колонку через SQL-выражение DuckDB.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -199,8 +199,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "drop_nulls": BlockDef(
         type="drop_nulls",
-        label="Убрать пустые",
-        category="Обработка",
+        label="Удалить пропуски",
+        category="Подготовка данных",
         description="Удаляет строки с NULL в выбранных колонках. Пусто — все колонки.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -210,7 +210,7 @@ BLOCKS: dict[str, BlockDef] = {
     "fill_missing": BlockDef(
         type="fill_missing",
         label="Заполнить пропуски",
-        category="Обработка",
+        category="Подготовка данных",
         description="Заполняет NULL средним, медианой, модой или константой.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -234,8 +234,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "join": BlockDef(
         type="join",
-        label="JOIN",
-        category="Обработка",
+        label="JOIN таблиц",
+        category="Совмещение и выборка",
         description="Соединяет две таблицы по ключам. Нужны два входа.",
         inputs=[_port("left", "Левая", "table"), _port("right", "Правая", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -259,8 +259,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "group_by": BlockDef(
         type="group_by",
-        label="Группировка",
-        category="Обработка",
+        label="Группировка и агрегация",
+        category="Совмещение и выборка",
         description="GROUP BY с агрегациями. Формат: total = sum(amount) на каждой строке.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -272,8 +272,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "union": BlockDef(
         type="union",
-        label="UNION ALL",
-        category="Обработка",
+        label="Объединение UNION ALL",
+        category="Совмещение и выборка",
         description="Объединяет две таблицы с одинаковыми колонками.",
         inputs=[_port("left", "Левая", "table"), _port("right", "Правая", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -282,8 +282,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "sample": BlockDef(
         type="sample",
-        label="Выборка",
-        category="Обработка",
+        label="Выборка строк",
+        category="Совмещение и выборка",
         description="Случайно, по порядку или по диапазону дат.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
@@ -309,8 +309,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "split": BlockDef(
         type="split",
-        label="Train / Test",
-        category="ML",
+        label="Разделение Train / Test",
+        category="Модели и оценка",
         description="Делит таблицу на train и test. Опционально со стратификацией.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("train", "Train", "table"), _port("test", "Test", "table")],
@@ -323,8 +323,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "train": BlockDef(
         type="train",
-        label="Обучить модель",
-        category="ML",
+        label="Обучение модели",
+        category="Модели и оценка",
         description="Обучает sklearn-модель и сохраняет артефакт.",
         inputs=[_port("train", "Train", "table")],
         outputs=[_port("model", "Модель", "model")],
@@ -340,7 +340,7 @@ BLOCKS: dict[str, BlockDef] = {
     "evaluate": BlockDef(
         type="evaluate",
         label="Оценка модели",
-        category="ML",
+        category="Модели и оценка",
         description="Считает метрики на тестовой таблице и сохраняет предсказания.",
         inputs=[_port("model", "Модель", "model"), _port("data", "Тест", "table")],
         outputs=[_port("out", "Предсказания", "table")],
@@ -349,8 +349,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "predict": BlockDef(
         type="predict",
-        label="Предсказать",
-        category="ML",
+        label="Применение модели",
+        category="Модели и оценка",
         description="Применяет модель к таблице и добавляет предсказание.",
         inputs=[_port("model", "Модель", "model"), _port("data", "Данные", "table")],
         outputs=[_port("out", "Предсказания", "table")],
@@ -359,8 +359,8 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "checkpoint": BlockDef(
         type="checkpoint",
-        label="Checkpoint",
-        category="Утилиты",
+        label="Контрольная точка",
+        category="Служебные",
         description="Закрепляет результат всего выше. Не пересчитывает предков до ручного обновления.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
