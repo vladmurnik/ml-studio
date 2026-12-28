@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import traceback
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .blocks import block_defs_for_api, sql_literal
+from .compiler import compile_graph
+from .graph import Graph, validate_graph
+from .storage import Store, now_iso
+
+
+class ProjectCreate(BaseModel):
+    name: str = "Новый проект"
+
+
+class RenameBody(BaseModel):
+    name: str
+
+
+class RunBody(BaseModel):
+    target_node_id: str | None = None
+    refresh_sources: bool = False
+    refresh_checkpoints: list[str] = Field(default_factory=list)
+
+
+class ConnectionCreate(BaseModel):
+    name: str
+    kind: str = "sqlite"
+    host: str | None = None
+    port: int | None = None
+    database: str | None = None
+    username: str | None = None
+    password_env: str | None = None
+
+
+def _jsonable(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if hasattr(value, "item"):
+        try:
+            return _jsonable(value.item())
+        except Exception:
+            pass
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def create_app(store: Store | None = None) -> FastAPI:
+    store = store or Store()
+    app = FastAPI(title="ML Studio", version=__version__)
+    app.state.store = store
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def project_or_404(project_id: str) -> dict[str, Any]:
+        p = store.get_project(project_id)
+        if not p:
+            raise HTTPException(404, "Проект не найден")
+        return p
+
+    def validate_project(project: dict[str, Any]) -> dict[str, Any]:
+        graph = Graph.model_validate(project["graph"])
+        return validate_graph(graph, store)
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "version": __version__, "data_dir": str(store.data_dir)}
+
+    @app.get("/api/blocks")
+    def blocks() -> list[dict[str, Any]]:
+        return block_defs_for_api()
+
+    # ---------- projects ----------
+    @app.get("/api/projects")
+    def list_projects() -> list[dict[str, Any]]:
+        return store.list_projects()
+
+    @app.post("/api/projects")
+    def create_project(body: ProjectCreate) -> dict[str, Any]:
+        name = body.name.strip() or "Новый проект"
+        project = store.create_project(name)
+        return {"project": project, "validation": validate_project(project)}
+
+    @app.get("/api/projects/{project_id}")
+    def get_project(project_id: str) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        return {"project": project, "validation": validate_project(project)}
+
+    @app.put("/api/projects/{project_id}/graph")
+    def save_graph(project_id: str, graph: Graph) -> dict[str, Any]:
+        project_or_404(project_id)
+        project = store.update_project_graph(project_id, graph.model_dump())
+        validation = validate_project(project)  # type: ignore[arg-type]
+        return {"project": project, "validation": validation}
+
+    @app.patch("/api/projects/{project_id}")
+    def rename_project(project_id: str, body: RenameBody) -> dict[str, Any]:
+        project_or_404(project_id)
+        project = store.rename_project(project_id, body.name.strip() or "Проект")
+        return {"project": project}
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str) -> dict[str, Any]:
+        project_or_404(project_id)
+        store.delete_project(project_id)
+        return {"ok": True}
+
+    # ---------- connections ----------
+    @app.get("/api/connections")
+    def list_connections() -> list[dict[str, Any]]:
+        return store.list_connections()
+
+    @app.post("/api/connections")
+    def add_connection(body: ConnectionCreate) -> dict[str, Any]:
+        if body.kind not in ("sqlite", "postgres", "mysql"):
+            raise HTTPException(400, "kind должен быть sqlite, postgres или mysql")
+        if not body.name.strip():
+            raise HTTPException(400, "Укажите название подключения")
+        if not (body.database or "").strip():
+            raise HTTPException(400, "Укажите базу или путь к файлу SQLite")
+        if body.kind != "sqlite":
+            if not body.host or not body.username:
+                raise HTTPException(400, "Для сервера БД укажите host и username")
+        data = body.model_dump()
+        data["database"] = body.database.strip() if body.database else None
+        return store.add_connection(data)
+
+    @app.delete("/api/connections/{connection_id}")
+    def delete_connection(connection_id: str) -> dict[str, Any]:
+        store.delete_connection(connection_id)
+        return {"ok": True}
+
+    # ---------- models ----------
+    @app.get("/api/models")
+    def list_models(project_id: str | None = None) -> list[dict[str, Any]]:
+        models = store.list_models(project_id)
+        return [
+            {
+                "id": m["id"],
+                "name": m["name"],
+                "project_id": m["project_id"],
+                "node_id": m["node_id"],
+                "run_id": m["run_id"],
+                "model_type": m["model_type"],
+                "task": m["task"],
+                "target": m["target"],
+                "features": m["features"],
+                "created_at": m["created_at"],
+            }
+            for m in models
+        ]
+
+    # ---------- runs ----------
+    @app.post("/api/projects/{project_id}/run")
+    def start_run(project_id: str, body: RunBody) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        graph = Graph.model_validate(project["graph"])
+        validation = validate_graph(graph, store)
+        if not validation["ok"]:
+            raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
+        if body.target_node_id and body.target_node_id not in {n.id for n in graph.nodes}:
+            raise HTTPException(400, "Целевой узел не найден")
+        run = store.create_run(
+            project_id,
+            project["graph"],
+            target_node_id=body.target_node_id,
+            refresh_sources=body.refresh_sources,
+            refresh_checkpoints=body.refresh_checkpoints,
+        )
+        run_id = run["id"]
+        run_dir = store.run_dir(run_id)
+        log_path = run_dir / "worker.log"
+        env = os.environ.copy()
+        env["MLSTUDIO_DATA_DIR"] = str(store.data_dir)
+        try:
+            log_file = open(log_path, "wb")
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "mlstudio.worker", run_id],
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            )
+            log_file.close()
+            store.update_run(run_id, pid=proc.pid)
+        except Exception as exc:  # noqa: BLE001
+            store.update_run(run_id, status="failed", error=f"Не удалось запустить worker: {exc}", finished_at=now_iso())
+            raise HTTPException(500, f"Не удалось запустить worker: {exc}")
+        return {"run_id": run_id, "status": "queued"}
+
+    @app.get("/api/runs/{run_id}")
+    def get_run(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if not run:
+            raise HTTPException(404, "Запуск не найден")
+        return run
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if not run:
+            raise HTTPException(404, "Запуск не найден")
+        if run["status"] not in ("queued", "running"):
+            return {"ok": True, "status": run["status"]}
+        pid = run.get("pid")
+        if pid:
+            try:
+                os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                except Exception:
+                    pass
+        store.update_run(run_id, status="cancelled", finished_at=now_iso(), error="Остановлено пользователем")
+        for nid, node in run["nodes"].items():
+            if node["status"] in ("pending", "running"):
+                store.update_run_node(run_id, nid, status="cancelled")
+        return {"ok": True, "status": "cancelled"}
+
+    @app.get("/api/projects/{project_id}/runs")
+    def list_runs(project_id: str, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
+        project_or_404(project_id)
+        return store.list_runs(project_id, limit=limit)
+
+    # ---------- preview ----------
+    @app.get("/api/projects/{project_id}/nodes/{node_id}/preview")
+    def node_preview(
+        project_id: str,
+        node_id: str,
+        run_id: str | None = None,
+        limit: int = Query(50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        project_or_404(project_id)
+        run = None
+        if run_id:
+            run = store.get_run(run_id)
+            if run is None:
+                raise HTTPException(404, "Запуск не найден")
+        else:
+            for item in store.list_runs(project_id, limit=100):
+                candidate = store.get_run(item["id"])
+                if candidate and candidate["nodes"].get(node_id, {}).get("outputs"):
+                    run = candidate
+                    break
+        if not run:
+            raise HTTPException(404, "Нет результатов для узла")
+        node_run = run["nodes"].get(node_id)
+        if not node_run or not node_run.get("outputs"):
+            raise HTTPException(404, "У узла нет результата в этом запуске")
+        outputs: dict[str, str] = node_run["outputs"]
+        # model output
+        if "model" in outputs and outputs["model"].endswith(".joblib"):
+            path = outputs["model"]
+            meta = {}
+            if os.path.exists(path + ".meta.json"):
+                with open(path + ".meta.json", encoding="utf-8") as f:
+                    meta = json.load(f)
+            return {
+                "kind": "model",
+                "run_id": run["id"],
+                "meta": meta,
+                "metrics": node_run.get("metrics"),
+            }
+        port, path = None, None
+        for name in ("out", "train", "test", "pred"):
+            if name in outputs and outputs[name].endswith(".parquet"):
+                port, path = name, outputs[name]
+                break
+        if not path:
+            for name, candidate in outputs.items():
+                if candidate.endswith(".parquet"):
+                    port, path = name, candidate
+                    break
+        if not path or not os.path.exists(path):
+            return {"kind": "none", "run_id": run["id"], "metrics": node_run.get("metrics")}
+        con = duckdb.connect()
+        try:
+            p = sql_literal(path)
+            desc = con.sql(f"DESCRIBE SELECT * FROM read_parquet({p})").fetchall()
+            columns = [{"name": str(r[0]), "type": str(r[1])} for r in desc]
+            total = con.sql(f"SELECT COUNT(*) FROM read_parquet({p})").fetchall()[0][0]
+            rows = con.sql(f"SELECT * FROM read_parquet({p}) LIMIT {int(limit)}").fetchall()
+            rows = [[_jsonable(v) for v in row] for row in rows]
+        finally:
+            con.close()
+        return {
+            "kind": "table",
+            "run_id": run["id"],
+            "port": port,
+            "columns": columns,
+            "rows": rows,
+            "total_rows": int(total),
+            "limit": limit,
+            "metrics": node_run.get("metrics"),
+            "stale": node_run.get("stale", False),
+        }
+
+    # ---------- export ----------
+    @app.get("/api/projects/{project_id}/export")
+    def export_project(project_id: str) -> Response:
+        project = project_or_404(project_id)
+        graph = Graph.model_validate(project["graph"])
+        validation = validate_graph(graph, store)
+        if not validation["ok"]:
+            raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
+        code = compile_graph(graph, validation, store)["code"]
+        filename = f"ml_pipeline_{project_id}.py"
+        return Response(
+            content=code,
+            media_type="text/x-python; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # ---------- static frontend ----------
+    frontend_dist = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    if frontend_dist.exists() and (frontend_dist / "index.html").exists():
+        app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")
+    else:
+
+        @app.get("/")
+        def frontend_missing() -> JSONResponse:
+            return JSONResponse(
+                {
+                    "message": "Frontend не собран. Выполните: cd frontend && npm install && npm run build",
+                    "api": "/api/health",
+                }
+            )
+
+    return app
+
+
+app = create_app()

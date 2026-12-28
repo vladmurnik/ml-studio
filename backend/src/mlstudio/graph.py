@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from collections import deque
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .blocks import BLOCKS, BlockError, infer_schemas, normalize_params
+
+
+class GraphNode(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    type: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    position: dict[str, float] = Field(default_factory=lambda: {"x": 0.0, "y": 0.0})
+
+
+class GraphEdge(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    source: str
+    sourceHandle: str = "out"
+    target: str
+    targetHandle: str = "in"
+    columns: list[str] | None = None
+
+
+class Graph(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    nodes: list[GraphNode] = Field(default_factory=list)
+    edges: list[GraphEdge] = Field(default_factory=list)
+
+
+def topological_sort(graph: Graph, valid_edges: list[GraphEdge] | None = None) -> tuple[list[str], bool]:
+    node_ids = [n.id for n in graph.nodes]
+    id_set = set(node_ids)
+    edges = valid_edges if valid_edges is not None else graph.edges
+    indeg = {nid: 0 for nid in node_ids}
+    adj: dict[str, list[str]] = {nid: [] for nid in node_ids}
+    for e in edges:
+        if e.source in id_set and e.target in id_set and e.source != e.target:
+            adj[e.source].append(e.target)
+            indeg[e.target] += 1
+    queue = deque(nid for nid in node_ids if indeg[nid] == 0)
+    order: list[str] = []
+    while queue:
+        nid = queue.popleft()
+        order.append(nid)
+        for nxt in adj[nid]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                queue.append(nxt)
+    has_cycle = len(order) != len(node_ids)
+    return order, has_cycle
+
+
+def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
+    errors: list[dict[str, Any]] = []
+    nodes_by_id: dict[str, GraphNode] = {}
+    for node in graph.nodes:
+        if node.id in nodes_by_id:
+            errors.append({"node_id": node.id, "message": "Дублирующийся id узла"})
+        nodes_by_id[node.id] = node
+        if node.type not in BLOCKS:
+            errors.append({"node_id": node.id, "message": f"Неизвестный тип блока: {node.type}"})
+
+    # Basic edge validation and incoming map
+    incoming: dict[tuple[str, str], GraphEdge] = {}
+    valid_edges: list[GraphEdge] = []
+    for edge in graph.edges:
+        src = nodes_by_id.get(edge.source)
+        dst = nodes_by_id.get(edge.target)
+        if src is None:
+            errors.append({"edge_id": edge.id, "message": "Источник ребра не существует"})
+            continue
+        if dst is None:
+            errors.append({"edge_id": edge.id, "message": "Приёмник ребра не существует"})
+            continue
+        if edge.source == edge.target:
+            errors.append({"edge_id": edge.id, "message": "Ребро не может соединять узел с самим собой"})
+            continue
+        if src.type not in BLOCKS or dst.type not in BLOCKS:
+            continue
+        src_block = BLOCKS[src.type]
+        dst_block = BLOCKS[dst.type]
+        out_port = next((p for p in src_block.outputs if p["name"] == edge.sourceHandle), None)
+        in_port = next((p for p in dst_block.inputs if p["name"] == edge.targetHandle), None)
+        if out_port is None:
+            errors.append({"edge_id": edge.id, "message": f"У блока {src_block.label} нет выхода {edge.sourceHandle}"})
+            continue
+        if in_port is None:
+            errors.append({"edge_id": edge.id, "message": f"У блока {dst_block.label} нет входа {edge.targetHandle}"})
+            continue
+        if out_port["type"] != in_port["type"]:
+            errors.append(
+                {
+                    "edge_id": edge.id,
+                    "message": f"Несовместимые типы портов: {out_port['type']} и {in_port['type']}",
+                }
+            )
+            continue
+        key = (edge.target, edge.targetHandle)
+        if key in incoming:
+            errors.append({"node_id": edge.target, "message": f"Вход {in_port['label']} подключён несколько раз"})
+            continue
+        incoming[key] = edge
+        valid_edges.append(edge)
+
+    order, has_cycle = topological_sort(graph, valid_edges)
+    if has_cycle:
+        errors.append({"message": "Граф содержит цикл"})
+
+    schemas: dict[str, dict[str, Any]] = {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for nid in order:
+        node = nodes_by_id[nid]
+        if node.type not in BLOCKS:
+            continue
+        block = BLOCKS[node.type]
+        try:
+            params = normalize_params(node.type, node.params)
+            normalized[nid] = params
+        except BlockError as e:
+            errors.append({"node_id": nid, "message": str(e)})
+            continue
+
+        inputs: dict[str, Any] = {}
+        inputs_ok = True
+        for inp in block.inputs:
+            port = inp["name"]
+            edge = incoming.get((nid, port))
+            if edge is None:
+                errors.append({"node_id": nid, "message": f"Не подключён вход «{inp['label']}»"})
+                inputs_ok = False
+                continue
+            src_schema = schemas.get(edge.source, {}).get(edge.sourceHandle)
+            if src_schema is None:
+                # Source itself has an error; don't spam extra errors.
+                inputs_ok = False
+                continue
+            if inp["type"] == "table":
+                if not isinstance(src_schema, list):
+                    errors.append({"edge_id": edge.id, "message": "Ожидалась таблица"})
+                    inputs_ok = False
+                    continue
+                edge_cols = edge.columns or []
+                if edge_cols:
+                    by_name = {c["name"]: c for c in src_schema}
+                    missing = [c for c in edge_cols if c not in by_name]
+                    if missing:
+                        errors.append({"edge_id": edge.id, "message": "Колонки не найдены: " + ", ".join(missing)})
+                        inputs_ok = False
+                        continue
+                    inputs[port] = [dict(by_name[c]) for c in edge_cols]
+                else:
+                    inputs[port] = [dict(c) for c in src_schema]
+            else:
+                if edge.columns:
+                    errors.append({"edge_id": edge.id, "message": "Выбор колонок недоступен для порта модели"})
+                    inputs_ok = False
+                    continue
+                inputs[port] = src_schema
+        if not inputs_ok:
+            continue
+
+        try:
+            out = infer_schemas(node.type, params, inputs, store)
+        except BlockError as e:
+            errors.append({"node_id": nid, "message": str(e)})
+            continue
+        except Exception as e:  # noqa: BLE001
+            errors.append({"node_id": nid, "message": f"Ошибка проверки схемы: {str(e).splitlines()[0][:300]}"})
+            continue
+        schemas[nid] = out
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "schemas": schemas,
+        "order": order,
+        "params": normalized,
+    }

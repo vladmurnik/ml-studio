@@ -1,0 +1,410 @@
+from __future__ import annotations
+
+import json
+import pprint
+import re
+from typing import Any
+
+from .blocks import MODEL_TYPES, build_sql, parse_hyperparams, quote_ident, split_csv
+from .graph import Graph
+
+
+def _sanitize(name: str) -> str:
+    s = re.sub(r"[^0-9a-zA-Z_]", "_", name)
+    if not s or s[0].isdigit():
+        s = "n_" + s
+    return s
+
+
+def _indent(text: str, n: int) -> str:
+    pad = " " * n
+    return "\n".join(pad + line if line.strip() else "" for line in text.splitlines())
+
+
+def _py_sql_value(sql: str, indent: int) -> str:
+    """Render SQL as a Python expression, preferably a triple-quoted string."""
+    if '"""' not in sql and "\\" not in sql:
+        lines = sql.strip().splitlines()
+        pad = " " * (indent + 4)
+        end_pad = " " * indent
+        body = "\n".join(pad + line for line in lines)
+        return f'"""{chr(10)}{body}{chr(10)}{end_pad}"""'
+    return repr(sql)
+
+
+def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[str, Any]:
+    order: list[str] = validation["order"]
+    schemas: dict[str, dict[str, Any]] = validation["schemas"]
+    params_map: dict[str, dict[str, Any]] = validation["params"]
+    nodes = {n.id: n for n in graph.nodes}
+    edges_in: dict[str, dict[str, Any]] = {}
+    for e in graph.edges:
+        edges_in.setdefault(e.target, {})[e.targetHandle] = e
+
+    fn_names: dict[str, str] = {}
+    used_names: set[str] = set()
+    for idx, nid in enumerate(order):
+        base = "step_" + _sanitize(nid)
+        name = base if base not in used_names else f"{base}_{idx}"
+        while name in used_names:
+            name += "_x"
+        used_names.add(name)
+        fn_names[nid] = name
+
+    def input_projection(nid: str, port: str) -> list[str] | None:
+        edge = edges_in.get(nid, {}).get(port)
+        if edge and edge.columns:
+            return list(edge.columns)
+        return None
+
+    def projected_input_schema(nid: str, port: str) -> Any:
+        edge = edges_in.get(nid, {}).get(port)
+        if not edge:
+            return None
+        src = schemas.get(edge.source, {}).get(edge.sourceHandle)
+        if isinstance(src, list) and edge.columns:
+            by_name = {c["name"]: c for c in src}
+            return [by_name[c] for c in edge.columns if c in by_name]
+        return src
+
+    def rel_for(nid: str, port: str) -> str:
+        base = f"read_parquet('@@{port}@@')"
+        cols = input_projection(nid, port)
+        if cols:
+            return "(SELECT " + ", ".join(quote_ident(c) for c in cols) + " FROM " + base + ")"
+        return base
+
+    functions_code: list[str] = []
+
+    for nid in order:
+        node = nodes[nid]
+        block_type = node.type
+        params = params_map[nid]
+        fn = fn_names[nid]
+
+        if block_type == "sql_source":
+            conn_id = params.get("connection_id") or ""
+            query = params.get("query") or ""
+            lines = [f"def {fn}(inputs, outputs, connections):"]
+            lines.append(f'    engine = _make_engine(connections[{conn_id!r}])')
+            lines.append("    try:")
+            lines.append("        with engine.connect() as conn:")
+            lines.append(f"            df = pd.read_sql(text({_py_sql_value(query, 8)}), conn)")
+            lines.append('        df.to_parquet(outputs["out"], index=False)')
+            lines.append("    finally:")
+            lines.append("        engine.dispose()")
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "group_by", "sample", "join", "union"):
+            rel = {}
+            in_schemas = {}
+            for inp in _block_inputs(block_type):
+                rel[inp] = rel_for(nid, inp)
+                in_schemas[inp] = projected_input_schema(nid, inp)
+            sql = build_sql(block_type, params, rel, in_schemas)["out"]
+            lines = [f"def {fn}(inputs, outputs, connections):"]
+            lines.append(f"    sql = {_py_sql_value(sql, 4)}")
+            lines.append("    sql = _fill_sql(sql, inputs)")
+            lines.append('    _duck_copy(sql, outputs["out"])')
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "checkpoint":
+            cols = input_projection(nid, "in")
+            select = ", ".join(quote_ident(c) for c in cols) if cols else "*"
+            sql = f"SELECT {select} FROM read_parquet('@@in@@')"
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f"    sql = {_py_sql_value(sql, 4)}",
+                "    sql = _fill_sql(sql, inputs)",
+                '    _duck_copy(sql, outputs["out"])',
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "split":
+            cols = input_projection(nid, "in")
+            stratify = (params.get("stratify") or "").strip()
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["in"], {cols!r})',
+            ]
+            if stratify:
+                call = (
+                    "train_test_split(\n"
+                    f"        df, test_size={float(params['test_percent']) / 100.0!r}, random_state={int(params['seed'])!r},\n"
+                    f"        stratify=df[{stratify!r}],\n"
+                    "    )"
+                )
+            else:
+                call = (
+                    "train_test_split(\n"
+                    f"        df, test_size={float(params['test_percent']) / 100.0!r}, random_state={int(params['seed'])!r}\n"
+                    "    )"
+                )
+            lines.append(f"    train_df, test_df = {call}")
+            lines.append('    train_df.to_parquet(outputs["train"], index=False)')
+            lines.append('    test_df.to_parquet(outputs["test"], index=False)')
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "train":
+            cols = input_projection(nid, "train")
+            model_type = params["model_type"]
+            info = MODEL_TYPES[model_type]
+            model_info = schemas[nid]["model"]
+            features = model_info["features"]
+            target = model_info["target"]
+            hp = parse_hyperparams(params.get("hyperparams") or "{}")
+            merged = dict(info.get("defaults", {}))
+            merged.update(hp)
+            if info.get("random_state"):
+                merged["random_state"] = int(params.get("seed") or 0)
+            kwargs = ", ".join(f"{k}={v!r}" for k, v in merged.items())
+            cls = info["cls"]
+            meta = {
+                "model_type": model_type,
+                "task": info["task"],
+                "target": target,
+                "features": features,
+                "target_type": model_info.get("target_type", "DOUBLE"),
+                "seed": int(params.get("seed") or 0),
+                "hyperparams": hp,
+            }
+            meta_src = pprint.pformat(meta, sort_dicts=False, width=110)
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["train"], {cols!r})',
+                f"    features = {features!r}",
+                f"    target = {target!r}",
+                f"    model = {cls}({kwargs})",
+                "    model.fit(df[features], df[target])",
+                '    joblib.dump(model, outputs["model"])',
+                "    meta = " + meta_src.replace("\n", "\n    "),
+                '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
+                "        json.dump(meta, f, ensure_ascii=False, indent=2)",
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "model_input":
+            model_id = params.get("model_id") or ""
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    src = MODEL_ARTIFACTS[{model_id!r}]["path"]',
+                '    shutil.copyfile(src, outputs["model"])',
+                '    shutil.copyfile(src + ".meta.json", outputs["model"] + ".meta.json")',
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type in ("evaluate", "predict"):
+            cols = input_projection(nid, "data")
+            pred_col = (params.get("prediction_column") or "prediction").strip() or "prediction"
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                '    bundle = joblib.load(inputs["model"])',
+                '    with open(inputs["model"] + ".meta.json", encoding="utf-8") as f:',
+                "        meta = json.load(f)",
+                f'    df = _read_projected(inputs["data"], {cols!r})',
+                '    X = df[meta["features"]]',
+                f"    pred_col = {pred_col!r}",
+                "    df[pred_col] = bundle.predict(X)",
+                "    proba_bin = None",
+                '    if meta["task"] == "classification" and hasattr(bundle, "predict_proba"):',
+                "        proba = bundle.predict_proba(X)",
+                "        if proba.shape[1] == 2:",
+                '            df[pred_col + "_proba"] = proba[:, 1]',
+                "            proba_bin = proba[:, 1]",
+                "        else:",
+                '            df[pred_col + "_proba"] = proba.max(axis=1)',
+                '    df.to_parquet(outputs["out"], index=False)',
+            ]
+            if block_type == "evaluate":
+                lines += [
+                    '    y_true = df[meta["target"]]',
+                    "    metrics = {}",
+                    '    if meta["task"] == "classification":',
+                    '        metrics["accuracy"] = float(accuracy_score(y_true, df[pred_col]))',
+                    '        metrics["precision"] = float(precision_score(y_true, df[pred_col], average="weighted", zero_division=0))',
+                    '        metrics["recall"] = float(recall_score(y_true, df[pred_col], average="weighted", zero_division=0))',
+                    '        metrics["f1"] = float(f1_score(y_true, df[pred_col], average="weighted", zero_division=0))',
+                    "        if proba_bin is not None:",
+                    "            try:",
+                    '                metrics["roc_auc"] = float(roc_auc_score(y_true == bundle.classes_[1], proba_bin))',
+                    "            except ValueError:",
+                    "                pass",
+                    "    else:",
+                    '        metrics["rmse"] = float(mean_squared_error(y_true, df[pred_col]) ** 0.5)',
+                    '        metrics["mae"] = float(mean_absolute_error(y_true, df[pred_col]))',
+                    '        metrics["r2"] = float(r2_score(y_true, df[pred_col]))',
+                    '    with open(outputs["out"] + ".metrics.json", "w", encoding="utf-8") as f:',
+                    "        json.dump(metrics, f, ensure_ascii=False, indent=2)",
+                ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        raise ValueError(f"Не умею генерировать код для блока: {block_type}")
+
+    # Connections and model artifacts
+    connections = {}
+    for c in store.list_connections():
+        connections[c["id"]] = {
+            "name": c["name"],
+            "kind": c["kind"],
+            "host": c.get("host"),
+            "port": c.get("port"),
+            "database": c.get("database"),
+            "username": c.get("username"),
+            "password_env": c.get("password_env"),
+        }
+    model_artifacts: dict[str, dict[str, str]] = {}
+    for node in graph.nodes:
+        if node.type == "model_input":
+            p = params_map.get(node.id, {})
+            mid = p.get("model_id") or ""
+            rec = store.get_model(mid) if mid else None
+            model_artifacts[mid] = {"path": rec["path"] if rec else ""}
+
+    helpers = '''# -*- coding: utf-8 -*-
+# Сгенерировано ML Studio. Скрипт самостоятельный: запускается без backend.
+import json
+import os
+import shutil
+
+import duckdb
+import joblib
+import pandas as pd
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL
+
+from sklearn.ensemble import (
+    HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
+from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    precision_score,
+    r2_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+
+
+def _fill_sql(sql, inputs):
+    for port, path in inputs.items():
+        sql = sql.replace("@@" + port + "@@", str(path).replace("'", "''"))
+    return sql
+
+
+def _duck_copy(sql, out_path):
+    con = duckdb.connect()
+    try:
+        out = str(out_path).replace("'", "''")
+        con.sql("COPY (" + sql + ") TO '" + out + "' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def _read_projected(path, columns):
+    df = pd.read_parquet(path)
+    if columns:
+        df = df[list(columns)]
+    return df
+
+
+def _make_engine(profile):
+    kind = profile["kind"]
+    if kind == "sqlite":
+        return create_engine("sqlite:///" + profile["database"])
+    if kind == "postgres":
+        driver = "postgresql+psycopg"
+    elif kind == "mysql":
+        driver = "mysql+pymysql"
+    else:
+        raise ValueError("Неизвестный тип подключения: " + str(kind))
+    password = os.environ.get(profile.get("password_env") or "", "")
+    url = URL.create(
+        driver,
+        username=profile.get("username") or None,
+        password=password or None,
+        host=profile.get("host") or None,
+        port=profile.get("port") or None,
+        database=profile.get("database") or None,
+    )
+    return create_engine(url)
+'''
+
+    connections_src = pprint.pformat(connections, sort_dicts=False, width=110, compact=False)
+    models_src = pprint.pformat(model_artifacts, sort_dicts=False, width=110)
+
+    main_lines = ['def main(output_dir="out"):', "    os.makedirs(output_dir, exist_ok=True)"]
+    var_names: dict[tuple[str, str], str] = {}
+    for idx, nid in enumerate(order):
+        node = nodes[nid]
+        for port in [p["name"] for p in _block_outputs(node.type)]:
+            ext = ".joblib" if _output_type(node.type, port) == "model" else ".parquet"
+            var = f"p{idx}_{_sanitize(port)}"
+            var_names[(nid, port)] = var
+            filename = f"{idx:02d}_{_sanitize(nid)}_{_sanitize(port)}{ext}"
+            main_lines.append(f'    {var} = os.path.join(output_dir, "{filename}")')
+        in_args = []
+        for inp in _block_inputs_def(node.type):
+            edge = edges_in.get(nid, {}).get(inp["name"])
+            if edge is not None:
+                src_var = var_names.get((edge.source, edge.sourceHandle), "None")
+                in_args.append(f"{inp['name']!r}: {src_var}")
+        out_args = []
+        for outp in _block_outputs(node.type):
+            out_args.append(f"{outp['name']!r}: {var_names[(nid, outp['name'])]}")
+        main_lines.append(
+            f"    {fn_names[nid]}({{{', '.join(in_args)}}}, {{{', '.join(out_args)}}}, CONNECTIONS)"
+        )
+    main_lines.append('    print("Готово. Результаты: " + os.path.abspath(output_dir))')
+    main_lines.append("")
+    main_lines.append('if __name__ == "__main__":')
+    main_lines.append("    main()")
+
+    code = "\n\n".join(
+        [
+            helpers.rstrip(),
+            f"CONNECTIONS = {connections_src}",
+            f"MODEL_ARTIFACTS = {models_src}",
+            *functions_code,
+            "\n".join(main_lines),
+        ]
+    ) + "\n"
+    return {"code": code, "functions": fn_names, "order": order}
+
+
+# port metadata localized here to avoid cirular imports
+def _block_inputs(block_type: str) -> list[str]:
+    return [p["name"] for p in _block_inputs_def(block_type)]
+
+
+def _block_inputs_def(block_type: str) -> list[dict[str, str]]:
+    from .blocks import BLOCKS
+
+    return BLOCKS[block_type].inputs
+
+
+def _block_outputs(block_type: str) -> list[dict[str, str]]:
+    from .blocks import BLOCKS
+
+    return BLOCKS[block_type].outputs
+
+
+def _output_type(block_type: str, port: str) -> str:
+    for p in _block_outputs(block_type):
+        if p["name"] == port:
+            return p["type"]
+    return "table"

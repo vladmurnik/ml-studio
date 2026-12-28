@@ -1,0 +1,559 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, data_dir: str | Path | None = None):
+        if data_dir is None:
+            root = Path(__file__).resolve().parents[3]
+            data_dir = os.environ.get("MLSTUDIO_DATA_DIR", root / "data")
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "app.db"
+        self.cache_root = self.data_dir / "cache"
+        self.checkpoint_root = self.data_dir / "checkpoints"
+        self.artifacts_root = self.data_dir / "artifacts"
+        self.runs_root = self.data_dir / "runs"
+        for path in (self.cache_root, self.checkpoint_root, self.artifacts_root / "models", self.runs_root):
+            path.mkdir(parents=True, exist_ok=True)
+        self.init_db()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def init_db(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    graph_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS connections (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    host TEXT,
+                    port INTEGER,
+                    database TEXT,
+                    username TEXT,
+                    password_env TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    target_node_id TEXT,
+                    refresh_sources INTEGER NOT NULL DEFAULT 0,
+                    refresh_checkpoints TEXT NOT NULL DEFAULT '[]',
+                    graph_json TEXT NOT NULL,
+                    code_path TEXT,
+                    error TEXT,
+                    pid INTEGER,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS run_nodes (
+                    run_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    fingerprint TEXT,
+                    outputs_json TEXT,
+                    metrics_json TEXT,
+                    error TEXT,
+                    duration_ms REAL,
+                    stale INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (run_id, node_id)
+                );
+                CREATE TABLE IF NOT EXISTS run_metrics (
+                    run_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    PRIMARY KEY (run_id, node_id, metric)
+                );
+                CREATE TABLE IF NOT EXISTS models (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    node_id TEXT,
+                    run_id TEXT,
+                    name TEXT NOT NULL,
+                    model_type TEXT NOT NULL,
+                    task TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    features_json TEXT NOT NULL,
+                    meta_json TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+        if count == 0:
+            self._seed_demo()
+
+    # ---------- projects ----------
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+        result = []
+        for row in rows:
+            graph = json.loads(row["graph_json"])
+            result.append(
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "node_count": len(graph.get("nodes", [])),
+                    "edge_count": len(graph.get("edges", [])),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+            )
+        return result
+
+    def create_project(self, name: str, graph: dict[str, Any] | None = None, project_id: str | None = None) -> dict[str, Any]:
+        project_id = project_id or "p_" + uuid.uuid4().hex[:10]
+        graph = graph or {"nodes": [], "edges": []}
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO projects (id, name, graph_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (project_id, name, json.dumps(graph, ensure_ascii=False), ts, ts),
+            )
+        return self.get_project(project_id)
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "graph": json.loads(row["graph_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def update_project_graph(self, project_id: str, graph: dict[str, Any]) -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE projects SET graph_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(graph, ensure_ascii=False), ts, project_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_project(project_id)
+
+    def rename_project(self, project_id: str, name: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            conn.execute("UPDATE projects SET name = ?, updated_at = ? WHERE id = ?", (name, now_iso(), project_id))
+        return self.get_project(project_id)
+
+    def delete_project(self, project_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+    # ---------- connections ----------
+    def list_connections(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM connections ORDER BY created_at").fetchall()
+        return [dict(row) for row in rows]
+
+    def get_connection(self, connection_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM connections WHERE id = ?", (connection_id,)).fetchone()
+        return dict(row) if row else None
+
+    def add_connection(self, data: dict[str, Any]) -> dict[str, Any]:
+        conn_id = "conn_" + uuid.uuid4().hex[:8]
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO connections (id, name, kind, host, port, database, username, password_env, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    conn_id,
+                    data.get("name") or "Без имени",
+                    data.get("kind") or "sqlite",
+                    data.get("host") or None,
+                    int(data["port"]) if data.get("port") not in (None, "") else None,
+                    data.get("database") or None,
+                    data.get("username") or None,
+                    data.get("password_env") or None,
+                    now_iso(),
+                ),
+            )
+        return self.get_connection(conn_id)  # type: ignore[return-value]
+
+    def delete_connection(self, connection_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM connections WHERE id = ?", (connection_id,))
+
+    # ---------- runs ----------
+    def create_run(
+        self,
+        project_id: str,
+        graph: dict[str, Any],
+        target_node_id: str | None = None,
+        refresh_sources: bool = False,
+        refresh_checkpoints: list[str] | None = None,
+    ) -> dict[str, Any]:
+        run_id = "run_" + uuid.uuid4().hex[:10]
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO runs (id, project_id, status, target_node_id, refresh_sources, refresh_checkpoints, graph_json, created_at) "
+                "VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    project_id,
+                    target_node_id,
+                    int(refresh_sources),
+                    json.dumps(refresh_checkpoints or []),
+                    json.dumps(graph, ensure_ascii=False),
+                    now_iso(),
+                ),
+            )
+            for node in graph.get("nodes", []):
+                conn.execute(
+                    "INSERT OR IGNORE INTO run_nodes (run_id, node_id, status) VALUES (?, ?, 'pending')",
+                    (run_id, node["id"]),
+                )
+        return self.get_run(run_id)  # type: ignore[return-value]
+
+    def update_run(self, run_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        values = list(fields.values()) + [run_id]
+        with self.connect() as conn:
+            conn.execute(f"UPDATE runs SET {cols} WHERE id = ?", values)
+
+    def update_run_node(self, run_id: str, node_id: str, **fields: Any) -> None:
+        if "outputs" in fields:
+            fields["outputs_json"] = json.dumps(fields.pop("outputs"), ensure_ascii=False)
+        if "metrics" in fields:
+            fields["metrics_json"] = json.dumps(fields.pop("metrics"), ensure_ascii=False)
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        values = list(fields.values()) + [run_id, node_id]
+        with self.connect() as conn:
+            conn.execute(f"UPDATE run_nodes SET {cols} WHERE run_id = ? AND node_id = ?", values)
+
+    def add_run_metrics(self, run_id: str, project_id: str, node_id: str, metrics: dict[str, Any]) -> None:
+        with self.connect() as conn:
+            for key, value in metrics.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO run_metrics (run_id, project_id, node_id, metric, value) VALUES (?, ?, ?, ?, ?)",
+                        (run_id, project_id, node_id, key, float(value)),
+                    )
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                return None
+            nodes = conn.execute("SELECT * FROM run_nodes WHERE run_id = ?", (run_id,)).fetchall()
+            metrics = conn.execute("SELECT * FROM run_metrics WHERE run_id = ?", (run_id,)).fetchall()
+        data = dict(row)
+        data["refresh_sources"] = bool(data["refresh_sources"])
+        data["refresh_checkpoints"] = json.loads(data.pop("refresh_checkpoints") or "[]")
+        data.pop("graph_json", None)
+        node_map = {}
+        for n in nodes:
+            nd = dict(n)
+            nd["outputs"] = json.loads(nd.pop("outputs_json") or "null")
+            nd["metrics"] = json.loads(nd.pop("metrics_json") or "null")
+            nd["stale"] = bool(nd["stale"])
+            node_map[nd["node_id"]] = nd
+        data["nodes"] = node_map
+        data["metrics"] = {}
+        for m in metrics:
+            data["metrics"].setdefault(m["node_id"], {})[m["metric"]] = m["value"]
+        return data
+
+    def get_run_graph(self, run_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT graph_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+        return json.loads(row["graph_json"]) if row else None
+
+    def list_runs(self, project_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?", (project_id, limit)
+            ).fetchall()
+            metrics_rows = conn.execute(
+                "SELECT run_id, node_id, metric, value FROM run_metrics WHERE project_id = ?", (project_id,)
+            ).fetchall()
+        metrics_by_run: dict[str, dict[str, dict[str, float]]] = {}
+        for m in metrics_rows:
+            metrics_by_run.setdefault(m["run_id"], {}).setdefault(m["node_id"], {})[m["metric"]] = m["value"]
+        result = []
+        for row in rows:
+            result.append(
+                {
+                    "id": row["id"],
+                    "project_id": row["project_id"],
+                    "status": row["status"],
+                    "target_node_id": row["target_node_id"],
+                    "refresh_sources": bool(row["refresh_sources"]),
+                    "created_at": row["created_at"],
+                    "started_at": row["started_at"],
+                    "finished_at": row["finished_at"],
+                    "error": row["error"],
+                    "metrics": metrics_by_run.get(row["id"], {}),
+                }
+            )
+        return result
+
+    def latest_run_success(self, project_id: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM runs WHERE project_id = ? AND status = 'success' ORDER BY created_at DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        return row["id"] if row else None
+
+    # ---------- models ----------
+    def add_model(self, data: dict[str, Any]) -> dict[str, Any]:
+        model_id = data.get("id") or "model_" + uuid.uuid4().hex[:8]
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO models (id, project_id, node_id, run_id, name, model_type, task, target, features_json, meta_json, path, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    model_id,
+                    data.get("project_id"),
+                    data.get("node_id"),
+                    data.get("run_id"),
+                    data.get("name") or data.get("model_type") or "model",
+                    data["model_type"],
+                    data["task"],
+                    data["target"],
+                    json.dumps(data.get("features", [])),
+                    json.dumps(data.get("meta", {})),
+                    data["path"],
+                    now_iso(),
+                ),
+            )
+        return self.get_model(model_id)  # type: ignore[return-value]
+
+    def _model_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["features"] = json.loads(data.pop("features_json") or "[]")
+        data["meta"] = json.loads(data.pop("meta_json") or "{}")
+        return data
+
+    def get_model(self, model_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+        return self._model_row(row) if row else None
+
+    def list_models(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if project_id:
+                rows = conn.execute("SELECT * FROM models WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM models ORDER BY created_at DESC").fetchall()
+        return [self._model_row(r) for r in rows]
+
+    # ---------- checkpoints & paths ----------
+    def cache_dir(self, fingerprint: str) -> Path:
+        return self.cache_root / fingerprint
+
+    def checkpoint_dir(self, node_id: str, output_fingerprint: str) -> Path:
+        return self.checkpoint_root / node_id / output_fingerprint
+
+    def get_pin(self, node_id: str) -> dict[str, Any] | None:
+        path = self.checkpoint_root / node_id / "pin.json"
+        if not path.exists():
+            return None
+        try:
+            pin = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        output_dir = self.checkpoint_dir(node_id, pin.get("output_fingerprint", ""))
+        if not output_dir.exists() or not (output_dir / ".complete").exists():
+            return None
+        return pin
+
+    def save_pin(self, node_id: str, source_fingerprint: str, output_fingerprint: str) -> None:
+        path = self.checkpoint_root / node_id
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "pin.json").write_text(
+            json.dumps({"source_fingerprint": source_fingerprint, "output_fingerprint": output_fingerprint, "updated_at": now_iso()}),
+            encoding="utf-8",
+        )
+
+    def run_dir(self, run_id: str) -> Path:
+        path = self.runs_root / run_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    # ---------- demo ----------
+    def _seed_demo(self) -> None:
+        demo_db = self.data_dir / "demo.sqlite"
+        if not demo_db.exists():
+            self._create_demo_db(demo_db)
+        conn = self.add_connection(
+            {
+                "name": "Demo SQLite (churn)",
+                "kind": "sqlite",
+                "database": str(demo_db),
+            }
+        )
+        conn_id = conn["id"]
+        graph = {
+            "nodes": [
+                {
+                    "id": "src_customers",
+                    "type": "sql_source",
+                    "params": {
+                        "connection_id": conn_id,
+                        "query": "SELECT customer_id, age, region, churn FROM customers",
+                    },
+                    "position": {"x": 40, "y": 60},
+                },
+                {
+                    "id": "fill_age",
+                    "type": "fill_missing",
+                    "params": {"columns": "age", "strategy": "mean", "value": ""},
+                    "position": {"x": 330, "y": 60},
+                },
+                {
+                    "id": "src_orders",
+                    "type": "sql_source",
+                    "params": {
+                        "connection_id": conn_id,
+                        "query": "SELECT customer_id, amount FROM orders",
+                    },
+                    "position": {"x": 40, "y": 310},
+                },
+                {
+                    "id": "agg_orders",
+                    "type": "group_by",
+                    "params": {
+                        "group_columns": "customer_id",
+                        "aggregations": "total_amount = sum(amount)\norders = count(*)",
+                    },
+                    "position": {"x": 330, "y": 310},
+                },
+                {
+                    "id": "join_orders",
+                    "type": "join",
+                    "params": {"how": "left", "left_on": "customer_id", "right_on": "customer_id"},
+                    "position": {"x": 630, "y": 180},
+                },
+                {
+                    "id": "fill_amount",
+                    "type": "fill_missing",
+                    "params": {"columns": "total_amount, orders", "strategy": "constant", "value": "0"},
+                    "position": {"x": 900, "y": 180},
+                },
+                {
+                    "id": "split_data",
+                    "type": "split",
+                    "params": {"test_percent": 25, "seed": 42, "stratify": "churn"},
+                    "position": {"x": 1170, "y": 180},
+                },
+                {
+                    "id": "train_model",
+                    "type": "train",
+                    "params": {
+                        "model_type": "random_forest_classifier",
+                        "target": "churn",
+                        "features": "age, total_amount, orders",
+                        "hyperparams": "{}",
+                        "seed": 42,
+                    },
+                    "position": {"x": 1460, "y": 60},
+                },
+                {
+                    "id": "evaluate_model",
+                    "type": "evaluate",
+                    "params": {"prediction_column": "prediction"},
+                    "position": {"x": 1750, "y": 180},
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": "src_customers", "sourceHandle": "out", "target": "fill_age", "targetHandle": "in"},
+                {"id": "e2", "source": "fill_age", "sourceHandle": "out", "target": "join_orders", "targetHandle": "left"},
+                {"id": "e3", "source": "src_orders", "sourceHandle": "out", "target": "agg_orders", "targetHandle": "in"},
+                {"id": "e4", "source": "agg_orders", "sourceHandle": "out", "target": "join_orders", "targetHandle": "right"},
+                {"id": "e5", "source": "join_orders", "sourceHandle": "out", "target": "fill_amount", "targetHandle": "in"},
+                {"id": "e6", "source": "fill_amount", "sourceHandle": "out", "target": "split_data", "targetHandle": "in"},
+                {"id": "e7", "source": "split_data", "sourceHandle": "train", "target": "train_model", "targetHandle": "train"},
+                {"id": "e8", "source": "train_model", "sourceHandle": "model", "target": "evaluate_model", "targetHandle": "model"},
+                {"id": "e9", "source": "split_data", "sourceHandle": "test", "target": "evaluate_model", "targetHandle": "data"},
+            ],
+        }
+        self.create_project("Demo: churn prediction", graph, project_id="demo")
+
+    @staticmethod
+    def _create_demo_db(path: Path) -> None:
+        rng = random.Random(7)
+        con = sqlite3.connect(path)
+        con.executescript(
+            """
+            CREATE TABLE customers (
+                customer_id INTEGER PRIMARY KEY,
+                name TEXT,
+                age REAL,
+                region TEXT,
+                churn INTEGER
+            );
+            CREATE TABLE orders (
+                order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER,
+                amount REAL,
+                order_date TEXT
+            );
+            """
+        )
+        regions = ["North", "South", "East", "West"]
+        customers = []
+        orders = []
+        for cid in range(1, 261):
+            age = rng.randint(18, 70)
+            age_db = None if rng.random() < 0.06 else float(age)
+            n_orders = rng.choice([0, 1, 1, 2, 2, 3, 4, 5])
+            total = 0.0
+            for _ in range(n_orders):
+                amount = round(rng.uniform(10, 200), 2)
+                total += amount
+                day = rng.randint(1, 28)
+                month = rng.randint(1, 12)
+                orders.append((cid, amount, f"2025-{month:02d}-{day:02d}"))
+            logit = -0.6 + 0.04 * age - 0.22 * n_orders - 0.003 * total
+            p = 1 / (1 + math.exp(-logit))
+            churn = 1 if rng.random() < p else 0
+            customers.append((cid, f"Customer {cid}", age_db, rng.choice(regions), churn))
+        con.executemany("INSERT INTO customers (customer_id, name, age, region, churn) VALUES (?, ?, ?, ?, ?)", customers)
+        con.executemany("INSERT INTO orders (customer_id, amount, order_date) VALUES (?, ?, ?)", orders)
+        con.commit()
+        con.close()
