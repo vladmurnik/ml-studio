@@ -71,6 +71,11 @@ class FillMissingParams(BaseModel):
     value: str = ""
 
 
+class EncodeCategoriesParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    columns: str = ""
+
+
 class JoinParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     how: str = "inner"
@@ -231,6 +236,16 @@ BLOCKS: dict[str, BlockDef] = {
             _field("value", "Константа", "text", "", placeholder="0"),
         ],
         params_model=FillMissingParams,
+    ),
+    "encode_categories": BlockDef(
+        type="encode_categories",
+        label="Кодирование категорий",
+        category="Подготовка данных",
+        description="Заменяет выбранные колонки целочисленными кодами категорий (DENSE_RANK), чтобы использовать их как числовые признаки модели.",
+        inputs=[_port("in", "Данные", "table")],
+        outputs=[_port("out", "Данные", "table")],
+        fields=[_field("columns", "Колонки (через запятую)", "text", "", placeholder="region, segment")],
+        params_model=EncodeCategoriesParams,
     ),
     "join": BlockDef(
         type="join",
@@ -636,6 +651,28 @@ def build_sql(
                 raise BlockError(f"Неизвестная стратегия: {strategy}")
             replacements.append(f"{expr} AS {qc}")
         return {"out": f"SELECT * REPLACE ({', '.join(replacements)}) FROM {rel['in']}"}
+    if block_type == "encode_categories":
+        cols = split_csv(params.get("columns") or "")
+        if not cols:
+            raise BlockError("Укажите хотя бы одну колонку для кодирования")
+        duplicates = sorted({c for c in cols if cols.count(c) > 1})
+        if duplicates:
+            raise BlockError("Колонки указаны повторно: " + ", ".join(duplicates))
+        if input_schemas and "in" in input_schemas:
+            schema = input_schemas.get("in") or []
+            by_name = {c["name"]: c["type"] for c in schema}
+            for col in cols:
+                col_type = by_name.get(col)
+                if col_type is None:
+                    raise BlockError(f"Колонка не найдена: {col}")
+                if is_numeric_type(col_type):
+                    raise BlockError(f"Колонка {col} уже числовая ({col_type}), кодирование не требуется")
+        replacements = []
+        for col in cols:
+            qc = q(col)
+            expr = f"CASE WHEN {qc} IS NULL THEN NULL ELSE DENSE_RANK() OVER (ORDER BY {qc}) END"
+            replacements.append(f"{expr} AS {qc}")
+        return {"out": f"SELECT * REPLACE ({', '.join(replacements)}) FROM {rel['in']}"}
     if block_type == "join":
         how = (params.get("how") or "inner").lower()
         join_kw = {"inner": "JOIN", "left": "LEFT JOIN", "right": "RIGHT JOIN", "full": "FULL OUTER JOIN"}.get(how)
@@ -775,7 +812,7 @@ def infer_schemas(
             raise BlockError("Запрос не вернул колонок")
         return {"out": schema}
 
-    if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "group_by", "sample"):
+    if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "encode_categories", "group_by", "sample"):
         schema = inputs.get("in")
         if not isinstance(schema, list):
             raise BlockError("Нет схемы входных данных")

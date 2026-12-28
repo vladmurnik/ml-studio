@@ -343,7 +343,37 @@ function ProjectsPage({
 }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [err, setErr] = useState(error);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  async function importProject(file: File) {
+    setImporting(true);
+    setErr("");
+    try {
+      const text = await file.text();
+      let payload: unknown;
+      try {
+        payload = JSON.parse(text);
+      } catch (e) {
+        setErr("Некорректный JSON: " + errorMessage(e));
+        return;
+      }
+      const res = await api<{ project: Project; validation: Validation; connections_added: number }>(
+        "/api/projects/import",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      );
+      await onReload();
+      onOpen(res.project.id);
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setImporting(false);
+    }
+  }
 
   async function createProject() {
     const title = name.trim() || "Новый проект";
@@ -389,8 +419,22 @@ function ProjectsPage({
               if (e.key === "Enter") createProject();
             }}
           />
-          <button className="primary" onClick={createProject} disabled={busy}>
+          <button className="primary" onClick={createProject} disabled={busy || importing}>
             Создать проект
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".json,application/json"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) importProject(file);
+            }}
+          />
+          <button type="button" onClick={() => fileRef.current?.click()} disabled={busy || importing}>
+            {importing ? "Импорт…" : "Импорт JSON"}
           </button>
         </div>
       </header>
@@ -461,6 +505,11 @@ function ProjectEditor({
   const [exportCode, setExportCode] = useState("");
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
+  const [paletteSearch, setPaletteSearch] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [exportJsonBusy, setExportJsonBusy] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
@@ -847,17 +896,92 @@ function ProjectEditor({
     }
   };
 
+  const exportJson = async () => {
+    if (exportJsonBusy) return;
+    setExportJsonBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const saved = await saveWith(nodes, edges, true);
+      if (!saved) return;
+      if (!saved.ok) {
+        setError("Экспорт JSON невозможен: " + saved.errors.map((e) => e.message).join("; "));
+        return;
+      }
+      const res = await fetch(`/api/projects/${projectId}/export/json`);
+      if (!res.ok) throw new Error(await readError(res));
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mlstudio_project_${projectId}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (e) {
+      setError("Ошибка экспорта JSON: " + errorMessage(e));
+    } finally {
+      setExportJsonBusy(false);
+    }
+  };
+
+  const startRename = () => {
+    setRenameValue(project?.name || "");
+    setRenaming(true);
+  };
+
+  const cancelRename = () => {
+    setRenaming(false);
+    setRenameValue("");
+  };
+
+  const submitRename = async () => {
+    const nextName = renameValue.trim();
+    if (!nextName) {
+      setError("Название проекта не может быть пустым");
+      return;
+    }
+    if (nextName === project?.name) {
+      cancelRename();
+      return;
+    }
+    setRenameBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await api<{ project: Project }>(`/api/projects/${projectId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: nextName }),
+      });
+      setProject((prev) => (prev ? { ...prev, ...res.project } : res.project));
+      setRenaming(false);
+      setRenameValue("");
+      setNotice("Проект переименован");
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setRenameBusy(false);
+    }
+  };
+
   const closeModal = () => {
     setHistoryOpen(false);
     setExportOpen(false);
     setConnectionsOpen(false);
   };
 
+  const paletteQuery = paletteSearch.trim().toLowerCase();
+  const searching = paletteQuery.length > 0;
   const grouped = useMemo(() => {
     const g: Record<string, BlockDef[]> = {};
-    for (const b of blocks) (g[b.category] ||= []).push(b);
+    for (const b of blocks) {
+      if (searching) {
+        const hay = `${b.label} ${b.description} ${b.category}`.toLowerCase();
+        if (!hay.includes(paletteQuery)) continue;
+      }
+      (g[b.category] ||= []).push(b);
+    }
     return g;
-  }, [blocks]);
+  }, [blocks, paletteQuery, searching]);
 
   if (loadingProject) {
     return <div className="center-screen">Загрузка проекта…</div>;
@@ -878,7 +1002,46 @@ function ProjectEditor({
           ← Проекты
         </button>
         <div className="project-title">
-          <strong>{project?.name || "Проект"}</strong>
+          {renaming ? (
+            <form
+              className="rename-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitRename();
+              }}
+            >
+              <input
+                autoFocus
+                value={renameValue}
+                onChange={(e) => setRenameValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") cancelRename();
+                }}
+                aria-label="Новое название проекта"
+                disabled={renameBusy}
+              />
+              <button type="submit" className="small primary" disabled={renameBusy || !renameValue.trim()}>
+                OK
+              </button>
+              <button type="button" className="small ghost" onClick={cancelRename} disabled={renameBusy}>
+                ×
+              </button>
+            </form>
+          ) : (
+            <>
+              <strong>{project?.name || "Проект"}</strong>
+              <button
+                type="button"
+                className="ghost icon-button"
+                title="Переименовать проект"
+                aria-label="Переименовать проект"
+                onClick={startRename}
+                disabled={!project}
+              >
+                ✎
+              </button>
+            </>
+          )}
           {dirty && <span className="dirty-badge">не сохранено</span>}
         </div>
         <div className="top-actions">
@@ -910,6 +1073,9 @@ function ProjectEditor({
             История
           </button>
           <button onClick={openExport}>Экспорт Python</button>
+          <button onClick={exportJson} disabled={exportJsonBusy}>
+            {exportJsonBusy ? "Экспорт…" : "Экспорт JSON"}
+          </button>
           <button onClick={() => setConnectionsOpen(true)}>Подключения</button>
         </div>
       </header>
@@ -927,17 +1093,31 @@ function ProjectEditor({
         <aside className="palette">
           <div className="palette-title">Библиотека блоков</div>
           <div className="palette-subtitle">Нажмите на блок, чтобы добавить его на холст</div>
+          <div className="palette-search">
+            <input
+              type="search"
+              value={paletteSearch}
+              onChange={(e) => setPaletteSearch(e.target.value)}
+              placeholder="Поиск блоков…"
+              aria-label="Поиск блоков"
+            />
+          </div>
+          {searching && Object.keys(grouped).length === 0 && (
+            <div className="palette-empty muted">Ничего не найдено</div>
+          )}
           {Object.entries(grouped).map(([category, list]) => {
-            const collapsed = !!collapsedCats[category];
+            const collapsed = !searching && !!collapsedCats[category];
             return (
               <section className={`palette-group ${collapsed ? "collapsed" : ""}`} key={category}>
                 <button
                   type="button"
                   className="palette-cat"
                   aria-expanded={!collapsed}
-                  onClick={() =>
-                    setCollapsedCats((prev) => ({ ...prev, [category]: !prev[category] }))
-                  }
+                  onClick={() => {
+                    if (!searching) {
+                      setCollapsedCats((prev) => ({ ...prev, [category]: !prev[category] }));
+                    }
+                  }}
                 >
                   <span className="palette-caret">{collapsed ? "▸" : "▾"}</span>
                   <span className="palette-cat-label">{category}</span>

@@ -96,7 +96,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             functions_code.append("\n".join(lines))
             continue
 
-        if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "group_by", "sample", "join", "union"):
+        if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "encode_categories", "group_by", "sample", "join", "union"):
             rel = {}
             in_schemas = {}
             for inp in _block_inputs(block_type):

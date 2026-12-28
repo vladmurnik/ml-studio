@@ -221,11 +221,11 @@ class Store:
             row = conn.execute("SELECT * FROM connections WHERE id = ?", (connection_id,)).fetchone()
         return dict(row) if row else None
 
-    def add_connection(self, data: dict[str, Any]) -> dict[str, Any]:
-        conn_id = "conn_" + uuid.uuid4().hex[:8]
+    def add_connection(self, data: dict[str, Any], connection_id: str | None = None) -> dict[str, Any]:
+        conn_id = connection_id or "conn_" + uuid.uuid4().hex[:8]
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO connections (id, name, kind, host, port, database, username, password_env, created_at) "
+                "INSERT OR IGNORE INTO connections (id, name, kind, host, port, database, username, password_env, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     conn_id,

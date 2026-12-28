@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -23,6 +23,7 @@ from . import __version__
 from .blocks import block_defs_for_api, sql_literal
 from .compiler import compile_graph
 from .graph import Graph, validate_graph
+from .project_io import ProjectImportError, export_project_document, import_project_document
 from .storage import Store, now_iso
 
 
@@ -137,6 +138,13 @@ def create_app(store: Store | None = None) -> FastAPI:
         project_or_404(project_id)
         store.delete_project(project_id)
         return {"ok": True}
+
+    @app.post("/api/projects/import")
+    def import_project(body: Any = Body(...)) -> dict[str, Any]:
+        try:
+            return import_project_document(store, body)
+        except ProjectImportError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     # ---------- connections ----------
     @app.get("/api/connections")
@@ -344,6 +352,16 @@ def create_app(store: Store | None = None) -> FastAPI:
         return Response(
             content=code,
             media_type="text/x-python; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/projects/{project_id}/export/json")
+    def export_project_json(project_id: str) -> Response:
+        project = project_or_404(project_id)
+        document = export_project_document(store, project)
+        filename = f"mlstudio_project_{project_id}.json"
+        return JSONResponse(
+            content=document,
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 

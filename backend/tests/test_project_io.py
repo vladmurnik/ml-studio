@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+import copy
+from datetime import datetime
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from mlstudio.main import create_app
+from mlstudio.storage import Store
+from mlstudio.worker import execute_run
+
+
+def _export(client: TestClient, project_id: str) -> dict:
+    response = client.get(f"/api/projects/{project_id}/export/json")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_export_json_format_used_connections_and_no_secrets(tmp_path: Path):
+    store = Store(tmp_path / "source")
+    client = TestClient(create_app(store))
+
+    unused = store.add_connection(
+        {
+            "name": "Unused DB",
+            "kind": "postgres",
+            "host": "unused.local",
+            "port": 5432,
+            "database": "unused",
+            "username": "unused",
+            "password_env": "UNUSED_PASSWORD",
+        }
+    )
+    password_env = "MLSTUDIO_TEST_DB_PASSWORD"
+    conn = store.add_connection(
+        {
+            "name": "Used DB",
+            "kind": "postgres",
+            "host": "db.local",
+            "port": 5432,
+            "database": "app",
+            "username": "app_user",
+            "password_env": password_env,
+        }
+    )
+    project = store.create_project(
+        "Imported connection",
+        {
+            "nodes": [
+                {
+                    "id": "src",
+                    "type": "sql_source",
+                    "params": {"connection_id": conn["id"], "query": "SELECT 1"},
+                    "position": {"x": 0, "y": 0},
+                }
+            ],
+            "edges": [],
+        },
+    )
+
+    response = client.get(f"/api/projects/{project['id']}/export/json")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert (
+        response.headers["content-disposition"]
+        == f'attachment; filename="mlstudio_project_{project["id"]}.json"'
+    )
+    body = response.json()
+    assert body["format"] == "mlstudio.project"
+    assert body["version"] == 1
+    datetime.fromisoformat(body["exported_at"])
+    assert body["project"]["name"] == "Imported connection"
+    assert body["project"]["graph"] == project["graph"]
+    assert body["connections"] == [
+        {
+            "id": conn["id"],
+            "name": "Used DB",
+            "kind": "postgres",
+            "host": "db.local",
+            "port": 5432,
+            "database": "app",
+            "username": "app_user",
+            "password_env": password_env,
+        }
+    ]
+    assert "password" not in body["connections"][0]
+    assert all(c["id"] != unused["id"] for c in body["connections"])
+
+    demo = _export(client, "demo")
+    demo_conn_id = store.get_project("demo")["graph"]["nodes"][0]["params"]["connection_id"]
+    assert [c["id"] for c in demo["connections"]] == [demo_conn_id]
+    assert "password" not in demo["connections"][0]
+
+    missing = client.get("/api/projects/nope/export/json")
+    assert missing.status_code == 404
+
+
+def test_import_restores_connection_into_other_store_and_runs(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    source_client = TestClient(create_app(source))
+    document = _export(source_client, "demo")
+    source_conn_id = document["connections"][0]["id"]
+
+    target = Store(tmp_path / "target")
+    target_client = TestClient(create_app(target))
+
+    response = target_client.post("/api/projects/import", json=document)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["connections_added"] == 1
+    assert result["validation"]["ok"], result["validation"]["errors"]
+
+    project = result["project"]
+    assert project["id"] != "demo"
+    assert project["name"] == document["project"]["name"]
+    assert project["graph"] == document["project"]["graph"]
+    assert target.get_project(project["id"]) is not None
+
+    restored = target.get_connection(source_conn_id)
+    assert restored is not None
+    assert restored["name"] == document["connections"][0]["name"]
+    assert restored["kind"] == document["connections"][0]["kind"]
+    assert restored["database"] == document["connections"][0]["database"]
+
+    run = target.create_run(project["id"], project["graph"])
+    assert execute_run(run["id"], target) == 0
+    finished = target.get_run(run["id"])
+    assert finished["status"] == "success", finished["error"]
+    assert finished["nodes"]["evaluate_model"]["metrics"]["accuracy"] > 0.5
+
+
+def test_reimport_creates_another_project(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    document = _export(TestClient(create_app(source)), "demo")
+
+    target = Store(tmp_path / "target")
+    target_client = TestClient(create_app(target))
+    before_projects = len(target.list_projects())
+    before_connections = len(target.list_connections())
+
+    first = target_client.post("/api/projects/import", json=document)
+    second = target_client.post("/api/projects/import", json=document)
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    first_body = first.json()
+    second_body = second.json()
+    assert first_body["connections_added"] == 1
+    assert second_body["connections_added"] == 0
+    assert first_body["project"]["id"] != second_body["project"]["id"]
+    assert first_body["project"]["graph"] == second_body["project"]["graph"]
+    assert len(target.list_projects()) == before_projects + 2
+    assert len(target.list_connections()) == before_connections + 1
+
+
+def test_import_rejects_bad_format_version_and_broken_graph(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    document = _export(TestClient(create_app(source)), "demo")
+    target = Store(tmp_path / "target")
+    client = TestClient(create_app(target))
+    before = len(target.list_projects())
+
+    bad_format = copy.deepcopy(document)
+    bad_format["format"] = "other.format"
+    response = client.post("/api/projects/import", json=bad_format)
+    assert response.status_code == 400
+    assert "формат" in str(response.json()["detail"]).lower()
+
+    bad_version = copy.deepcopy(document)
+    bad_version["version"] = 2
+    response = client.post("/api/projects/import", json=bad_version)
+    assert response.status_code == 400
+    assert "версия" in str(response.json()["detail"]).lower()
+
+    broken_graph = copy.deepcopy(document)
+    broken_graph["project"]["graph"] = {
+        "nodes": [{"id": "n1", "type": "no_such_block", "params": {}}],
+        "edges": [],
+    }
+    response = client.post("/api/projects/import", json=broken_graph)
+    assert response.status_code == 400
+    assert "граф" in str(response.json()["detail"]).lower()
+
+    bad_edge_graph = copy.deepcopy(document)
+    bad_edge_graph["project"]["graph"]["edges"].append(
+        {
+            "id": "broken_edge",
+            "source": "missing_source",
+            "sourceHandle": "out",
+            "target": "fill_age",
+            "targetHandle": "in",
+        }
+    )
+    response = client.post("/api/projects/import", json=bad_edge_graph)
+    assert response.status_code == 400
+
+    missing_id_graph = copy.deepcopy(document)
+    missing_id_graph["project"]["graph"]["nodes"] = [{"type": "split", "params": {}}]
+    missing_id_graph["project"]["graph"]["edges"] = []
+    response = client.post("/api/projects/import", json=missing_id_graph)
+    assert response.status_code == 400
+
+    assert len(target.list_projects()) == before
+
+
+def test_import_does_not_overwrite_existing_connection(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    document = _export(TestClient(create_app(source)), "demo")
+    conn_doc = document["connections"][0]
+
+    target = Store(tmp_path / "target")
+    existing = target.add_connection(
+        {
+            "name": "Existing connection",
+            "kind": "sqlite",
+            "database": conn_doc["database"],
+        },
+        connection_id=conn_doc["id"],
+    )
+    client = TestClient(create_app(target))
+
+    response = client.post("/api/projects/import", json=document)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["connections_added"] == 0
+    assert body["project"]["id"] != "demo"
+    kept = target.get_connection(conn_doc["id"])
+    assert kept is not None
+    assert kept["name"] == "Existing connection"
+    assert kept["database"] == existing["database"]
+    assert kept["created_at"] == existing["created_at"]
+
+
+def test_import_schema_errors_returned_in_validation(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    document = _export(TestClient(create_app(source)), "demo")
+    document["connections"] = []
+
+    target = Store(tmp_path / "target")
+    client = TestClient(create_app(target))
+    response = client.post("/api/projects/import", json=document)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["connections_added"] == 0
+    assert body["validation"]["ok"] is False
+    assert any("Подключение" in e.get("message", "") for e in body["validation"]["errors"])
+    assert target.get_project(body["project"]["id"]) is not None
+
+
+def test_import_validates_connection_fields(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    document = _export(TestClient(create_app(source)), "demo")
+    document["connections"][0]["kind"] = "oracle"
+
+    target = Store(tmp_path / "target")
+    client = TestClient(create_app(target))
+    before = len(target.list_projects())
+    response = client.post("/api/projects/import", json=document)
+    assert response.status_code == 400
+    assert "kind" in str(response.json()["detail"])
+    assert len(target.list_projects()) == before
+
+    missing_db = _export(TestClient(create_app(source)), "demo")
+    missing_db["connections"][0]["database"] = "  "
+    response = client.post("/api/projects/import", json=missing_db)
+    assert response.status_code == 400
+    assert "базу" in str(response.json()["detail"]).lower()
