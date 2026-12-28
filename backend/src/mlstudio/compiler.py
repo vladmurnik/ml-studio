@@ -5,7 +5,15 @@ import pprint
 import re
 from typing import Any
 
-from .blocks import MODEL_TYPES, build_sql, parse_hyperparams, quote_ident, split_csv
+from .blocks import (
+    MODEL_TYPES,
+    _strip_trailing_sql,
+    build_sql,
+    edge_rows_spec,
+    parse_hyperparams,
+    quote_ident,
+    split_csv,
+)
 from .graph import Graph
 
 
@@ -57,6 +65,12 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             return list(edge.columns)
         return None
 
+    def row_selection(nid: str, port: str) -> dict[str, Any]:
+        edge = edges_in.get(nid, {}).get(port)
+        if not edge:
+            return {"mode": "all", "limit": None, "offset": 0, "filter": ""}
+        return edge_rows_spec(edge)
+
     def projected_input_schema(nid: str, port: str) -> Any:
         edge = edges_in.get(nid, {}).get(port)
         if not edge:
@@ -68,11 +82,10 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
         return src
 
     def rel_for(nid: str, port: str) -> str:
+        from .blocks import edge_sql
+
         base = f"read_parquet('@@{port}@@')"
-        cols = input_projection(nid, port)
-        if cols:
-            return "(SELECT " + ", ".join(quote_ident(c) for c in cols) + " FROM " + base + ")"
-        return base
+        return edge_sql(base, input_projection(nid, port), row_selection(nid, port))
 
     functions_code: list[str] = []
 
@@ -84,7 +97,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
         if block_type == "sql_source":
             conn_id = params.get("connection_id") or ""
-            query = params.get("query") or ""
+            query = _strip_trailing_sql(params.get("query") or "")
             lines = [f"def {fn}(inputs, outputs, connections):"]
             lines.append(f'    engine = _make_engine(connections[{conn_id!r}])')
             lines.append("    try:")
@@ -96,7 +109,19 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             functions_code.append("\n".join(lines))
             continue
 
-        if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "encode_categories", "group_by", "sample", "join", "union"):
+        if block_type in (
+            "filter",
+            "derive",
+            "drop_nulls",
+            "fill_missing",
+            "encode_categories",
+            "group_by",
+            "sample",
+            "sort",
+            "rename",
+            "join",
+            "union",
+        ):
             rel = {}
             in_schemas = {}
             for inp in _block_inputs(block_type):
@@ -111,9 +136,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             continue
 
         if block_type == "checkpoint":
-            cols = input_projection(nid, "in")
-            select = ", ".join(quote_ident(c) for c in cols) if cols else "*"
-            sql = f"SELECT {select} FROM read_parquet('@@in@@')"
+            sql = rel_for(nid, "in")
             lines = [
                 f"def {fn}(inputs, outputs, connections):",
                 f"    sql = {_py_sql_value(sql, 4)}",
@@ -125,10 +148,11 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
         if block_type == "split":
             cols = input_projection(nid, "in")
+            rows = row_selection(nid, "in")
             stratify = (params.get("stratify") or "").strip()
             lines = [
                 f"def {fn}(inputs, outputs, connections):",
-                f'    df = _read_projected(inputs["in"], {cols!r})',
+                f'    df = _read_projected(inputs["in"], {cols!r}, {rows!r})',
             ]
             if stratify:
                 call = (
@@ -151,6 +175,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
         if block_type == "train":
             cols = input_projection(nid, "train")
+            rows = row_selection(nid, "train")
             model_type = params["model_type"]
             info = MODEL_TYPES[model_type]
             model_info = schemas[nid]["model"]
@@ -175,7 +200,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             meta_src = pprint.pformat(meta, sort_dicts=False, width=110)
             lines = [
                 f"def {fn}(inputs, outputs, connections):",
-                f'    df = _read_projected(inputs["train"], {cols!r})',
+                f'    df = _read_projected(inputs["train"], {cols!r}, {rows!r})',
                 f"    features = {features!r}",
                 f"    target = {target!r}",
                 f"    model = {cls}({kwargs})",
@@ -201,13 +226,14 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
         if block_type in ("evaluate", "predict"):
             cols = input_projection(nid, "data")
+            rows = row_selection(nid, "data")
             pred_col = (params.get("prediction_column") or "prediction").strip() or "prediction"
             lines = [
                 f"def {fn}(inputs, outputs, connections):",
                 '    bundle = joblib.load(inputs["model"])',
                 '    with open(inputs["model"] + ".meta.json", encoding="utf-8") as f:',
                 "        meta = json.load(f)",
-                f'    df = _read_projected(inputs["data"], {cols!r})',
+                f'    df = _read_projected(inputs["data"], {cols!r}, {rows!r})',
                 '    X = df[meta["features"]]',
                 f"    pred_col = {pred_col!r}",
                 "    df[pred_col] = bundle.predict(X)",
@@ -259,6 +285,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             "database": c.get("database"),
             "username": c.get("username"),
             "password_env": c.get("password_env"),
+            "options": c.get("options"),
         }
     model_artifacts: dict[str, dict[str, str]] = {}
     for node in graph.nodes:
@@ -267,6 +294,16 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             mid = p.get("model_id") or ""
             rec = store.get_model(mid) if mid else None
             model_artifacts[mid] = {"path": rec["path"] if rec else ""}
+
+    model_imports: dict[str, list[str]] = {}
+    for info in MODEL_TYPES.values():
+        bucket = model_imports.setdefault("sklearn." + info["module"], [])
+        if info["cls"] not in bucket:
+            bucket.append(info["cls"])
+    model_import_lines = "\n".join(
+        f"from {module} import {', '.join(sorted(classes))}"
+        for module, classes in sorted(model_imports.items())
+    )
 
     helpers = '''# -*- coding: utf-8 -*-
 # Сгенерировано ML Studio. Скрипт самостоятельный: запускается без backend.
@@ -281,13 +318,7 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
-from sklearn.ensemble import (
-    HistGradientBoostingClassifier,
-    HistGradientBoostingRegressor,
-    RandomForestClassifier,
-    RandomForestRegressor,
-)
-from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
+__MODEL_IMPORTS__
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -299,7 +330,6 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.model_selection import train_test_split
-from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 
 
 def _fill_sql(sql, inputs):
@@ -317,34 +347,112 @@ def _duck_copy(sql, out_path):
         con.close()
 
 
-def _read_projected(path, columns):
+def _read_projected(path, columns=None, rows=None):
+    rows = rows or {}
+    mode = rows.get("mode") or "all"
+    flt = (rows.get("filter") or "").strip()
+    limit = rows.get("limit")
+    offset = int(rows.get("offset") or 0)
+    use_sql = (mode == "filter" and flt) or (mode in ("first", "range") and limit) or offset > 0
+    if use_sql:
+        con = duckdb.connect()
+        try:
+            cols = ", ".join('"' + str(c).replace('"', '""') + '"' for c in columns) if columns else "*"
+            src = "read_parquet('" + str(path).replace("'", "''") + "')"
+            sql = "SELECT " + cols + " FROM " + src
+            if mode == "filter" and flt:
+                sql += " WHERE (" + flt + ")"
+            if mode in ("first", "range") and limit:
+                sql += " LIMIT " + str(int(limit))
+            elif offset > 0:
+                sql += " LIMIT 9223372036854775807"
+            if offset > 0 and mode != "first":
+                sql += " OFFSET " + str(offset)
+            return con.sql(sql).df()
+        finally:
+            con.close()
     df = pd.read_parquet(path)
     if columns:
         df = df[list(columns)]
     return df
 
 
+def _parse_options(raw):
+    if isinstance(raw, dict):
+        return raw
+    text_value = str(raw or "").strip()
+    return json.loads(text_value) if text_value else {}
+
+
 def _make_engine(profile):
-    kind = profile["kind"]
+    kind = str(profile.get("kind") or "").strip().lower()
+    aliases = {
+        "sqlite3": "sqlite",
+        "postgresql": "postgres",
+        "redshift": "postgres",
+        "mariadb": "mysql",
+        "sqlserver": "mssql",
+        "oracle": "oracle",
+    }
+    kind = aliases.get(kind, kind)
+    database = profile.get("database")
+    if not database:
+        raise ValueError("Не указана база данных или путь к файлу")
     if kind == "sqlite":
-        return create_engine("sqlite:///" + profile["database"])
-    if kind == "postgres":
-        driver = "postgresql+psycopg"
-    elif kind == "mysql":
-        driver = "mysql+pymysql"
-    else:
+        return create_engine("sqlite:///" + str(database))
+    if kind == "duckdb":
+        return create_engine("duckdb:///" + str(database))
+    drivers = {
+        "postgres": "postgresql+psycopg",
+        "mysql": "mysql+pymysql",
+        "mssql": "mssql+pymssql",
+        "oracle": "oracle+oracledb",
+        "clickhouse": "clickhouse+http",
+        "snowflake": "snowflake",
+    }
+    driver = drivers.get(kind)
+    if not driver:
         raise ValueError("Неизвестный тип подключения: " + str(kind))
-    password = os.environ.get(profile.get("password_env") or "", "")
-    url = URL.create(
-        driver,
-        username=profile.get("username") or None,
-        password=password or None,
-        host=profile.get("host") or None,
-        port=profile.get("port") or None,
-        database=profile.get("database") or None,
+    options = _parse_options(profile.get("options"))
+    password = os.environ.get(profile.get("password_env") or "", "") if profile.get("password_env") else ""
+    port = int(profile["port"]) if profile.get("port") else None
+    if kind == "oracle":
+        query = {str(k): str(v) for k, v in options.items()}
+        if "service_name" not in query and "sid" not in query:
+            query["service_name"] = str(database)
+        return create_engine(
+            URL.create(
+                driver,
+                username=profile.get("username") or None,
+                password=password or None,
+                host=profile.get("host") or None,
+                port=port,
+                query=query,
+            )
+        )
+    if kind == "snowflake":
+        return create_engine(
+            URL.create(
+                driver,
+                username=profile.get("username") or None,
+                password=password or None,
+                host=profile.get("host") or None,
+                database=str(database),
+                query={str(k): str(v) for k, v in options.items()},
+            )
+        )
+    return create_engine(
+        URL.create(
+            driver,
+            username=profile.get("username") or None,
+            password=password or None,
+            host=profile.get("host") or None,
+            port=port,
+            database=str(database),
+            query={str(k): str(v) for k, v in options.items()} or None,
+        )
     )
-    return create_engine(url)
-'''
+'''.replace("__MODEL_IMPORTS__", model_import_lines)
 
     connections_src = pprint.pformat(connections, sort_dicts=False, width=110, compact=False)
     models_src = pprint.pformat(model_artifacts, sort_dicts=False, width=110)

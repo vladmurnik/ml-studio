@@ -20,9 +20,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .blocks import block_defs_for_api, sql_literal
+from .blocks import (
+    BlockError,
+    block_defs_for_api,
+    connection_options_json,
+    db_kinds_for_api,
+    normalize_db_kind,
+    sql_literal,
+)
 from .compiler import compile_graph
-from .graph import Graph, validate_graph
+from .graph import Graph, graph_to_payload, validate_graph
 from .project_io import ProjectImportError, export_project_document, import_project_document
 from .storage import Store, now_iso
 
@@ -49,6 +56,7 @@ class ConnectionCreate(BaseModel):
     database: str | None = None
     username: str | None = None
     password_env: str | None = None
+    options: str | None = None
 
 
 def _jsonable(value: Any) -> Any:
@@ -104,6 +112,10 @@ def create_app(store: Store | None = None) -> FastAPI:
     def blocks() -> list[dict[str, Any]]:
         return block_defs_for_api()
 
+    @app.get("/api/db-kinds")
+    def db_kinds() -> list[dict[str, Any]]:
+        return db_kinds_for_api()
+
     # ---------- projects ----------
     @app.get("/api/projects")
     def list_projects() -> list[dict[str, Any]]:
@@ -123,7 +135,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.put("/api/projects/{project_id}/graph")
     def save_graph(project_id: str, graph: Graph) -> dict[str, Any]:
         project_or_404(project_id)
-        project = store.update_project_graph(project_id, graph.model_dump())
+        project = store.update_project_graph(project_id, graph_to_payload(graph))
         validation = validate_project(project)  # type: ignore[arg-type]
         return {"project": project, "validation": validation}
 
@@ -153,16 +165,21 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.post("/api/connections")
     def add_connection(body: ConnectionCreate) -> dict[str, Any]:
-        if body.kind not in ("sqlite", "postgres", "mysql"):
-            raise HTTPException(400, "kind должен быть sqlite, postgres или mysql")
+        try:
+            kind = normalize_db_kind(body.kind)
+            options = connection_options_json(body.options) if body.options else None
+        except BlockError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if not body.name.strip():
             raise HTTPException(400, "Укажите название подключения")
         if not (body.database or "").strip():
-            raise HTTPException(400, "Укажите базу или путь к файлу SQLite")
-        if body.kind != "sqlite":
+            raise HTTPException(400, "Укажите базу или путь к файлу БД")
+        if kind not in ("sqlite", "duckdb"):
             if not body.host or not body.username:
                 raise HTTPException(400, "Для сервера БД укажите host и username")
         data = body.model_dump()
+        data["kind"] = kind
+        data["options"] = options
         data["database"] = body.database.strip() if body.database else None
         return store.add_connection(data)
 

@@ -272,6 +272,60 @@ def test_sqlite_leading_nulls_and_transform_blocks(tmp_path: Path):
     assert len(first_df) == max(1, (len(date_df) + 9) // 10)
 
 
+def test_edge_row_and_column_selection_duckdb_sort_rename_and_svc(tmp_path: Path):
+    import duckdb
+
+    store = Store(tmp_path)
+    db = tmp_path / "analytics.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE items (id INTEGER, grp VARCHAR, val DOUBLE, target INTEGER)")
+    rows = [(i, "a" if i % 2 == 0 else "b", float(i) * 1.5, i % 2) for i in range(1, 101)]
+    con.executemany("INSERT INTO items VALUES (?, ?, ?, ?)", rows)
+    con.close()
+    cid = store.add_connection(
+        {"name": "Local DuckDB", "kind": "duckdb", "database": str(db)}
+    )["id"]
+
+    nodes = [
+        {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT * FROM items"}, "position": {"x": 0, "y": 0}},
+        {"id": "renamed", "type": "rename", "params": {"mappings": "val = amount"}, "position": {"x": 0, "y": 0}},
+        {"id": "split", "type": "split", "params": {"test_percent": 25, "seed": 42, "stratify": "target"}, "position": {"x": 0, "y": 0}},
+        {"id": "train", "type": "train", "params": {"model_type": "svc", "target": "target", "features": "id,amount", "hyperparams": "{}", "seed": 42}, "position": {"x": 0, "y": 0}},
+        {"id": "eval", "type": "evaluate", "params": {"prediction_column": "prediction"}, "position": {"x": 0, "y": 0}},
+        {"id": "sorted", "type": "sort", "params": {"columns": "id DESC", "limit": 3}, "position": {"x": 0, "y": 0}},
+    ]
+    edges = [
+        {"id": "e_src_rename", "source": "src", "sourceHandle": "out", "target": "renamed", "targetHandle": "in", "rows_mode": "filter", "row_filter": "id <= 60"},
+        {"id": "e_rename_split", "source": "renamed", "sourceHandle": "out", "target": "split", "targetHandle": "in"},
+        {"id": "e_split_train", "source": "split", "sourceHandle": "train", "target": "train", "targetHandle": "train"},
+        {"id": "e_model_eval", "source": "train", "sourceHandle": "model", "target": "eval", "targetHandle": "model"},
+        {"id": "e_split_eval", "source": "split", "sourceHandle": "test", "target": "eval", "targetHandle": "data", "rows_mode": "first", "row_limit": 5},
+        {"id": "e_src_sorted", "source": "src", "sourceHandle": "out", "target": "sorted", "targetHandle": "in", "columns": ["id", "val"], "rows_mode": "range", "row_limit": 5, "row_offset": 2},
+    ]
+    graph_dict = {"nodes": nodes, "edges": edges}
+    graph = Graph.model_validate(graph_dict)
+    validation = validate_graph(graph, store)
+    assert validation["ok"], validation["errors"]
+    run = store.create_run("demo", graph_dict)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+
+    renamed_df = pd.read_parquet(result["nodes"]["renamed"]["outputs"]["out"])
+    assert len(renamed_df) == 60
+    assert "amount" in renamed_df.columns and "val" not in renamed_df.columns
+    sorted_df = pd.read_parquet(result["nodes"]["sorted"]["outputs"]["out"])
+    assert list(sorted_df.columns) == ["id", "val"]
+    assert sorted_df["id"].tolist() == [7, 6, 5]
+    assert result["nodes"]["eval"]["metrics"]["accuracy"] >= 0
+
+    bad_graph = {"nodes": nodes, "edges": [dict(e) for e in edges]}
+    bad_graph["edges"][0]["row_filter"] = "no_such_column > 1"
+    bad_validation = validate_graph(Graph.model_validate(bad_graph), store)
+    assert not bad_validation["ok"]
+    assert any(e.get("edge_id") == "e_src_rename" for e in bad_validation["errors"])
+
+
 def test_api_flow(tmp_path: Path):
     store = Store(tmp_path)
     app = create_app(store)

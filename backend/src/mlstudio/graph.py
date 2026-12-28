@@ -3,9 +3,17 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+import duckdb
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .blocks import BLOCKS, BlockError, infer_schemas, normalize_params
+from .blocks import (
+    BLOCKS,
+    BlockError,
+    edge_rows_error,
+    edge_rows_spec,
+    infer_schemas,
+    normalize_params,
+)
 
 
 class GraphNode(BaseModel):
@@ -24,12 +32,53 @@ class GraphEdge(BaseModel):
     target: str
     targetHandle: str = "in"
     columns: list[str] | None = None
+    rows_mode: str = "all"
+    row_limit: int | None = None
+    row_offset: int = 0
+    row_filter: str = ""
+
+    @field_validator("row_filter", mode="before")
+    @classmethod
+    def _none_filter(cls, value: Any) -> Any:
+        return "" if value is None else value
 
 
 class Graph(BaseModel):
     model_config = ConfigDict(extra="ignore")
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[GraphEdge] = Field(default_factory=list)
+
+
+_EDGE_DEFAULT_ROWS = {
+    "rows_mode": "all",
+    "row_limit": None,
+    "row_offset": 0,
+    "row_filter": "",
+}
+
+
+def graph_to_payload(graph: Graph) -> dict[str, Any]:
+    """Dump graph and omit default edge selection fields to keep stored JSON clean."""
+    data = graph.model_dump()
+    for edge in data.get("edges", []):
+        if edge.get("columns") is None:
+            edge.pop("columns", None)
+        for key, default in _EDGE_DEFAULT_ROWS.items():
+            if edge.get(key) == default:
+                edge.pop(key, None)
+    return data
+
+
+def _validate_filter_sql(schema: list[dict[str, str]], expression: str) -> None:
+    con = duckdb.connect()
+    try:
+        cols = ", ".join(f'"{c["name"].replace(chr(34), chr(34) * 2)}" {c["type"]}' for c in schema)
+        con.sql(f"CREATE TEMP TABLE __edge_src ({cols})")
+        con.sql(f"SELECT * FROM __edge_src WHERE ({expression}) LIMIT 0").fetchall()
+    except duckdb.Error as e:
+        raise BlockError(f"SQL-фильтр строк невалиден: {str(e).strip().splitlines()[0]}") from e
+    finally:
+        con.close()
 
 
 def topological_sort(graph: Graph, valid_edges: list[GraphEdge] | None = None) -> tuple[list[str], bool]:
@@ -111,6 +160,10 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
         if key in incoming:
             errors.append({"node_id": edge.target, "message": f"Вход {in_port['label']} подключён несколько раз"})
             continue
+        rows = edge_rows_spec(edge)
+        row_err = edge_rows_error(rows)
+        if row_err:
+            errors.append({"edge_id": edge.id, "message": row_err})
         incoming[key] = edge
         valid_edges.append(edge)
 
@@ -151,6 +204,18 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
                     errors.append({"edge_id": edge.id, "message": "Ожидалась таблица"})
                     inputs_ok = False
                     continue
+                rows = edge_rows_spec(edge)
+                row_err = edge_rows_error(rows)
+                if row_err:
+                    inputs_ok = False
+                    continue
+                if rows["mode"] == "filter":
+                    try:
+                        _validate_filter_sql(src_schema, rows["filter"])
+                    except BlockError as exc:
+                        errors.append({"edge_id": edge.id, "message": str(exc)})
+                        inputs_ok = False
+                        continue
                 edge_cols = edge.columns or []
                 if edge_cols:
                     if len(set(edge_cols)) != len(edge_cols):
@@ -167,8 +232,9 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
                 else:
                     inputs[port] = [dict(c) for c in src_schema]
             else:
-                if edge.columns:
-                    errors.append({"edge_id": edge.id, "message": "Выбор колонок недоступен для порта модели"})
+                rows = edge_rows_spec(edge)
+                if edge.columns or rows["mode"] != "all":
+                    errors.append({"edge_id": edge.id, "message": "Выбор колонок и строк недоступен для порта модели"})
                     inputs_ok = False
                     continue
                 inputs[port] = src_schema

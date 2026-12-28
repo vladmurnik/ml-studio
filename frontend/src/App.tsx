@@ -18,6 +18,7 @@ import {
   api,
   BlockDef,
   Connection as DbConnection,
+  DbKind,
   errorMessage,
   FieldDef,
   formatTime,
@@ -370,16 +371,42 @@ function columnsLabel(count: number): string {
   return `${count} ${word}`;
 }
 
+function edgeRowsOf(data: any) {
+  return {
+    rows_mode: data?.rows_mode || "all",
+    row_limit: data?.row_limit ?? null,
+    row_offset: data?.row_offset ?? 0,
+    row_filter: data?.row_filter || "",
+  };
+}
+
+function edgeLabel(data: any): string | undefined {
+  const parts: string[] = [];
+  if (Array.isArray(data?.columns) && data.columns.length) parts.push(columnsLabel(data.columns.length));
+  const rows = edgeRowsOf(data);
+  if (rows.rows_mode === "first" && rows.row_limit) parts.push(`первые ${rows.row_limit}`);
+  else if (rows.rows_mode === "range" && rows.row_limit) parts.push(`${rows.row_limit} с ${rows.row_offset || 0}`);
+  else if (rows.rows_mode === "filter") parts.push("фильтр строк");
+  return parts.length ? parts.join(" · ") : undefined;
+}
+
 function toFlowEdge(e: GraphEdge) {
   const cols = e.columns && e.columns.length ? e.columns : null;
+  const data = {
+    columns: cols,
+    rows_mode: e.rows_mode || "all",
+    row_limit: e.row_limit ?? null,
+    row_offset: e.row_offset ?? 0,
+    row_filter: e.row_filter || "",
+  };
   return {
     id: e.id,
     source: e.source,
     target: e.target,
     sourceHandle: e.sourceHandle,
     targetHandle: e.targetHandle,
-    data: { columns: cols },
-    label: cols ? columnsLabel(cols.length) : undefined,
+    data,
+    label: edgeLabel(data),
     labelStyle: { fill: "#aab9d8", fontSize: 10, fontWeight: 600 },
     labelBgStyle: { fill: "#0d1527", stroke: "#263655", strokeWidth: 1 },
     labelBgPadding: [6, 3] as [number, number],
@@ -404,6 +431,7 @@ function toApiGraph(nodes: any[], edges: any[]): Graph {
       target: e.target,
       targetHandle: e.targetHandle || "in",
       columns: e.data?.columns && e.data.columns.length ? e.data.columns : null,
+      ...edgeRowsOf(e.data),
     })),
   };
 }
@@ -488,6 +516,7 @@ function schemaSummary(schema: Schema | undefined) {
 export default function App() {
   const [blocks, setBlocks] = useState<BlockDef[]>([]);
   const [connections, setConnections] = useState<DbConnection[]>([]);
+  const [dbKinds, setDbKinds] = useState<DbKind[]>([]);
   const [models, setModels] = useState<SavedModel[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [projectId, setProjectId] = useState<string | null>(() => {
@@ -507,14 +536,16 @@ export default function App() {
 
   const refreshBase = useCallback(async () => {
     try {
-      const [b, c, m] = await Promise.all([
+      const [b, c, m, k] = await Promise.all([
         api<BlockDef[]>("/api/blocks"),
         api<DbConnection[]>("/api/connections"),
         api<SavedModel[]>("/api/models"),
+        api<DbKind[]>("/api/db-kinds"),
       ]);
       setBlocks(b);
       setConnections(c);
       setModels(m);
+      setDbKinds(k);
     } catch (e) {
       setFatal(errorMessage(e));
     }
@@ -576,6 +607,7 @@ export default function App() {
         projectId={projectId}
         blocks={blocks}
         connections={connections}
+        dbKinds={dbKinds}
         models={models}
         onBack={goHome}
         onRefreshData={refreshBase}
@@ -822,6 +854,7 @@ function ProjectEditor({
   projectId,
   blocks,
   connections,
+  dbKinds,
   models,
   onBack,
   onRefreshData,
@@ -829,6 +862,7 @@ function ProjectEditor({
   projectId: string;
   blocks: BlockDef[];
   connections: DbConnection[];
+  dbKinds: DbKind[];
   models: SavedModel[];
   onBack: () => void;
   onRefreshData: () => Promise<void>;
@@ -1212,21 +1246,29 @@ function ProjectEditor({
     setDirty(true);
   };
 
-  const updateEdgeColumns = (edge: any, nextColumns: string[] | null) => {
-    const cols = nextColumns && nextColumns.length ? nextColumns : null;
-    const nextEdges = edges.map((e) =>
-      e.id === edge.id
-        ? {
-            ...e,
-            data: { ...e.data, columns: cols },
-            label: cols ? columnsLabel(cols.length) : undefined,
-          }
-        : e
-    );
+  const updateEdgeData = (edge: any, patch: Record<string, any>) => {
+    const nextEdges = edges.map((e) => {
+      if (e.id !== edge.id) return e;
+      const data = { ...e.data, ...patch };
+      if (patch.columns !== undefined) {
+        data.columns = patch.columns && patch.columns.length ? patch.columns : null;
+      }
+      return { ...e, data, label: edgeLabel(data) };
+    });
     setEdges(nextEdges);
     setDirty(true);
     saveWith(nodes, nextEdges, true);
   };
+
+  const deleteEdgeById = useCallback(
+    (edgeId: string) => {
+      const edge = edges.find((e: any) => e.id === edgeId);
+      if (!edge) return;
+      setSelectedEdgeId(null);
+      onDelete({ nodes: [], edges: [edge] });
+    },
+    [edges, onDelete]
+  );
 
   const openExport = async () => {
     setExportOpen(true);
@@ -1547,6 +1589,7 @@ function ProjectEditor({
                   setSelectedEdgeId(edge.id);
                   setSelectedNodeId(null);
                 }}
+                onEdgeDoubleClick={(_e, edge) => deleteEdgeById(edge.id)}
                 onPaneClick={() => {
                   setSelectedNodeId(null);
                   setSelectedEdgeId(null);
@@ -1602,8 +1645,9 @@ function ProjectEditor({
               edge={selectedEdge}
               nodes={nodes}
               validation={validation}
-              onColumns={(cols) => updateEdgeColumns(selectedEdge, cols)}
-              onDelete={() => onDelete({ nodes: [], edges: [selectedEdge] })}
+              onColumns={(cols) => updateEdgeData(selectedEdge, { columns: cols })}
+              onRows={(patch) => updateEdgeData(selectedEdge, patch)}
+              onDelete={() => deleteEdgeById(selectedEdge.id)}
             />
           ) : (
             <div className="inspector-empty">
@@ -1729,6 +1773,7 @@ function ProjectEditor({
       {connectionsOpen && (
         <ConnectionsModal
           connections={connections}
+          dbKinds={dbKinds}
           onClose={closeModal}
           onRefresh={async () => {
             await onRefreshData();
@@ -1941,12 +1986,14 @@ function EdgeInspector({
   nodes,
   validation,
   onColumns,
+  onRows,
   onDelete,
 }: {
   edge: any;
   nodes: any[];
   validation: Validation | null;
   onColumns: (cols: string[] | null) => void;
+  onRows: (patch: Record<string, any>) => void;
   onDelete: () => void;
 }) {
   const srcNode = nodes.find((n) => n.id === edge.source);
@@ -1961,6 +2008,7 @@ function EdgeInspector({
   const current: string[] = isAll ? allCols.map((c) => c.name) : stored;
   const knownSelected = allCols.filter((c) => current.includes(c.name)).map((c) => c.name);
   const checkedCount = isAll ? allCols.length : knownSelected.length;
+  const rows = edgeRowsOf(edge.data);
 
   const toggle = (name: string) => {
     const base = isAll ? allCols.map((c) => c.name) : knownSelected;
@@ -1994,7 +2042,77 @@ function EdgeInspector({
       <div className="muted small">
         {edge.sourceHandle} → {edge.targetHandle}
       </div>
+      <div className="hint-row">
+        <span>Удалить связь можно двойным нажатием по ней на холсте или клавишей Delete.</span>
+      </div>
       {edge.data?.error && <div className="box error">{edge.data.error}</div>}
+      {isTable && (
+        <>
+          <div className="section-title">Строки, которые идут дальше</div>
+          <div className="form-grid edge-rows-grid">
+            <label className="field">
+              <span className="field-label">Режим выбора строк</span>
+              <select
+                value={rows.rows_mode}
+                onChange={(e) => {
+                  const mode = e.target.value;
+                  onRows({
+                    rows_mode: mode,
+                    row_limit: mode === "all" || mode === "filter" ? null : rows.row_limit || 100,
+                    row_offset: mode === "range" ? rows.row_offset || 0 : 0,
+                    row_filter: mode === "filter" ? rows.row_filter : "",
+                  });
+                }}
+              >
+                <option value="all">Все строки</option>
+                <option value="first">Первые N строк</option>
+                <option value="range">Диапазон: N строк со смещением</option>
+                <option value="filter">Фильтр SQL-условием</option>
+              </select>
+            </label>
+            {(rows.rows_mode === "first" || rows.rows_mode === "range") && (
+              <label className="field">
+                <span className="field-label">Сколько строк</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={rows.row_limit ?? ""}
+                  onChange={(e) =>
+                    onRows({ row_limit: e.target.value === "" ? null : Number(e.target.value) })
+                  }
+                  placeholder="100"
+                />
+              </label>
+            )}
+            {rows.rows_mode === "range" && (
+              <label className="field">
+                <span className="field-label">Смещение (пропустить строк)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={rows.row_offset ?? 0}
+                  onChange={(e) => onRows({ row_offset: Number(e.target.value || 0) })}
+                />
+              </label>
+            )}
+            {rows.rows_mode === "filter" && (
+              <label className="field span-2">
+                <span className="field-label">SQL-условие WHERE (DuckDB)</span>
+                <input
+                  value={rows.row_filter}
+                  onChange={(e) => onRows({ row_filter: e.target.value })}
+                  placeholder="amount > 100 AND region = 'North'"
+                />
+              </label>
+            )}
+          </div>
+          {rows.rows_mode === "filter" && (
+            <div className="muted small edge-script-hint">
+              Можно использовать функции DuckDB: <code>amount &gt; 100</code>, <code>lower(region) = 'north'</code>, <code>amount BETWEEN 10 AND 50</code>.
+            </div>
+          )}
+        </>
+      )}
       <div className="section-title">Колонки, которые идут дальше</div>
       {isTable && allCols.length > 0 ? (
         <>
@@ -2244,13 +2362,22 @@ function HistoryTable({
 
 function ConnectionsModal({
   connections,
+  dbKinds,
   onClose,
   onRefresh,
 }: {
   connections: DbConnection[];
+  dbKinds: DbKind[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
 }) {
+  const kinds: DbKind[] = dbKinds.length
+    ? dbKinds
+    : [
+        { kind: "sqlite", label: "SQLite", file: true, default_port: null, aliases: [] },
+        { kind: "postgres", label: "PostgreSQL", file: false, default_port: 5432, aliases: [] },
+        { kind: "mysql", label: "MySQL", file: false, default_port: 3306, aliases: [] },
+      ];
   const [name, setName] = useState("");
   const [kind, setKind] = useState("sqlite");
   const [database, setDatabase] = useState("");
@@ -2258,8 +2385,11 @@ function ConnectionsModal({
   const [port, setPort] = useState("");
   const [username, setUsername] = useState("");
   const [passwordEnv, setPasswordEnv] = useState("");
+  const [options, setOptions] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const kindInfo = kinds.find((k) => k.kind === kind);
+  const isFile = !!kindInfo?.file;
 
   async function add() {
     setErr("");
@@ -2269,10 +2399,11 @@ function ConnectionsModal({
         name,
         kind,
         database,
-        host: kind === "sqlite" ? null : host || null,
-        port: kind === "sqlite" || !port ? null : Number(port),
-        username: kind === "sqlite" ? null : username || null,
-        password_env: kind === "sqlite" ? null : passwordEnv || null,
+        host: isFile ? null : host || null,
+        port: isFile || !port ? null : Number(port),
+        username: isFile ? null : username || null,
+        password_env: isFile ? null : passwordEnv || null,
+        options: isFile ? null : options.trim() || null,
       };
       await api("/api/connections", {
         method: "POST",
@@ -2285,6 +2416,7 @@ function ConnectionsModal({
       setPort("");
       setUsername("");
       setPasswordEnv("");
+      setOptions("");
     } catch (e) {
       setErr(errorMessage(e));
     } finally {
@@ -2308,7 +2440,9 @@ function ConnectionsModal({
         <div className="modal-head">
           <div>
             <h3>Подключения к базам данных</h3>
-            <p className="modal-subtitle">SQLite, PostgreSQL и MySQL. Пароль читается из переменной окружения.</p>
+            <p className="modal-subtitle">
+              SQLite, DuckDB, PostgreSQL/Redshift, MySQL/MariaDB, SQL Server, Oracle, ClickHouse и Snowflake. Пароль читается из переменной окружения.
+            </p>
           </div>
           <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
             <Icon name="close" size={16} />
@@ -2340,17 +2474,17 @@ function ConnectionsModal({
           </label>
           <label className="field">
             <span className="field-label">Тип</span>
-            <select value={kind} onChange={(e) => setKind(e.target.value)}>
-              <option value="sqlite">SQLite</option>
-              <option value="postgres">PostgreSQL</option>
-              <option value="mysql">MySQL</option>
+            <select value={kind} onChange={(e) => { setKind(e.target.value); setPort(""); }}>
+              {kinds.map((k) => (
+                <option value={k.kind} key={k.kind}>{k.label}</option>
+              ))}
             </select>
           </label>
           <label className="field span-2">
-            <span className="field-label">{kind === "sqlite" ? "Путь к файлу SQLite" : "База данных"}</span>
-            <input value={database} onChange={(e) => setDatabase(e.target.value)} placeholder={kind === "sqlite" ? "/path/to/db.sqlite" : "database_name"} />
+            <span className="field-label">{isFile ? `Путь к файлу ${kindInfo?.label || kind}` : "База данных / service name"}</span>
+            <input value={database} onChange={(e) => setDatabase(e.target.value)} placeholder={kind === "sqlite" ? "/path/to/db.sqlite" : kind === "duckdb" ? "/path/to/db.duckdb" : "database_name"} />
           </label>
-          {kind !== "sqlite" && (
+          {!isFile && (
             <>
               <label className="field">
                 <span className="field-label">Host</span>
@@ -2358,7 +2492,7 @@ function ConnectionsModal({
               </label>
               <label className="field">
                 <span className="field-label">Port</span>
-                <input type="number" value={port} onChange={(e) => setPort(e.target.value)} placeholder={kind === "postgres" ? "5432" : "3306"} />
+                <input type="number" value={port} onChange={(e) => setPort(e.target.value)} placeholder={kindInfo?.default_port ? String(kindInfo.default_port) : "8123"} />
               </label>
               <label className="field">
                 <span className="field-label">Пользователь</span>
@@ -2367,6 +2501,14 @@ function ConnectionsModal({
               <label className="field">
                 <span className="field-label">Переменная окружения с паролем</span>
                 <input value={passwordEnv} onChange={(e) => setPasswordEnv(e.target.value)} placeholder="MLSTUDIO_DB_PASSWORD" />
+              </label>
+              <label className="field span-2">
+                <span className="field-label">Доп. параметры подключения (JSON, необязательно)</span>
+                <input
+                  value={options}
+                  onChange={(e) => setOptions(e.target.value)}
+                  placeholder={kind === "snowflake" ? '{"warehouse": "WH", "role": "ANALYST"}' : kind === "oracle" ? '{"service_name": "ORCLPDB1"}' : '{"sslmode": "require"}'}
+                />
               </label>
             </>
           )}

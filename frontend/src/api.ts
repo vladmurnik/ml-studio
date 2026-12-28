@@ -50,6 +50,17 @@ export type GraphEdge = {
   target: string;
   targetHandle: string;
   columns?: string[] | null;
+  rows_mode?: string;
+  row_limit?: number | null;
+  row_offset?: number;
+  row_filter?: string;
+};
+export type DbKind = {
+  kind: string;
+  label: string;
+  file: boolean;
+  default_port: number | null;
+  aliases: string[];
 };
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] };
 export type Project = {
@@ -111,6 +122,7 @@ export type Connection = {
   database?: string | null;
   username?: string | null;
   password_env?: string | null;
+  options?: string | null;
 };
 export type SavedModel = {
   id: string;

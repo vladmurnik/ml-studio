@@ -4,13 +4,19 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .blocks import BLOCKS
-from .graph import Graph, topological_sort, validate_graph
+from .blocks import (
+    BLOCKS,
+    BlockError,
+    connection_options_json,
+    db_kinds_for_api,
+    normalize_db_kind,
+)
+from .graph import Graph, graph_to_payload, topological_sort, validate_graph
 from .storage import Store, now_iso
 
 EXPORT_FORMAT = "mlstudio.project"
 EXPORT_VERSION = 1
-CONNECTION_KINDS = ("sqlite", "postgres", "mysql")
+CONNECTION_KINDS = tuple(item["kind"] for item in db_kinds_for_api())
 CONNECTION_EXPORT_FIELDS = (
     "id",
     "name",
@@ -38,6 +44,7 @@ class ImportConnection(BaseModel):
     database: str | None = None
     username: str | None = None
     password_env: str | None = None
+    options: Any = None
 
 
 class ImportProject(BaseModel):
@@ -84,7 +91,10 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
         if not connection:
             continue
         seen_ids.add(connection_id)
-        connections.append({field: connection.get(field) for field in CONNECTION_EXPORT_FIELDS})
+        item = {field: connection.get(field) for field in CONNECTION_EXPORT_FIELDS}
+        if connection.get("options"):
+            item["options"] = connection.get("options")
+        connections.append(item)
     return {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
@@ -183,36 +193,34 @@ def _parse_graph(document: ImportDocument) -> Graph:
 
 
 def _graph_for_store(graph: Graph) -> dict[str, Any]:
-    data = graph.model_dump()
-    for edge in data.get("edges", []):
-        if edge.get("columns") is None:
-            edge.pop("columns", None)
-    return data
+    return graph_to_payload(graph)
 
 
 def _connection_data(connection: ImportConnection) -> tuple[str, dict[str, Any]]:
     conn_id = connection.id.strip()
     if not conn_id:
         raise ProjectImportError("Подключение: пустой id")
-    if connection.kind not in CONNECTION_KINDS:
-        raise ProjectImportError(
-            f"Подключение {conn_id}: kind должен быть sqlite, postgres или mysql"
-        )
+    try:
+        kind = normalize_db_kind(connection.kind)
+        options = connection_options_json(connection.options) if connection.options else None
+    except BlockError as exc:
+        raise ProjectImportError(f"Подключение {conn_id}: {exc}") from exc
     if not (connection.name or "").strip():
         raise ProjectImportError(f"Подключение {conn_id}: укажите название подключения")
     if not (connection.database or "").strip():
-        raise ProjectImportError(f"Подключение {conn_id}: укажите базу или путь к файлу SQLite")
-    if connection.kind != "sqlite":
+        raise ProjectImportError(f"Подключение {conn_id}: укажите базу или путь к файлу БД")
+    if kind not in ("sqlite", "duckdb"):
         if not connection.host or not connection.username:
             raise ProjectImportError(f"Подключение {conn_id}: для сервера БД укажите host и username")
     data = {
         "name": connection.name,
-        "kind": connection.kind,
+        "kind": kind,
         "host": connection.host or None,
         "port": connection.port,
         "database": connection.database.strip(),
         "username": connection.username or None,
         "password_env": connection.password_env or None,
+        "options": options,
     }
     return conn_id, data
 

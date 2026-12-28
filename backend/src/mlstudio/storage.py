@@ -76,6 +76,7 @@ class Store:
                     database TEXT,
                     username TEXT,
                     password_env TEXT,
+                    options TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS runs (
@@ -129,6 +130,9 @@ class Store:
                 );
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(connections)").fetchall()}
+            if "options" not in cols:
+                conn.execute("ALTER TABLE connections ADD COLUMN options TEXT")
             count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
         if count == 0:
             self._seed_demo()
@@ -224,9 +228,12 @@ class Store:
     def add_connection(self, data: dict[str, Any], connection_id: str | None = None) -> dict[str, Any]:
         conn_id = connection_id or "conn_" + uuid.uuid4().hex[:8]
         with self.connect() as conn:
+            options = data.get("options")
+            if isinstance(options, dict):
+                options = json.dumps(options, ensure_ascii=False)
             conn.execute(
-                "INSERT OR IGNORE INTO connections (id, name, kind, host, port, database, username, password_env, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO connections (id, name, kind, host, port, database, username, password_env, options, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     conn_id,
                     data.get("name") or "Без имени",
@@ -236,6 +243,7 @@ class Store:
                     data.get("database") or None,
                     data.get("username") or None,
                     data.get("password_env") or None,
+                    options or None,
                     now_iso(),
                 ),
             )

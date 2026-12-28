@@ -4,7 +4,7 @@ import hashlib
 import json
 from typing import Any
 
-from .blocks import BLOCKS
+from .blocks import BLOCKS, edge_rows_spec
 from .graph import Graph, GraphEdge
 
 
@@ -63,6 +63,7 @@ def build_plan(
                     "port": edge.targetHandle,
                     "from_port": edge.sourceHandle,
                     "columns": edge.columns or [],
+                    "rows": edge_rows_spec(edge),
                     "fp": src_fp,
                 }
             )

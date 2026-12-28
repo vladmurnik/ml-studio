@@ -138,16 +138,101 @@ class EmptyParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
+class SortParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    columns: str = ""
+    limit: int = 0
+
+
+class RenameParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    mappings: str = ""
+
+
+DB_KINDS: dict[str, dict[str, Any]] = {
+    "sqlite": {"label": "SQLite", "file": True, "default_port": None, "driver": "sqlite"},
+    "duckdb": {"label": "DuckDB", "file": True, "default_port": None, "driver": "duckdb"},
+    "postgres": {"label": "PostgreSQL / Redshift", "default_port": 5432, "driver": "postgresql+psycopg"},
+    "mysql": {"label": "MySQL / MariaDB", "default_port": 3306, "driver": "mysql+pymysql"},
+    "mssql": {"label": "Microsoft SQL Server", "default_port": 1433, "driver": "mssql+pymssql"},
+    "oracle": {"label": "Oracle", "default_port": 1521, "driver": "oracle+oracledb"},
+    "clickhouse": {"label": "ClickHouse", "default_port": 8123, "driver": "clickhouse+http"},
+    "snowflake": {"label": "Snowflake", "default_port": None, "driver": "snowflake"},
+}
+
+DB_KIND_ALIASES: dict[str, str] = {
+    "sqlite": "sqlite",
+    "sqlite3": "sqlite",
+    "duckdb": "duckdb",
+    "postgres": "postgres",
+    "postgresql": "postgres",
+    "redshift": "postgres",
+    "mysql": "mysql",
+    "mariadb": "mysql",
+    "mssql": "mssql",
+    "sqlserver": "mssql",
+    "oracle": "oracle",
+    "clickhouse": "clickhouse",
+    "snowflake": "snowflake",
+}
+
+
+def normalize_db_kind(kind: str | None) -> str:
+    key = (kind or "").strip().lower()
+    canonical = DB_KIND_ALIASES.get(key)
+    if not canonical:
+        raise BlockError(f"Неизвестный тип подключения: {kind}")
+    return canonical
+
+
+def db_kinds_for_api() -> list[dict[str, Any]]:
+    return [
+        {
+            "kind": kind,
+            "label": info["label"],
+            "file": bool(info.get("file")),
+            "default_port": info.get("default_port"),
+            "aliases": sorted(alias for alias, canonical in DB_KIND_ALIASES.items() if canonical == kind),
+        }
+        for kind, info in DB_KINDS.items()
+    ]
+
+
 MODEL_TYPES: dict[str, dict[str, Any]] = {
+    # --- regression ---
     "linear_regression": {"label": "Linear Regression", "task": "regression", "cls": "LinearRegression", "module": "linear_model", "random_state": False},
     "ridge": {"label": "Ridge", "task": "regression", "cls": "Ridge", "module": "linear_model", "random_state": False},
-    "logistic_regression": {"label": "Logistic Regression", "task": "classification", "cls": "LogisticRegression", "module": "linear_model", "random_state": True, "defaults": {"max_iter": 1000}},
-    "random_forest_classifier": {"label": "Random Forest Classifier", "task": "classification", "cls": "RandomForestClassifier", "module": "ensemble", "random_state": True, "defaults": {"n_estimators": 100}},
+    "lasso": {"label": "Lasso", "task": "regression", "cls": "Lasso", "module": "linear_model", "random_state": False},
+    "elastic_net": {"label": "Elastic Net", "task": "regression", "cls": "ElasticNet", "module": "linear_model", "random_state": True},
+    "sgd_regressor": {"label": "SGD Regressor", "task": "regression", "cls": "SGDRegressor", "module": "linear_model", "random_state": True},
+    "huber_regressor": {"label": "Huber Regressor", "task": "regression", "cls": "HuberRegressor", "module": "linear_model", "random_state": False, "defaults": {"max_iter": 500}},
+    "bayesian_ridge": {"label": "Bayesian Ridge", "task": "regression", "cls": "BayesianRidge", "module": "linear_model", "random_state": False},
+    "decision_tree_regressor": {"label": "Decision Tree Regressor", "task": "regression", "cls": "DecisionTreeRegressor", "module": "tree", "random_state": True},
     "random_forest_regressor": {"label": "Random Forest Regressor", "task": "regression", "cls": "RandomForestRegressor", "module": "ensemble", "random_state": True, "defaults": {"n_estimators": 100}},
-    "hist_gradient_boosting_classifier": {"label": "HistGradientBoosting Classifier", "task": "classification", "cls": "HistGradientBoostingClassifier", "module": "ensemble", "random_state": True},
+    "extra_trees_regressor": {"label": "Extra Trees Regressor", "task": "regression", "cls": "ExtraTreesRegressor", "module": "ensemble", "random_state": True, "defaults": {"n_estimators": 100}},
+    "gradient_boosting_regressor": {"label": "Gradient Boosting Regressor", "task": "regression", "cls": "GradientBoostingRegressor", "module": "ensemble", "random_state": True},
     "hist_gradient_boosting_regressor": {"label": "HistGradientBoosting Regressor", "task": "regression", "cls": "HistGradientBoostingRegressor", "module": "ensemble", "random_state": True},
-    "knn_classifier": {"label": "KNeighbors Classifier", "task": "classification", "cls": "KNeighborsClassifier", "module": "neighbors", "random_state": False},
+    "ada_boost_regressor": {"label": "AdaBoost Regressor", "task": "regression", "cls": "AdaBoostRegressor", "module": "ensemble", "random_state": True},
     "knn_regressor": {"label": "KNeighbors Regressor", "task": "regression", "cls": "KNeighborsRegressor", "module": "neighbors", "random_state": False},
+    "svr": {"label": "Support Vector Regressor (SVR)", "task": "regression", "cls": "SVR", "module": "svm", "random_state": False},
+    "linear_svr": {"label": "Linear SVR", "task": "regression", "cls": "LinearSVR", "module": "svm", "random_state": True, "defaults": {"max_iter": 5000}},
+    "mlp_regressor": {"label": "MLP Regressor", "task": "regression", "cls": "MLPRegressor", "module": "neural_network", "random_state": True, "defaults": {"max_iter": 500}},
+    # --- classification ---
+    "logistic_regression": {"label": "Logistic Regression", "task": "classification", "cls": "LogisticRegression", "module": "linear_model", "random_state": True, "defaults": {"max_iter": 1000}},
+    "sgd_classifier": {"label": "SGD Classifier", "task": "classification", "cls": "SGDClassifier", "module": "linear_model", "random_state": True, "defaults": {"loss": "log_loss"}},
+    "decision_tree_classifier": {"label": "Decision Tree Classifier", "task": "classification", "cls": "DecisionTreeClassifier", "module": "tree", "random_state": True},
+    "random_forest_classifier": {"label": "Random Forest Classifier", "task": "classification", "cls": "RandomForestClassifier", "module": "ensemble", "random_state": True, "defaults": {"n_estimators": 100}},
+    "extra_trees_classifier": {"label": "Extra Trees Classifier", "task": "classification", "cls": "ExtraTreesClassifier", "module": "ensemble", "random_state": True, "defaults": {"n_estimators": 100}},
+    "gradient_boosting_classifier": {"label": "Gradient Boosting Classifier", "task": "classification", "cls": "GradientBoostingClassifier", "module": "ensemble", "random_state": True},
+    "hist_gradient_boosting_classifier": {"label": "HistGradientBoosting Classifier", "task": "classification", "cls": "HistGradientBoostingClassifier", "module": "ensemble", "random_state": True},
+    "ada_boost_classifier": {"label": "AdaBoost Classifier", "task": "classification", "cls": "AdaBoostClassifier", "module": "ensemble", "random_state": True},
+    "knn_classifier": {"label": "KNeighbors Classifier", "task": "classification", "cls": "KNeighborsClassifier", "module": "neighbors", "random_state": False},
+    "svc": {"label": "Support Vector Classifier (SVC)", "task": "classification", "cls": "SVC", "module": "svm", "random_state": False, "defaults": {"probability": True}},
+    "linear_svc": {"label": "Linear SVC", "task": "classification", "cls": "LinearSVC", "module": "svm", "random_state": True, "defaults": {"max_iter": 5000}},
+    "gaussian_nb": {"label": "Gaussian Naive Bayes", "task": "classification", "cls": "GaussianNB", "module": "naive_bayes", "random_state": False},
+    "mlp_classifier": {"label": "MLP Classifier", "task": "classification", "cls": "MLPClassifier", "module": "neural_network", "random_state": True, "defaults": {"max_iter": 500}},
+    "lda": {"label": "Linear Discriminant Analysis", "task": "classification", "cls": "LinearDiscriminantAnalysis", "module": "discriminant_analysis", "random_state": False},
+    "qda": {"label": "Quadratic Discriminant Analysis", "task": "classification", "cls": "QuadraticDiscriminantAnalysis", "module": "discriminant_analysis", "random_state": False},
 }
 
 MODEL_OPTIONS = [{"value": k, "label": v["label"]} for k, v in MODEL_TYPES.items()]
@@ -160,7 +245,7 @@ BLOCKS: dict[str, BlockDef] = {
         type="sql_source",
         label="SQL-запрос",
         category="Источники данных",
-        description="Запрос к PostgreSQL, MySQL или SQLite. Результат сохраняется в Parquet.",
+        description="Запрос к SQLite, DuckDB, PostgreSQL, MySQL, SQL Server, Oracle, ClickHouse или Snowflake. Результат сохраняется в Parquet.",
         inputs=[],
         outputs=[_port("out", "Данные", "table")],
         fields=[
@@ -321,6 +406,31 @@ BLOCKS: dict[str, BlockDef] = {
             _field("date_to", "Дата по (YYYY-MM-DD)", "text", ""),
         ],
         params_model=SampleParams,
+    ),
+    "sort": BlockDef(
+        type="sort",
+        label="Сортировка",
+        category="Совмещение и выборка",
+        description="Сортирует строки по колонкам. Можно ограничить число строк.",
+        inputs=[_port("in", "Данные", "table")],
+        outputs=[_port("out", "Данные", "table")],
+        fields=[
+            _field("columns", "Колонки сортировки", "text", "", placeholder="order_date DESC, amount DESC"),
+            _field("limit", "Лимит строк (0 = все)", "number", 0),
+        ],
+        params_model=SortParams,
+    ),
+    "rename": BlockDef(
+        type="rename",
+        label="Переименование колонок",
+        category="Подготовка данных",
+        description="Переименовывает колонки. Формат: old_name = new_name на каждой строке.",
+        inputs=[_port("in", "Данные", "table")],
+        outputs=[_port("out", "Данные", "table")],
+        fields=[
+            _field("mappings", "Переименования", "textarea", "", placeholder="amount = total_amount\nregion = customer_region"),
+        ],
+        params_model=RenameParams,
     ),
     "split": BlockDef(
         type="split",
@@ -517,27 +627,71 @@ def is_numeric_type(t: str) -> bool:
     )
 
 
-def db_engine_from_profile(profile: dict[str, Any]):
-    kind = profile.get("kind")
-    if kind == "sqlite":
-        database = profile.get("database")
-        if not database:
-            raise BlockError("SQLite: не указан путь к файлу базы")
-        return create_engine("sqlite:///" + str(database))
-    if kind in ("postgres", "postgresql"):
-        driver = "postgresql+psycopg"
-    elif kind in ("mysql", "mariadb"):
-        driver = "mysql+pymysql"
+def parse_connection_options(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        value = raw
     else:
-        raise BlockError(f"Неизвестный тип подключения: {kind}")
+        text = str(raw or "").strip()
+        if not text:
+            return {}
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise BlockError(f"options: некорректный JSON ({e.msg})")
+    if not isinstance(value, dict):
+        raise BlockError("options: ожидается JSON-объект")
+    return {str(k): v for k, v in value.items()}
+
+
+def connection_options_json(raw: Any) -> str | None:
+    options = parse_connection_options(raw)
+    return json.dumps(options, ensure_ascii=False) if options else None
+
+
+def db_engine_from_profile(profile: dict[str, Any]):
+    kind = normalize_db_kind(profile.get("kind"))
+    database = profile.get("database")
+    if not database:
+        raise BlockError("Не указана база данных или путь к файлу")
+    if kind == "sqlite":
+        return create_engine("sqlite:///" + str(database))
+    if kind == "duckdb":
+        return create_engine("duckdb:///" + str(database))
+    options = parse_connection_options(profile.get("options"))
     password = os.environ.get(profile.get("password_env") or "", "") if profile.get("password_env") else ""
+    driver = DB_KINDS[kind]["driver"]
+    if kind == "oracle":
+        query = dict(options)
+        if "service_name" not in query and "sid" not in query:
+            query["service_name"] = str(database)
+        url = URL.create(
+            driver,
+            username=profile.get("username") or None,
+            password=password or None,
+            host=profile.get("host") or None,
+            port=int(profile["port"]) if profile.get("port") else None,
+            query={k: str(v) for k, v in query.items()},
+        )
+        return create_engine(url)
+    if kind == "snowflake":
+        query = {k: str(v) for k, v in options.items()}
+        url = URL.create(
+            driver,
+            username=profile.get("username") or None,
+            password=password or None,
+            host=profile.get("host") or None,
+            database=str(database),
+            query=query,
+        )
+        return create_engine(url)
     url = URL.create(
         driver,
         username=profile.get("username") or None,
         password=password or None,
         host=profile.get("host") or None,
-        port=profile.get("port") or None,
-        database=profile.get("database") or None,
+        port=int(profile["port"]) if profile.get("port") else None,
+        database=str(database),
+        query={k: str(v) for k, v in options.items()} or None,
     )
     return create_engine(url)
 
@@ -594,6 +748,85 @@ def _col_type(schema: list[dict[str, str]], name: str) -> str | None:
         if c["name"] == name:
             return c["type"]
     return None
+
+
+ROWS_MODES = ("all", "first", "range", "filter")
+
+
+def edge_rows_spec(edge: Any) -> dict[str, Any]:
+    if isinstance(edge, dict):
+        get = edge.get
+    else:
+        def get(key: str, default: Any = None) -> Any:
+            return getattr(edge, key, default)
+    mode = str(get("rows_mode", None) or "all").strip().lower()
+    raw_limit = get("row_limit", None)
+    try:
+        limit = None if raw_limit in (None, "") else int(raw_limit)
+    except (TypeError, ValueError):
+        limit = -1
+    try:
+        offset = int(get("row_offset", 0) or 0)
+    except (TypeError, ValueError):
+        offset = -1
+    return {
+        "mode": mode,
+        "limit": limit,
+        "offset": offset,
+        "filter": str(get("row_filter", "") or "").strip(),
+    }
+
+
+def edge_rows_error(rows: dict[str, Any]) -> str | None:
+    mode = rows.get("mode")
+    if mode not in ROWS_MODES:
+        return f"Неизвестный режим строк: {mode}"
+    if mode in ("first", "range"):
+        if rows.get("limit") is None or rows.get("limit") <= 0:
+            return "Укажите положительное число строк"
+        if rows.get("offset", 0) < 0:
+            return "Смещение строк не может быть отрицательным"
+    if mode == "filter" and not rows.get("filter"):
+        return "Укажите SQL-условие для фильтра строк"
+    return None
+
+
+def edge_sql(base_sql: str, columns: list[str] | None, rows: dict[str, Any]) -> str:
+    """Apply edge row selection and column projection. Filters run before projection."""
+    inner = base_sql
+    mode = rows.get("mode") or "all"
+    flt = (rows.get("filter") or "").strip()
+    if mode == "filter" and flt:
+        inner = f"(SELECT * FROM {inner} WHERE ({flt}))"
+    if mode == "first" and rows.get("limit") is not None:
+        inner = f"(SELECT * FROM {inner} LIMIT {int(rows['limit'])})"
+    elif mode == "range" and rows.get("limit") is not None:
+        inner = f"(SELECT * FROM {inner} LIMIT {int(rows['limit'])} OFFSET {int(rows.get('offset') or 0)})"
+    elif int(rows.get("offset") or 0) > 0:
+        inner = f"(SELECT * FROM {inner} LIMIT 9223372036854775807 OFFSET {int(rows['offset'])})"
+    projection = ", ".join(quote_ident(c) for c in columns) if columns else "*"
+    return f"(SELECT {projection} FROM {inner})"
+
+
+def parse_renames(value: str) -> dict[str, str]:
+    mappings: dict[str, str] = {}
+    for raw_line in (value or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise BlockError(f"Переименование должно быть в формате old = new: {line}")
+        old, new = line.split("=", 1)
+        old = old.strip()
+        new = new.strip()
+        if not old or not new:
+            raise BlockError(f"Пустое переименование: {line}")
+        if old in mappings:
+            raise BlockError(f"Колонка указана повторно: {old}")
+        mappings[old] = new
+    if not mappings:
+        raise BlockError("Укажите хотя бы одно переименование")
+    return mappings
 
 
 # ---------- SQL generation ----------
@@ -727,6 +960,35 @@ def build_sql(
                 conds.append(f"CAST({q(col)} AS DATE) <= DATE {sql_literal(date_to)}")
             return {"out": f"SELECT * FROM {rel['in']} WHERE {' AND '.join(conds)}"}
         raise BlockError(f"Неизвестный режим выборки: {mode}")
+    if block_type == "sort":
+        columns = (params.get("columns") or "").strip()
+        if not columns:
+            raise BlockError("Укажите колонки сортировки")
+        limit = int(params.get("limit") or 0)
+        if limit < 0:
+            raise BlockError("Лимит строк не может быть отрицательным")
+        sql = f"SELECT * FROM {rel['in']} ORDER BY {columns}"
+        if limit:
+            sql += f" LIMIT {limit}"
+        return {"out": sql}
+    if block_type == "rename":
+        mappings = parse_renames(params.get("mappings") or "")
+        schema = (input_schemas or {}).get("in") or []
+        if not schema:
+            raise BlockError("Нет схемы входных данных")
+        names = [c["name"] for c in schema]
+        for old in mappings:
+            if old not in names:
+                raise BlockError(f"Колонка не найдена: {old}")
+        new_names = [mappings.get(name, name) for name in names]
+        duplicates = sorted({n for n in new_names if new_names.count(n) > 1})
+        if duplicates:
+            raise BlockError("Итоговые имена колонок совпадают: " + ", ".join(duplicates))
+        select_parts = [
+            f"{q(name)} AS {q(mappings[name])}" if name in mappings else q(name)
+            for name in names
+        ]
+        return {"out": f"SELECT {', '.join(select_parts)} FROM {rel['in']}"}
     raise BlockError(f"Для блока {block_type} SQL не генерируется")
 
 
@@ -787,8 +1049,14 @@ def infer_schemas(
         if not query:
             raise BlockError("SQL-запрос пустой")
         engine = db_engine_from_profile(profile)
+        dialect = engine.dialect.name
         try:
-            wrapped = f"SELECT * FROM (\n{query}\n) AS __mlstudio_q LIMIT 500"
+            if dialect == "mssql":
+                wrapped = f"SELECT TOP 500 * FROM (\n{query}\n) AS __mlstudio_q"
+            elif dialect == "oracle":
+                wrapped = f"SELECT * FROM (\n{query}\n) __mlstudio_q FETCH FIRST 500 ROWS ONLY"
+            else:
+                wrapped = f"SELECT * FROM (\n{query}\n) AS __mlstudio_q LIMIT 500"
             with engine.connect() as conn:
                 df = pd.read_sql(text(wrapped), conn)
                 schema = schema_from_df(df)
@@ -797,10 +1065,22 @@ def infer_schemas(
                     if col_names.count(col_name) != 1 or not df.iloc[:, idx].isna().all():
                         continue
                     quoted_col = engine.dialect.identifier_preparer.quote(col_name)
-                    probe = text(
-                        f"SELECT {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
-                        f"WHERE {quoted_col} IS NOT NULL LIMIT 1"
-                    )
+                    if dialect == "mssql":
+                        probe_sql = (
+                            f"SELECT TOP 1 {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
+                            f"WHERE {quoted_col} IS NOT NULL"
+                        )
+                    elif dialect == "oracle":
+                        probe_sql = (
+                            f"SELECT {quoted_col} FROM (\n{query}\n) __mlstudio_q "
+                            f"WHERE {quoted_col} IS NOT NULL FETCH FIRST 1 ROWS ONLY"
+                        )
+                    else:
+                        probe_sql = (
+                            f"SELECT {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
+                            f"WHERE {quoted_col} IS NOT NULL LIMIT 1"
+                        )
+                    probe = text(probe_sql)
                     value = conn.execute(probe).scalar()
                     if value is not None:
                         schema[idx]["type"] = _type_from_scalar(value)
@@ -812,7 +1092,7 @@ def infer_schemas(
             raise BlockError("Запрос не вернул колонок")
         return {"out": schema}
 
-    if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "encode_categories", "group_by", "sample"):
+    if block_type in ("filter", "derive", "drop_nulls", "fill_missing", "encode_categories", "group_by", "sample", "sort", "rename"):
         schema = inputs.get("in")
         if not isinstance(schema, list):
             raise BlockError("Нет схемы входных данных")

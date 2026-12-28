@@ -46,7 +46,8 @@ HOST=0.0.0.0 PORT=8000 ./run.sh
 
 - Проекты: создание, переименование, открытие, удаление. При первом старте создаётся демо-проект `Demo: churn prediction` с SQLite-базой.
 - Экспорт/импорт проекта в JSON (формат `mlstudio.project`, версия 1). В файл попадают только подключения, используемые SQL-блоками; пароли не экспортируются, только `password_env`. При импорте создаётся новый проект, недостающие подключения восстанавливаются.
-- Редактор графа: палитра блоков по разделам с цветными категориями, сворачиваемыми группами и поиском; canvas с миникартой, статусом валидности и категорийными цветами блоков; параметры, подключение портов, выбор колонок на рёбрах, удаление блоков и связей кнопкой, крестиком на блоке или клавишами Delete/Backspace.
+- Редактор графа: палитра блоков по разделам с цветными категориями, сворачиваемыми группами и поиском; canvas с миникартой, статусом валидности и категорийными цветами блоков; параметры, подключение портов, выбор колонок и строк на рёбрах, удаление блоков и связей кнопкой, крестиком на блоке, двойным нажатием по связи или клавишами Delete/Backspace.
+- Передача конкретных данных по связи: выбор столбцов чекбоксами; выбор строк — все, первые N, диапазон N со смещением или SQL-фильтр (DuckDB-условие WHERE). Настройки применяются до входа в целевой блок и входят в fingerprint.
 - Проверка схемы при редактировании: SQL-запросы проверяются через `LIMIT 0`, трансформации — через DuckDB `DESCRIBE`.
 - Запуск всего графа, запуск до выбранного узла, отмена, перечитывание SQL-источников.
 - Кэш результатов по fingerprint: неизменённые узлы не пересчитываются.
@@ -54,17 +55,17 @@ HOST=0.0.0.0 PORT=8000 ./run.sh
 - Метрики, preview первых строк, история запусков и сравнение метрик по запускам.
 - Экспорт самостоятельного Python-скрипта (DuckDB + pandas + scikit-learn + SQLAlchemy). Скрипт не зависит от приложения.
 - Сохранённые модели (joblib + метаданные) и блок «Сохранённая модель» для применения в другом пайплайне.
-- Подключения: SQLite, PostgreSQL (`psycopg`), MySQL (`pymysql`). Пароль не хранится: указывается имя переменной окружения, откуда его читает backend/скрипт.
+- Подключения: SQLite, DuckDB, PostgreSQL/Redshift (`psycopg`), MySQL/MariaDB (`pymysql`), Microsoft SQL Server (`pymssql`), Oracle (`oracledb`), ClickHouse (`clickhouse-sqlalchemy`) и Snowflake (`snowflake-sqlalchemy`). Для серверных БД можно задать дополнительные параметры подключения JSON-объектом (например, `warehouse`/`role` для Snowflake или `service_name` для Oracle). Пароль не хранится: указывается имя переменной окружения, откуда его читает backend/скрипт.
 
 ## Блоки
 
 - **Источники данных**: `SQL-запрос`, `Сохранённая модель`.
-- **Подготовка данных**: `Фильтр`, `Вычисляемая колонка`, `Удалить пропуски`, `Заполнить пропуски` (mean/median/mode/constant), `Кодирование категорий` (DENSE_RANK, NULL сохраняется).
-- **Совмещение и выборка**: `JOIN таблиц`, `Группировка и агрегация`, `Объединение UNION ALL`, `Выборка строк` (random %, первые строки %, диапазон дат).
+- **Подготовка данных**: `Фильтр`, `Вычисляемая колонка`, `Удалить пропуски`, `Заполнить пропуски` (mean/median/mode/constant), `Кодирование категорий` (DENSE_RANK, NULL сохраняется), `Переименование колонок`.
+- **Совмещение и выборка**: `JOIN таблиц`, `Группировка и агрегация`, `Объединение UNION ALL`, `Выборка строк` (random %, первые строки %, диапазон дат), `Сортировка`.
 - **Модели и оценка**: `Разделение Train / Test`, `Обучение модели`, `Оценка модели`, `Применение модели`.
 - **Служебные**: `Контрольная точка` (Checkpoint).
 
-Модели: LinearRegression, Ridge, LogisticRegression, RandomForestClassifier, RandomForestRegressor, HistGradientBoostingClassifier, HistGradientBoostingRegressor, KNeighborsClassifier, KNeighborsRegressor. Гиперпараметры задаются JSON-объектом.
+Модели (32): регрессия — LinearRegression, Ridge, Lasso, ElasticNet, SGDRegressor, HuberRegressor, BayesianRidge, DecisionTreeRegressor, RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor, HistGradientBoostingRegressor, AdaBoostRegressor, KNeighborsRegressor, SVR, LinearSVR, MLPRegressor; классификация — LogisticRegression, SGDClassifier, DecisionTreeClassifier, RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier, AdaBoostClassifier, KNeighborsClassifier, SVC, LinearSVC, GaussianNB, MLPClassifier, LDA, QDA. Гиперпараметры задаются JSON-объектом.
 
 Метрики: accuracy, precision, recall, F1, ROC-AUC (бинарная классификация); RMSE, MAE, R².
 
@@ -72,7 +73,7 @@ HOST=0.0.0.0 PORT=8000 ./run.sh
 
 - Каждый блок компилируется в Python-функцию. Таблицы между узлами — Parquet, модели — joblib + `.meta.json`, метрики — `.metrics.json`.
 - Runtime выполняет те же сгенерированные функции, что попадают в экспорт. Кэш подменяет вызов чтением готового результата.
-- Fingerprint узла = версия блока + параметры + fingerprint входов + выбранные на рёбрах колонки.
+- Fingerprint узла = версия блока + параметры + fingerprint входов + выбранные на рёбрах колонки и правила отбора строк.
 - Блок «SQL-запрос» кэшируется по параметрам. «Перечитать источники» добавляет nonce в fingerprint источников, инвалидируя зависимые узлы.
 - Пайплайн запускается в отдельном процессе-worker (`python -m mlstudio.worker <run_id>`), API получает статусы опросом.
 - Метаданные: SQLite (`data/app.db`). Файлы: `data/cache/`, `data/checkpoints/`, `data/artifacts/models/`, `data/runs/<id>/pipeline.py`.
@@ -105,7 +106,7 @@ docs/screenshots/
 uv run pytest -q
 ```
 
-Покрыты: демо-пайплайн, кэш, инвалидация, checkpoint (stale/refresh), применение сохранённой модели, API, preview, экспорт и запуск экспортированного скрипта, JSON-экспорт/импорт проектов, кодирование категорий.
+Покрыты: демо-пайплайн, кэш, инвалидация, checkpoint (stale/refresh), применение сохранённой модели, API, preview, экспорт и запуск экспортированного скрипта, JSON-экспорт/импорт проектов, кодирование категорий, отбор строк и колонок на рёбрах, DuckDB-источник, сортировка/переименование, расширенный список БД и SVC.
 
 ## Ограничения MVP и планы
 

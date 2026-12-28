@@ -247,17 +247,69 @@ def test_import_schema_errors_returned_in_validation(tmp_path: Path):
     assert target.get_project(body["project"]["id"]) is not None
 
 
+def test_db_kinds_api_and_connection_options_roundtrip(tmp_path: Path):
+    store = Store(tmp_path / "source")
+    client = TestClient(create_app(store))
+    kinds = {k["kind"] for k in client.get("/api/db-kinds").json()}
+    assert {"sqlite", "duckdb", "postgres", "mysql", "mssql", "oracle", "clickhouse", "snowflake"} <= kinds
+
+    response = client.post(
+        "/api/connections",
+        json={
+            "name": "Snowflake",
+            "kind": "snowflake",
+            "host": "acct.snowflakecomputing.com",
+            "database": "ANALYTICS",
+            "username": "ANALYST",
+            "password_env": "SNOWFLAKE_PASSWORD",
+            "options": '{"warehouse": "WH", "role": "READER"}',
+        },
+    )
+    assert response.status_code == 200, response.text
+    conn = response.json()
+    assert conn["kind"] == "snowflake"
+    assert '"warehouse"' in conn["options"]
+
+    bad = client.post("/api/connections", json={"name": "x", "kind": "mongodb", "database": "db"})
+    assert bad.status_code == 400
+    bad_options = client.post(
+        "/api/connections",
+        json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "options": "{bad"},
+    )
+    assert bad_options.status_code == 400
+
+    project = store.create_project(
+        "Options",
+        {
+            "nodes": [{"id": "src", "type": "sql_source", "params": {"connection_id": conn["id"], "query": "SELECT 1"}, "position": {"x": 0, "y": 0}}],
+            "edges": [],
+        },
+    )
+    document = _export(client, project["id"])
+    exported_conn = document["connections"][0]
+    assert exported_conn["kind"] == "snowflake"
+    assert '"warehouse"' in exported_conn["options"]
+
+    target = Store(tmp_path / "target")
+    target_client = TestClient(create_app(target))
+    imported = target_client.post("/api/projects/import", json=document)
+    assert imported.status_code == 200, imported.text
+    restored = target.get_connection(conn["id"])
+    assert restored is not None and restored["kind"] == "snowflake"
+    assert '"warehouse"' in restored["options"]
+
+
 def test_import_validates_connection_fields(tmp_path: Path):
     source = Store(tmp_path / "source")
     document = _export(TestClient(create_app(source)), "demo")
-    document["connections"][0]["kind"] = "oracle"
+    document["connections"][0]["kind"] = "mongodb"
 
     target = Store(tmp_path / "target")
     client = TestClient(create_app(target))
     before = len(target.list_projects())
     response = client.post("/api/projects/import", json=document)
     assert response.status_code == 400
-    assert "kind" in str(response.json()["detail"])
+    assert "тип подключения" in str(response.json()["detail"]).lower()
     assert len(target.list_projects()) == before
 
     missing_db = _export(TestClient(create_app(source)), "demo")

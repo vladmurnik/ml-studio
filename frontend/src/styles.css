@@ -2470,6 +2470,31 @@ code {
   grid-column: span 2;
 }
 
+.edge-rows-grid {
+  margin-bottom: 4px;
+}
+
+.hint-row {
+  background: rgba(110, 158, 255, 0.07);
+  border: 1px solid rgba(110, 158, 255, 0.16);
+  border-radius: 8px;
+  color: #9fb2d6;
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 7px 9px;
+}
+
+.edge-script-hint {
+  line-height: 1.5;
+  margin-top: 2px;
+}
+
+.edge-script-hint code {
+  color: #c7d7f5;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10.5px;
+}
+
 .badge.warn {
   display: inline-flex;
   align-items: center;
