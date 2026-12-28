@@ -347,3 +347,227 @@ def test_api_flow(tmp_path: Path):
     assert saved["validation"]["ok"] is False
     bad_run = client.post(f"/api/projects/{pid}/run", json={})
     assert bad_run.status_code == 400
+
+
+def test_sql_validation_comments_leading_nulls_and_types(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path)
+    db = tmp_path / "types.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE items (num REAL, y REAL, txt TEXT)")
+    rows = [(None, float(i), None if i % 2 else "N/A") for i in range(700)]
+    rows += [(float(i), float(i), None) for i in range(50)]
+    con.executemany("INSERT INTO items VALUES (?,?,?)", rows)
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "Types", "kind": "sqlite", "database": str(db)})["id"]
+    query = "SELECT num, y, txt FROM items; -- trailing comment"
+    nodes = [
+        {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": query}, "position": {"x": 0, "y": 0}},
+        {
+            "id": "train",
+            "type": "train",
+            "params": {
+                "model_type": "linear_regression",
+                "target": "y",
+                "features": "num",
+                "hyperparams": "{}",
+                "seed": 1,
+            },
+            "position": {"x": 0, "y": 0},
+        },
+    ]
+    graph = {
+        "nodes": nodes,
+        "edges": [{"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"}],
+    }
+    validation = validate_graph(Graph.model_validate(graph), store)
+    assert validation["ok"], validation["errors"]
+
+    bad_key = json.loads(json.dumps(graph))
+    bad_key["nodes"][1]["params"]["hyperparams"] = '{"n-estimators": 5}'
+    assert not validate_graph(Graph.model_validate(bad_key), store)["ok"]
+    unknown = json.loads(json.dumps(graph))
+    unknown["nodes"][1]["params"]["hyperparams"] = '{"bogus_param": 5}'
+    assert not validate_graph(Graph.model_validate(unknown), store)["ok"]
+
+    fill_graph = {
+        "nodes": [
+            nodes[0],
+            {
+                "id": "fill",
+                "type": "fill_missing",
+                "params": {"columns": "txt", "strategy": "constant", "value": "00123"},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [{"id": "e1", "source": "src", "sourceHandle": "out", "target": "fill", "targetHandle": "in"}],
+    }
+    assert validate_graph(Graph.model_validate(fill_graph), store)["ok"]
+    r = store.create_run("demo", fill_graph)
+    assert execute_run(r["id"], store) == 0
+    run = store.get_run(r["id"])
+    assert run["status"] == "success", run["error"]
+    out = pd.read_parquet(run["nodes"]["fill"]["outputs"]["out"])
+    assert set(out["txt"]) == {"N/A", "00123"}
+    assert not out["txt"].isna().any()
+
+
+def test_path_traversal_node_ids_are_safe(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path / "data")
+    db = tmp_path / "p.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "P", "kind": "sqlite", "database": str(db)})["id"]
+    graph = {
+        "nodes": [
+            {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x FROM t"}, "position": {"x": 0, "y": 0}},
+            {"id": "../../escape", "type": "checkpoint", "params": {}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "../../escape", "targetHandle": "in"}
+        ],
+    }
+    assert validate_graph(Graph.model_validate(graph), store)["ok"]
+    r = store.create_run("demo", graph)
+    assert execute_run(r["id"], store) == 0
+    assert not (tmp_path / "escape").exists()
+    assert store.get_pin("../../escape") is not None
+    assert list((tmp_path / "data" / "checkpoints").rglob("pin.json"))
+
+
+def test_run_order_and_cancelled_worker_guard(tmp_path: Path):
+    store = Store(tmp_path)
+    project = store.get_project("demo")
+    r1 = store.create_run("demo", project["graph"])
+    r2 = store.create_run("demo", project["graph"])
+    assert [r["id"] for r in store.list_runs("demo")[:2]] == [r2["id"], r1["id"]]
+    store.update_run(r1["id"], status="success")
+    store.update_run(r2["id"], status="success")
+    assert store.latest_run_success("demo") == r2["id"]
+
+    r3 = store.create_run("demo", project["graph"])
+    client = TestClient(create_app(store))
+    assert client.post(f"/api/runs/{r3['id']}/cancel").json()["status"] == "cancelled"
+    assert execute_run(r3["id"], store) == 0
+    run = store.get_run(r3["id"])
+    assert run["status"] == "cancelled"
+    assert all(n["status"] == "cancelled" for n in run["nodes"].values())
+
+
+def test_preview_project_scope_and_project_delete_cleanup(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path)
+    db = tmp_path / "scoped.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)])
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "Scoped", "kind": "sqlite", "database": str(db)})["id"]
+    graph = {
+        "nodes": [
+            {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x FROM t"}, "position": {"x": 0, "y": 0}}
+        ],
+        "edges": [],
+    }
+    store.create_project("Scoped", graph, project_id="p_scoped")
+    other = store.create_project("Other", project_id="p_other")
+    r = store.create_run("p_scoped", graph)
+    assert execute_run(r["id"], store) == 0
+
+    client = TestClient(create_app(store))
+    cross = client.get(f"/api/projects/{other['id']}/nodes/src/preview?run_id={r['id']}")
+    assert cross.status_code == 404
+    ok = client.get(f"/api/projects/p_scoped/nodes/src/preview?run_id={r['id']}")
+    assert ok.status_code == 200
+    assert ok.json()["total_rows"] == 2
+
+    run_dir = store.run_dir(r["id"])
+    assert run_dir.exists()
+    assert client.delete("/api/projects/p_scoped").json()["ok"] is True
+    assert store.get_run(r["id"]) is None
+    assert store.list_runs("p_scoped") == []
+    assert not run_dir.exists()
+
+
+def test_corrupted_pin_recomputes(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path)
+    db = tmp_path / "pin.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "Pin", "kind": "sqlite", "database": str(db)})["id"]
+    graph = {
+        "nodes": [
+            {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x FROM t"}, "position": {"x": 0, "y": 0}},
+            {"id": "cp", "type": "checkpoint", "params": {}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [{"id": "e1", "source": "src", "sourceHandle": "out", "target": "cp", "targetHandle": "in"}],
+    }
+    r1 = store.create_run("demo", graph)
+    assert execute_run(r1["id"], store) == 0
+    cp_out = Path(store.get_run(r1["id"])["nodes"]["cp"]["outputs"]["out"])
+    cp_out.unlink()
+
+    r2 = store.create_run("demo", graph)
+    assert execute_run(r2["id"], store) == 0
+    run2 = store.get_run(r2["id"])
+    assert run2["status"] == "success", run2["error"]
+    assert run2["nodes"]["cp"]["status"] == "success"
+    assert cp_out.exists()
+
+
+def test_evaluate_metrics_are_strict_json(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path)
+    db = tmp_path / "metrics.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x REAL, y REAL)")
+    con.executemany("INSERT INTO t VALUES (?,?)", [(1.0, 2.0), (2.0, 4.0), (3.0, 6.0), (4.0, 8.0)])
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "Metrics", "kind": "sqlite", "database": str(db)})["id"]
+    graph = {
+        "nodes": [
+            {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x, y FROM t"}, "position": {"x": 0, "y": 0}},
+            {"id": "split", "type": "split", "params": {"test_percent": 10, "seed": 1}, "position": {"x": 0, "y": 0}},
+            {
+                "id": "train",
+                "type": "train",
+                "params": {"model_type": "linear_regression", "target": "y", "features": "x", "hyperparams": "{}", "seed": 1},
+                "position": {"x": 0, "y": 0},
+            },
+            {"id": "ev", "type": "evaluate", "params": {}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "split", "targetHandle": "in"},
+            {"id": "e2", "source": "split", "sourceHandle": "train", "target": "train", "targetHandle": "train"},
+            {"id": "e3", "source": "train", "sourceHandle": "model", "target": "ev", "targetHandle": "model"},
+            {"id": "e4", "source": "split", "sourceHandle": "test", "target": "ev", "targetHandle": "data"},
+        ],
+    }
+    r = store.create_run("demo", graph)
+    assert execute_run(r["id"], store) == 0
+    run = store.get_run(r["id"])
+    assert run["status"] == "success", run["error"]
+    metrics_path = Path(run["nodes"]["ev"]["outputs"]["out"] + ".metrics.json")
+    text = metrics_path.read_text(encoding="utf-8")
+    assert "NaN" not in text and "Infinity" not in text
+
+    def reject(value: str) -> None:
+        raise ValueError(value)
+
+    json.loads(text, parse_constant=reject)

@@ -137,6 +137,44 @@ export type Preview = {
   meta?: any;
 };
 
+function detailMessage(detail: unknown): string | null {
+  if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object") {
+    const data = detail as Record<string, unknown>;
+    const base = typeof data.message === "string" ? data.message : JSON.stringify(detail);
+    if (Array.isArray(data.errors) && data.errors.length) {
+      const parts = data.errors.map((e) =>
+        typeof e === "string" ? e : e && typeof e === "object" && "message" in e ? String((e as any).message) : JSON.stringify(e)
+      );
+      return `${base}: ${parts.join("; ")}`;
+    }
+    return base;
+  }
+  return null;
+}
+
+export function errorFromText(text: string, status: number): string {
+  try {
+    const data = JSON.parse(text);
+    const fromDetail = detailMessage(data?.detail);
+    if (fromDetail) return fromDetail;
+    if (typeof data?.message === "string") return data.message;
+  } catch {
+    // not JSON
+  }
+  return text || `HTTP ${status}`;
+}
+
+export async function readError(res: Response): Promise<string> {
+  let text = "";
+  try {
+    text = await res.text();
+  } catch {
+    // ignore
+  }
+  return errorFromText(text, res.status);
+}
+
 export async function api<T>(url: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(url, {
     ...options,
@@ -146,20 +184,7 @@ export async function api<T>(url: string, options: RequestInit = {}): Promise<T>
     },
   });
   if (!res.ok) {
-    let message = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      if (typeof data.detail === "string") message = data.detail;
-      else if (data.detail) message = JSON.stringify(data.detail);
-      else if (data.message) message = data.message;
-    } catch {
-      try {
-        message = (await res.text()) || message;
-      } catch {
-        // ignore
-      }
-    }
-    throw new Error(message);
+    throw new Error(await readError(res));
   }
   return (await res.json()) as T;
 }

@@ -14,7 +14,7 @@ from .blocks import BLOCKS
 from .compiler import compile_graph
 from .graph import Graph, validate_graph
 from .planner import build_plan
-from .storage import Store, now_iso
+from .storage import Store, now_iso, safe_path_component
 
 
 def _short_error(exc: BaseException) -> str:
@@ -74,6 +74,8 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
     if run is None:
         print(f"Run not found: {run_id}", file=sys.stderr)
         return 1
+    if run.get("status") == "cancelled":
+        return 0
     project_id = run["project_id"]
     graph_dict = store.get_run_graph(run_id) or {"nodes": [], "edges": []}
     graph = Graph.model_validate(graph_dict)
@@ -110,6 +112,9 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
         result_paths: dict[str, dict[str, str]] = {}
 
         for nid in plan["order"]:
+            current = store.get_run(run_id)
+            if current and current.get("status") == "cancelled":
+                return 1
             p = plan["nodes"].get(nid)
             if not p or p["action"] == "skip":
                 continue
@@ -136,7 +141,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                             raise RuntimeError(f"Нет результата узла {edge['source']} для входа {edge['targetHandle']}")
                         inputs[edge["targetHandle"]] = src_paths[edge["sourceHandle"]]
 
-                    tmp_dir = run_dir / "tmp" / nid
+                    tmp_dir = run_dir / "tmp" / safe_path_component(nid)
                     if tmp_dir.exists():
                         shutil.rmtree(tmp_dir)
                     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +188,9 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                 store.update_run(run_id, status="failed", error=f"{nid}: {err}", finished_at=now_iso())
                 return 1
 
+        current = store.get_run(run_id)
+        if current and current.get("status") == "cancelled":
+            return 1
         store.update_run(run_id, status="success", finished_at=now_iso(), error=None)
         return 0
     except Exception as exc:  # noqa: BLE001

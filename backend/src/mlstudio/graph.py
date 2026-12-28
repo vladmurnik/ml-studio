@@ -61,6 +61,8 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
     for node in graph.nodes:
         if node.id in nodes_by_id:
             errors.append({"node_id": node.id, "message": "Дублирующийся id узла"})
+        if not node.id.strip():
+            errors.append({"node_id": node.id, "message": "Пустой id узла"})
         nodes_by_id[node.id] = node
         if node.type not in BLOCKS:
             errors.append({"node_id": node.id, "message": f"Неизвестный тип блока: {node.type}"})
@@ -68,7 +70,12 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
     # Basic edge validation and incoming map
     incoming: dict[tuple[str, str], GraphEdge] = {}
     valid_edges: list[GraphEdge] = []
+    seen_edge_ids: set[str] = set()
     for edge in graph.edges:
+        if edge.id in seen_edge_ids:
+            errors.append({"edge_id": edge.id, "message": "Дублирующийся id ребра"})
+            continue
+        seen_edge_ids.add(edge.id)
         src = nodes_by_id.get(edge.source)
         dst = nodes_by_id.get(edge.target)
         if src is None:
@@ -146,6 +153,10 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
                     continue
                 edge_cols = edge.columns or []
                 if edge_cols:
+                    if len(set(edge_cols)) != len(edge_cols):
+                        errors.append({"edge_id": edge.id, "message": "Колонки на ребре указаны повторно"})
+                        inputs_ok = False
+                        continue
                     by_name = {c["name"]: c for c in src_schema}
                     missing = [c for c in edge_cols if c not in by_name]
                     if missing:

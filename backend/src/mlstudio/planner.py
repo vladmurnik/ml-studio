@@ -13,12 +13,19 @@ def _hash(payload: Any) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()[:24]
 
 
-def _cache_complete(directory, outputs: list[dict[str, str]]) -> bool:
+def _cache_complete(directory, outputs: list[dict[str, str]], block_type: str | None = None) -> bool:
     if not (directory / ".complete").exists():
         return False
     for port in outputs:
         ext = ".joblib" if port["type"] == "model" else ".parquet"
-        if not (directory / (port["name"] + ext)).exists():
+        path = directory / (port["name"] + ext)
+        if not path.exists():
+            return False
+        if port["type"] == "model" and not (directory / (port["name"] + ext + ".meta.json")).exists():
+            return False
+    if block_type == "evaluate":
+        out_name = next((p["name"] for p in outputs if p["name"] == "out"), "out")
+        if not (directory / (out_name + ".parquet.metrics.json")).exists():
             return False
     return True
 
@@ -77,16 +84,22 @@ def build_plan(
         if node.type == "checkpoint":
             pin = store.get_pin(nid)
             if pin and nid not in refresh_checkpoints:
-                effective_fp = pin["output_fingerprint"]
-                directory = store.checkpoint_dir(nid, effective_fp)
-                action = "pin"
-                stale = normal_fp != pin["source_fingerprint"]
-                checkpoint_pin = True
+                pin_fp = pin["output_fingerprint"]
+                pin_dir = store.checkpoint_dir(nid, pin_fp)
+                if _cache_complete(pin_dir, block.outputs, node.type):
+                    effective_fp = pin_fp
+                    directory = pin_dir
+                    action = "pin"
+                    stale = normal_fp != pin["source_fingerprint"]
+                    checkpoint_pin = True
+                else:
+                    action = "execute"
+                    directory = store.checkpoint_dir(nid, normal_fp)
             else:
                 action = "execute"
                 directory = store.checkpoint_dir(nid, normal_fp)
         else:
-            if _cache_complete(store.cache_dir(effective_fp), block.outputs):
+            if _cache_complete(store.cache_dir(effective_fp), block.outputs, node.type):
                 action = "cache"
             else:
                 action = "execute"

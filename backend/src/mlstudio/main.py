@@ -270,7 +270,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         run = None
         if run_id:
             run = store.get_run(run_id)
-            if run is None:
+            if run is None or run.get("project_id") != project_id:
                 raise HTTPException(404, "Запуск не найден")
         else:
             for item in store.list_runs(project_id, limit=100):

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import importlib
 import json
+import keyword
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Callable
 
 import duckdb
@@ -410,6 +414,48 @@ def split_csv(value: str) -> list[str]:
     return [p.strip() for p in (value or "").split(",") if p.strip()]
 
 
+def _strip_trailing_sql(query: str) -> str:
+    """Trim trailing whitespace, semicolons and SQL comments outside quotes."""
+    text = (query or "").strip()
+    n = len(text)
+    i = 0
+    last_end = 0
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    if j + 1 < n and text[j + 1] == quote:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            last_end = min(j, n)
+            i = last_end
+            continue
+        if text.startswith("--", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == ";":
+            i += 1
+            continue
+        if not ch.isspace():
+            last_end = i + 1
+        i += 1
+    return text[:last_end].strip()
+
+
 def parse_aggregations(value: str) -> list[tuple[str, str]]:
     result: list[tuple[str, str]] = []
     for raw_line in (value or "").splitlines():
@@ -438,6 +484,9 @@ def parse_hyperparams(raw: str) -> dict[str, Any]:
         raise BlockError(f"hyperparams: некорректный JSON ({e.msg})")
     if not isinstance(value, dict):
         raise BlockError("hyperparams: ожидается JSON-объект")
+    for key in value:
+        if not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key):
+            raise BlockError(f"hyperparams: некорректное имя параметра: {key}")
     return value
 
 
@@ -477,6 +526,23 @@ def db_engine_from_profile(profile: dict[str, Any]):
     )
     return create_engine(url)
 
+
+
+def _type_from_scalar(value: Any) -> str:
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except Exception:
+            pass
+    if isinstance(value, bool):
+        return "BOOLEAN"
+    if isinstance(value, int):
+        return "BIGINT"
+    if isinstance(value, (float, Decimal)):
+        return "DOUBLE"
+    if isinstance(value, (datetime, date)):
+        return "TIMESTAMP"
+    return "VARCHAR"
 
 
 def schema_from_df(df: pd.DataFrame) -> list[dict[str, str]]:
@@ -534,6 +600,10 @@ def build_sql(
         expr = (params.get("expression") or "").strip()
         if not col or not expr:
             raise BlockError("Укажите имя колонки и выражение")
+        if input_schemas and "in" in input_schemas:
+            existing = {c["name"] for c in (input_schemas.get("in") or [])}
+            if col in existing:
+                raise BlockError(f"Колонка уже существует: {col}")
         return {"out": f"SELECT *, ({expr}) AS {q(col)} FROM {rel['in']}"}
     if block_type == "drop_nulls":
         cols = split_csv(params.get("columns") or "")
@@ -552,7 +622,13 @@ def build_sql(
         for col in cols:
             qc = q(col)
             if strategy == "constant":
-                expr = f"COALESCE({qc}, {sql_literal(params.get('value') or '')})"
+                raw_value = params.get("value") or ""
+                col_type = _col_type(input_schemas.get("in", []) if input_schemas else [], col)
+                if col_type is not None and not is_numeric_type(col_type):
+                    literal = "'" + str(raw_value).replace("'", "''") + "'"
+                else:
+                    literal = sql_literal(raw_value)
+                expr = f"COALESCE({qc}, {literal})"
             elif strategy in ("mean", "median", "mode"):
                 func = {"mean": "avg", "median": "median", "mode": "mode"}[strategy]
                 expr = f"COALESCE({qc}, (SELECT {func}({qc}) FROM {rel['in']}))"
@@ -670,19 +746,31 @@ def infer_schemas(
         profile = store.get_connection(connection_id)
         if not profile:
             raise BlockError("Подключение не найдено")
-        query = (params.get("query") or "").strip().rstrip(";")
+        query = _strip_trailing_sql(params.get("query") or "")
         if not query:
             raise BlockError("SQL-запрос пустой")
         engine = db_engine_from_profile(profile)
         try:
-            wrapped = f"SELECT * FROM ({query}) AS __mlstudio_q LIMIT 500"
+            wrapped = f"SELECT * FROM (\n{query}\n) AS __mlstudio_q LIMIT 500"
             with engine.connect() as conn:
                 df = pd.read_sql(text(wrapped), conn)
+                schema = schema_from_df(df)
+                col_names = [str(c) for c in df.columns]
+                for idx, col_name in enumerate(col_names):
+                    if col_names.count(col_name) != 1 or not df.iloc[:, idx].isna().all():
+                        continue
+                    quoted_col = engine.dialect.identifier_preparer.quote(col_name)
+                    probe = text(
+                        f"SELECT {quoted_col} FROM (\n{query}\n) AS __mlstudio_q "
+                        f"WHERE {quoted_col} IS NOT NULL LIMIT 1"
+                    )
+                    value = conn.execute(probe).scalar()
+                    if value is not None:
+                        schema[idx]["type"] = _type_from_scalar(value)
         except Exception as e:
             raise BlockError(f"Ошибка SQL: {str(e).splitlines()[0][:400]}")
         finally:
             engine.dispose()
-        schema = schema_from_df(df)
         if not schema:
             raise BlockError("Запрос не вернул колонок")
         return {"out": schema}
@@ -756,7 +844,16 @@ def infer_schemas(
             features = [c["name"] for c in schema if c["name"] != target and is_numeric_type(c["type"])]
             if not features:
                 raise BlockError("Нет числовых колонок для признаков")
-        parse_hyperparams(params.get("hyperparams") or "{}")
+        hyperparams = parse_hyperparams(params.get("hyperparams") or "{}")
+        if hyperparams:
+            module = importlib.import_module("sklearn." + info["module"])
+            estimator_cls = getattr(module, info["cls"])
+            allowed = set(estimator_cls().get_params(deep=False))
+            unknown = [key for key in hyperparams if key not in allowed]
+            if unknown:
+                raise BlockError(
+                    f"Неизвестные гиперпараметры для {info['label']}: " + ", ".join(unknown)
+                )
         return {
             "model": {
                 "kind": "model",
@@ -779,6 +876,8 @@ def infer_schemas(
         for f in model.get("features", []):
             if f not in data_names:
                 raise BlockError(f"В данных нет признака модели: {f}")
+            if not is_numeric_type(data_names[f]):
+                raise BlockError(f"Признак {f} имеет нечисловой тип {data_names[f]}")
         pred_col = (params.get("prediction_column") or "prediction").strip() or "prediction"
         if pred_col in data_names:
             raise BlockError(f"Колонка предсказания уже существует: {pred_col}")
@@ -786,6 +885,8 @@ def infer_schemas(
             target = model.get("target")
             if target not in data_names:
                 raise BlockError(f"В тестовых данных нет target: {target}")
+            if model.get("task") == "regression" and not is_numeric_type(data_names[target]):
+                raise BlockError(f"Для регрессии target должен быть числовым, а не {data_names[target]}")
         pred_type = model.get("target_type") if model.get("task") == "classification" else "DOUBLE"
         if not pred_type or pred_type.upper() in ("UNKNOWN",):
             pred_type = "VARCHAR" if model.get("task") == "classification" else "DOUBLE"

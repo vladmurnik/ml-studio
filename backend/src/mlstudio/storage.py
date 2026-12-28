@@ -1,18 +1,36 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import random
+import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def safe_path_component(value: str) -> str:
+    raw = str(value)
+    encoded = quote(raw, safe="")
+    if (
+        not raw
+        or encoded in (".", "..")
+        or "/" in raw
+        or "\\" in raw
+        or "\x00" in raw
+        or len(encoded) > 150
+    ):
+        return "h_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return encoded
 
 
 class Store:
@@ -118,7 +136,7 @@ class Store:
     # ---------- projects ----------
     def list_projects(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC, rowid DESC").fetchall()
         result = []
         for row in rows:
             graph = json.loads(row["graph_json"])
@@ -176,7 +194,21 @@ class Store:
 
     def delete_project(self, project_id: str) -> None:
         with self.connect() as conn:
+            run_rows = conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()
+            model_rows = conn.execute("SELECT path FROM models WHERE project_id = ?", (project_id,)).fetchall()
+            conn.execute("DELETE FROM run_nodes WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)", (project_id,))
+            conn.execute("DELETE FROM run_metrics WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM models WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM runs WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        for row in run_rows:
+            shutil.rmtree(self.runs_root / safe_path_component(row["id"]), ignore_errors=True)
+        for row in model_rows:
+            for suffix in ("", ".meta.json"):
+                try:
+                    os.remove(row["path"] + suffix)
+                except OSError:
+                    pass
 
     # ---------- connections ----------
     def list_connections(self) -> list[dict[str, Any]]:
@@ -305,7 +337,7 @@ class Store:
     def list_runs(self, project_id: str, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?", (project_id, limit)
+                "SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", (project_id, limit)
             ).fetchall()
             metrics_rows = conn.execute(
                 "SELECT run_id, node_id, metric, value FROM run_metrics WHERE project_id = ?", (project_id,)
@@ -334,7 +366,7 @@ class Store:
     def latest_run_success(self, project_id: str) -> str | None:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT id FROM runs WHERE project_id = ? AND status = 'success' ORDER BY created_at DESC LIMIT 1",
+                "SELECT id FROM runs WHERE project_id = ? AND status = 'success' ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (project_id,),
             ).fetchone()
         return row["id"] if row else None
@@ -377,20 +409,20 @@ class Store:
     def list_models(self, project_id: str | None = None) -> list[dict[str, Any]]:
         with self.connect() as conn:
             if project_id:
-                rows = conn.execute("SELECT * FROM models WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
+                rows = conn.execute("SELECT * FROM models WHERE project_id = ? ORDER BY created_at DESC, rowid DESC", (project_id,)).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM models ORDER BY created_at DESC").fetchall()
+                rows = conn.execute("SELECT * FROM models ORDER BY created_at DESC, rowid DESC").fetchall()
         return [self._model_row(r) for r in rows]
 
     # ---------- checkpoints & paths ----------
     def cache_dir(self, fingerprint: str) -> Path:
-        return self.cache_root / fingerprint
+        return self.cache_root / safe_path_component(fingerprint)
 
     def checkpoint_dir(self, node_id: str, output_fingerprint: str) -> Path:
-        return self.checkpoint_root / node_id / output_fingerprint
+        return self.checkpoint_root / safe_path_component(node_id) / safe_path_component(output_fingerprint)
 
     def get_pin(self, node_id: str) -> dict[str, Any] | None:
-        path = self.checkpoint_root / node_id / "pin.json"
+        path = self.checkpoint_root / safe_path_component(node_id) / "pin.json"
         if not path.exists():
             return None
         try:
@@ -403,7 +435,7 @@ class Store:
         return pin
 
     def save_pin(self, node_id: str, source_fingerprint: str, output_fingerprint: str) -> None:
-        path = self.checkpoint_root / node_id
+        path = self.checkpoint_root / safe_path_component(node_id)
         path.mkdir(parents=True, exist_ok=True)
         (path / "pin.json").write_text(
             json.dumps({"source_fingerprint": source_fingerprint, "output_fingerprint": output_fingerprint, "updated_at": now_iso()}),
@@ -411,7 +443,7 @@ class Store:
         )
 
     def run_dir(self, run_id: str) -> Path:
-        path = self.runs_root / run_id
+        path = self.runs_root / safe_path_component(run_id)
         path.mkdir(parents=True, exist_ok=True)
         return path
 

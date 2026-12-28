@@ -239,6 +239,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                     '        metrics["rmse"] = float(mean_squared_error(y_true, df[pred_col]) ** 0.5)',
                     '        metrics["mae"] = float(mean_absolute_error(y_true, df[pred_col]))',
                     '        metrics["r2"] = float(r2_score(y_true, df[pred_col]))',
+                    '    metrics = {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in metrics.items()}',
                     '    with open(outputs["out"] + ".metrics.json", "w", encoding="utf-8") as f:',
                     "        json.dump(metrics, f, ensure_ascii=False, indent=2)",
                 ]
@@ -270,6 +271,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
     helpers = '''# -*- coding: utf-8 -*-
 # Сгенерировано ML Studio. Скрипт самостоятельный: запускается без backend.
 import json
+import math
 import os
 import shutil
 

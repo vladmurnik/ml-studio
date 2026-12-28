@@ -28,6 +28,7 @@ import {
   Preview,
   Project,
   ProjectSummary,
+  readError,
   Run,
   RunSummary,
   SavedModel,
@@ -108,6 +109,13 @@ function toFlowNode(n: GraphNode, defs: Record<string, BlockDef>) {
   };
 }
 
+function columnsLabel(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  const word = mod10 === 1 && mod100 !== 11 ? "колонка" : mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) ? "колонки" : "колонок";
+  return `${count} ${word}`;
+}
+
 function toFlowEdge(e: GraphEdge) {
   const cols = e.columns && e.columns.length ? e.columns : null;
   return {
@@ -117,7 +125,7 @@ function toFlowEdge(e: GraphEdge) {
     sourceHandle: e.sourceHandle,
     targetHandle: e.targetHandle,
     data: { columns: cols },
-    label: cols ? `${cols.length} колонок` : undefined,
+    label: cols ? columnsLabel(cols.length) : undefined,
     markerEnd: { type: MarkerType.ArrowClosed, color: "#7f8fb5" },
   };
 }
@@ -438,7 +446,10 @@ function ProjectEditor({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [loadingProject, setLoadingProject] = useState(true);
+  const [exportCopyStatus, setExportCopyStatus] = useState("");
+  const [exportFailed, setExportFailed] = useState(false);
   const pollRef = useRef<number | null>(null);
+  const startingRef = useRef(false);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
@@ -459,6 +470,16 @@ function ProjectEditor({
       setLoadingProject(true);
       setError("");
       setNotice("");
+      setRunning(false);
+      setPreview(null);
+      setPreviewError("");
+      setHistory([]);
+      setHistoryOpen(false);
+      setExportOpen(false);
+      setExportCode("");
+      setExportCopyStatus("");
+      setExportFailed(false);
+      setConnectionsOpen(false);
       try {
         const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
         if (cancelled) return;
@@ -505,8 +526,18 @@ function ProjectEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, blocks.length]);
 
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
+
   const saveWith = useCallback(
-    async (nodesArg: any[], edgesArg: any[], quiet = false): Promise<boolean> => {
+    async (nodesArg: any[], edgesArg: any[], quiet = false): Promise<Validation | null> => {
       try {
         const graph = toApiGraph(nodesArg, edgesArg);
         const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}/graph`, {
@@ -521,10 +552,10 @@ function ProjectEditor({
         setDirty(false);
         setError("");
         if (!quiet) setNotice(res.validation.ok ? "Сохранено" : "Сохранено, но есть ошибки проверки");
-        return res.validation.ok;
+        return res.validation;
       } catch (e) {
         setError(errorMessage(e));
-        return false;
+        return null;
       }
     },
     [projectId, run, setEdges, setNodes]
@@ -623,15 +654,17 @@ function ProjectEditor({
 
   const startRun = useCallback(
     async (targetNodeId?: string, refreshCheckpoints?: string[]) => {
-      if (running) return;
+      if (running || startingRef.current) return;
+      startingRef.current = true;
       setError("");
       setNotice("");
-      const ok = await saveWith(nodes, edges, true);
-      if (!ok) {
-        setNotice("Запуск отменён: исправьте ошибки проверки графа");
-        return;
-      }
       try {
+        const saved = await saveWith(nodes, edges, true);
+        if (!saved) return;
+        if (!saved.ok) {
+          setNotice("Запуск отменён: исправьте ошибки проверки графа");
+          return;
+        }
         const res = await api<{ run_id: string }>(`/api/projects/${projectId}/run`, {
           method: "POST",
           body: JSON.stringify({
@@ -652,6 +685,8 @@ function ProjectEditor({
       } catch (e) {
         setRunning(false);
         setError(errorMessage(e));
+      } finally {
+        startingRef.current = false;
       }
     },
     [running, saveWith, nodes, edges, projectId, refreshSources, setNodes]
@@ -711,24 +746,21 @@ function ProjectEditor({
     return !!sp && !!tp && sp.type === tp.type;
   };
 
-  const onNodesDelete = (deleted: any[]) => {
-    const ids = new Set(deleted.map((d) => d.id));
-    const nextNodes = nodes.filter((n) => !ids.has(n.id));
-    const nextEdges = edges.filter((e) => !ids.has(e.source) && !ids.has(e.target));
+  const onDelete = ({ nodes: deletedNodes = [], edges: deletedEdges = [] }: any) => {
+    const nodeIds = new Set(deletedNodes.map((n: any) => n.id));
+    const edgeIds = new Set(deletedEdges.map((e: any) => e.id));
+    const nextNodes = nodes.filter((n: any) => !nodeIds.has(n.id));
+    const nextEdges = edges.filter(
+      (e: any) => !edgeIds.has(e.id) && !nodeIds.has(e.source) && !nodeIds.has(e.target)
+    );
     setNodes(nextNodes);
     setEdges(nextEdges);
-    if (selectedNodeId && ids.has(selectedNodeId)) setSelectedNodeId(null);
+    if (selectedNodeId && nodeIds.has(selectedNodeId)) setSelectedNodeId(null);
+    const removedEdgeIds = new Set(edgeIds);
+    for (const e of edges) if (nodeIds.has(e.source) || nodeIds.has(e.target)) removedEdgeIds.add(e.id);
+    if (selectedEdgeId && removedEdgeIds.has(selectedEdgeId)) setSelectedEdgeId(null);
     setDirty(true);
     saveWith(nextNodes, nextEdges, true);
-  };
-
-  const onEdgesDelete = (deleted: any[]) => {
-    const ids = new Set(deleted.map((d) => d.id));
-    const nextEdges = edges.filter((e) => !ids.has(e.id));
-    setEdges(nextEdges);
-    if (selectedEdgeId && ids.has(selectedEdgeId)) setSelectedEdgeId(null);
-    setDirty(true);
-    saveWith(nodes, nextEdges, true);
   };
 
   const updateParam = (key: string, value: any) => {
@@ -750,7 +782,7 @@ function ProjectEditor({
         ? {
             ...e,
             data: { ...e.data, columns: cols },
-            label: cols ? `${cols.length} колонок` : undefined,
+            label: cols ? columnsLabel(cols.length) : undefined,
           }
         : e
     );
@@ -762,19 +794,23 @@ function ProjectEditor({
   const openExport = async () => {
     setExportOpen(true);
     setExportCode("Загрузка…");
-    const ok = await saveWith(nodes, edges, true);
-    if (!ok) {
-      setExportCode("# Экспорт невозможен: исправьте ошибки проверки графа.\n# " + (validation?.errors?.map((e) => e.message).join("\n# ") || ""));
+    setExportCopyStatus("");
+    setExportFailed(false);
+    const saved = await saveWith(nodes, edges, true);
+    if (!saved || !saved.ok) {
+      const details = saved
+        ? saved.errors.map((e) => e.message).join("\n# ")
+        : "не удалось сохранить граф";
+      setExportFailed(true);
+      setExportCode("# Экспорт невозможен: исправьте ошибки проверки графа.\n# " + details);
       return;
     }
     try {
       const res = await fetch(`/api/projects/${projectId}/export`);
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(text || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(await readError(res));
       setExportCode(await res.text());
     } catch (e) {
+      setExportFailed(true);
       setExportCode("# Ошибка экспорта: " + errorMessage(e));
     }
   };
@@ -800,7 +836,13 @@ function ProjectEditor({
   return (
     <div className="editor-page">
       <header className="topbar">
-        <button className="ghost" onClick={onBack}>
+        <button
+          className="ghost"
+          onClick={() => {
+            if (dirty && !window.confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
+            onBack();
+          }}
+        >
           ← Проекты
         </button>
         <div className="project-title">
@@ -885,8 +927,7 @@ function ProjectEditor({
                 setSelectedNodeId(null);
                 setSelectedEdgeId(null);
               }}
-              onNodesDelete={onNodesDelete}
-              onEdgesDelete={onEdgesDelete}
+              onDelete={onDelete}
               onNodeDragStop={() => setDirty(true)}
               isValidConnection={isValidConnection}
               nodeTypes={nodeTypes}
@@ -976,8 +1017,10 @@ function ProjectEditor({
             <HistoryTable
               history={history}
               activeRunId={activeRunId}
+              busy={running}
               onReload={loadHistory}
               onSelect={async (id) => {
+                if (running) return;
                 try {
                   const r = await api<Run>(`/api/runs/${id}`);
                   setActiveRunId(id);
@@ -998,15 +1041,24 @@ function ProjectEditor({
             <div className="modal-head">
               <h3>Экспорт Python</h3>
               <div className="modal-actions">
+                {exportCopyStatus && <span className="muted small">{exportCopyStatus}</span>}
                 <button
-                  onClick={() => {
-                    navigator.clipboard?.writeText(exportCode).then(() => setNotice("Код скопирован"));
+                  disabled={exportCode === "Загрузка…" || exportFailed}
+                  onClick={async () => {
+                    try {
+                      if (!navigator.clipboard?.writeText) throw new Error("буфер обмена недоступен");
+                      await navigator.clipboard.writeText(exportCode);
+                      setExportCopyStatus("Код скопирован");
+                    } catch (e) {
+                      setExportCopyStatus("Не удалось скопировать: " + errorMessage(e));
+                    }
                   }}
                 >
                   Копировать
                 </button>
                 <button
                   className="primary"
+                  disabled={exportCode === "Загрузка…" || exportFailed}
                   onClick={() => {
                     const blob = new Blob([exportCode], { type: "text/x-python" });
                     const url = URL.createObjectURL(blob);
@@ -1014,7 +1066,7 @@ function ProjectEditor({
                     a.href = url;
                     a.download = `ml_pipeline_${projectId}.py`;
                     a.click();
-                    URL.revokeObjectURL(url);
+                    setTimeout(() => URL.revokeObjectURL(url), 0);
                   }}
                 >
                   Скачать .py
@@ -1080,7 +1132,7 @@ function NodeInspector({
       {def.fields.length === 0 && <div className="muted small">У блока нет параметров.</div>}
       {def.fields.map((f) => (
         <FieldInput
-          key={f.key}
+          key={`${node.id}:${f.key}`}
           field={f}
           value={node.data.params[f.key]}
           connections={connections}
@@ -1162,15 +1214,7 @@ function FieldInput({
           ))}
         </select>
       ) : field.type === "number" ? (
-        <input
-          type="number"
-          value={value ?? ""}
-          placeholder={field.placeholder}
-          onChange={(e) => {
-            const raw = e.target.value;
-            onChange(raw === "" ? 0 : Number(raw));
-          }}
-        />
+        <NumberField value={value} placeholder={field.placeholder} onChange={onChange} />
       ) : (
         <input
           type="text"
@@ -1180,6 +1224,49 @@ function FieldInput({
         />
       )}
     </label>
+  );
+}
+
+function NumberField({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value: any;
+  placeholder?: string;
+  onChange: (v: number) => void;
+}) {
+  const [text, setText] = useState(value === undefined || value === null ? "" : String(value));
+  useEffect(() => {
+    setText((prev) => {
+      if (prev !== "" && Number(prev) === Number(value)) return prev;
+      return value === undefined || value === null ? "" : String(value);
+    });
+  }, [value]);
+  return (
+    <input
+      type="number"
+      step="any"
+      value={text}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setText(raw);
+        if (raw.trim() === "") return;
+        const num = Number(raw);
+        if (Number.isFinite(num)) onChange(num);
+      }}
+      onBlur={() => {
+        const raw = text.trim();
+        if (raw === "") {
+          setText(value === undefined || value === null ? "" : String(value));
+          return;
+        }
+        const num = Number(raw);
+        if (Number.isFinite(num)) onChange(num);
+        else setText(value === undefined || value === null ? "" : String(value));
+      }}
+    />
   );
 }
 
@@ -1196,16 +1283,24 @@ function EdgeInspector({
 }) {
   const srcNode = nodes.find((n) => n.id === edge.source);
   const dstNode = nodes.find((n) => n.id === edge.target);
-  const rawSchema = validation?.schemas?.[edge.source]?.[edge.sourceHandle || "out"];
-  const isTable = Array.isArray(rawSchema);
-  const allCols: { name: string; type: string }[] = isTable ? (rawSchema as any) : [];
-  const current: string[] = edge.data?.columns?.length ? edge.data.columns : allCols.map((c) => c.name);
+  const srcHandle = edge.sourceHandle || "out";
+  const rawSchema = validation?.schemas?.[edge.source]?.[srcHandle];
+  const srcPortType = srcNode?.data?.def?.outputs?.find((p: any) => p.name === srcHandle)?.type;
+  const isTable = srcPortType ? srcPortType === "table" : Array.isArray(rawSchema);
+  const allCols: { name: string; type: string }[] = Array.isArray(rawSchema) ? (rawSchema as any) : [];
+  const stored = edge.data?.columns;
+  const isAll = !stored || stored.length === 0;
+  const current: string[] = isAll ? allCols.map((c) => c.name) : stored;
+  const knownSelected = allCols.filter((c) => current.includes(c.name)).map((c) => c.name);
+  const checkedCount = isAll ? allCols.length : knownSelected.length;
 
   const toggle = (name: string) => {
-    const checked = current.includes(name);
-    let next: string[];
-    if (checked) next = current.filter((c) => c !== name);
-    else next = allCols.map((c) => c.name).filter((c) => current.includes(c) || c === name);
+    const base = isAll ? allCols.map((c) => c.name) : knownSelected;
+    const checked = base.includes(name);
+    const next = checked
+      ? base.filter((c) => c !== name)
+      : allCols.map((c) => c.name).filter((c) => base.includes(c) || c === name);
+    if (allCols.length > 0 && next.length === 0) return;
     if (next.length === allCols.length) onColumns(null);
     else onColumns(next);
   };
@@ -1221,21 +1316,28 @@ function EdgeInspector({
       </div>
       {edge.data?.error && <div className="box error">{edge.data.error}</div>}
       <div className="section-title">Колонки, которые идут дальше</div>
-      {isTable ? (
+      {isTable && allCols.length > 0 ? (
         <>
           <div className="edge-columns">
             {allCols.map((c) => (
               <label className="check-row" key={c.name}>
-                <input type="checkbox" checked={current.includes(c.name)} onChange={() => toggle(c.name)} />
+                <input
+                  type="checkbox"
+                  checked={current.includes(c.name)}
+                  disabled={current.includes(c.name) && checkedCount <= 1}
+                  onChange={() => toggle(c.name)}
+                />
                 <span>{c.name}</span>
                 <span className="schema-type">{c.type}</span>
               </label>
             ))}
           </div>
-          <button className="small" onClick={() => onColumns(null)}>
+          <button className="small" onClick={() => onColumns(null)} disabled={isAll}>
             Все колонки
           </button>
         </>
+      ) : isTable ? (
+        <div className="muted small">Схема источника пока недоступна: исправьте ошибки в блоке-источнике.</div>
       ) : (
         <div className="muted small">Для порта модели выбор колонок не применяется.</div>
       )}
@@ -1276,8 +1378,10 @@ function ResultPanel({
       {!selectedNode && <div className="muted result-empty">Выберите блок, чтобы увидеть его схему, метрики и первые строки результата.</div>}
       {selectedNode && previewLoading && <div className="result-empty muted">Загрузка результата…</div>}
       {selectedNode && !previewLoading && previewError && (
-        <div className="result-empty muted">
-          {nodeRun?.status === "running" || nodeRun?.status === "pending"
+        <div className={nodeRun?.status === "failed" ? "result-empty error-text" : "result-empty muted"}>
+          {nodeRun?.status === "failed"
+            ? nodeRun.error || "Ошибка выполнения узла"
+            : nodeRun?.status === "running" || nodeRun?.status === "pending"
             ? "Узел ещё выполняется…"
             : previewError.includes("Нет результатов") || previewError.includes("нет результата")
             ? "Результата пока нет. Запустите граф или этот узел."
@@ -1365,11 +1469,13 @@ function UnionMetrics(history: RunSummary[]): Record<string, (h: RunSummary) => 
 function HistoryTable({
   history,
   activeRunId,
+  busy,
   onReload,
   onSelect,
 }: {
   history: RunSummary[];
   activeRunId: string | null;
+  busy: boolean;
   onReload: () => Promise<any>;
   onSelect: (id: string) => void;
 }) {
@@ -1379,7 +1485,11 @@ function HistoryTable({
     <div className="history-wrap">
       <div className="modal-toolbar">
         <button className="small" onClick={() => onReload()}>Обновить</button>
-        <span className="muted small">Клик по строке откроет результаты запуска на холсте.</span>
+        <span className="muted small">
+          {busy
+            ? "Идёт выполнение запуска: выбор другого запуска станет доступен после его завершения или отмены."
+            : "Клик по строке откроет результаты запуска на холсте."}
+        </span>
       </div>
       {history.length === 0 && <div className="muted result-empty">Запусков ещё нет.</div>}
       {history.length > 0 && (
@@ -1399,8 +1509,10 @@ function HistoryTable({
               {history.map((h) => (
                 <tr
                   key={h.id}
-                  className={h.id === activeRunId ? "active-row" : ""}
-                  onClick={() => onSelect(h.id)}
+                  className={`${h.id === activeRunId ? "active-row" : ""} ${busy ? "disabled-row" : ""}`}
+                  onClick={() => {
+                    if (!busy) onSelect(h.id);
+                  }}
                 >
                   <td title={h.id}>{formatTime(h.created_at)}</td>
                   <td>
@@ -1453,17 +1565,18 @@ function ConnectionsModal({
     setErr("");
     setBusy(true);
     try {
+      const payload = {
+        name,
+        kind,
+        database,
+        host: kind === "sqlite" ? null : host || null,
+        port: kind === "sqlite" || !port ? null : Number(port),
+        username: kind === "sqlite" ? null : username || null,
+        password_env: kind === "sqlite" ? null : passwordEnv || null,
+      };
       await api("/api/connections", {
         method: "POST",
-        body: JSON.stringify({
-          name,
-          kind,
-          database,
-          host: host || null,
-          port: port ? Number(port) : null,
-          username: username || null,
-          password_env: passwordEnv || null,
-        }),
+        body: JSON.stringify(payload),
       });
       await onRefresh();
       setName("");
@@ -1540,7 +1653,7 @@ function ConnectionsModal({
               </label>
               <label className="field">
                 <span className="field-label">Port</span>
-                <input value={port} onChange={(e) => setPort(e.target.value)} placeholder={kind === "postgres" ? "5432" : "3306"} />
+                <input type="number" value={port} onChange={(e) => setPort(e.target.value)} placeholder={kind === "postgres" ? "5432" : "3306"} />
               </label>
               <label className="field">
                 <span className="field-label">Пользователь</span>
