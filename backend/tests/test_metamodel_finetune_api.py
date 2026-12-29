@@ -310,3 +310,53 @@ def test_voting_metamodel_regression_runs(tmp_path: Path):
     assert result["status"] == "success", result["error"]
     assert "rmse" in result["nodes"]["eval"]["metrics"]
     assert "prediction_proba" not in pd.read_parquet(result["nodes"]["eval"]["outputs"]["out"]).columns
+
+
+def test_model_rename_delete_endpoints(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 200}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("Manage", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    model = next(m for m in store.list_models() if m["node_id"] == "train")
+    artifact = Path(model["path"])
+    meta_path = Path(str(artifact) + ".meta.json")
+    assert artifact.is_file() and meta_path.is_file()
+
+    client = TestClient(create_app(store))
+    renamed = client.patch(f"/api/models/{model['id']}", json={"name": "My churn model"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "My churn model"
+    assert client.get(f"/api/models/{model['id']}").json()["name"] == "My churn model"
+    assert client.patch(f"/api/models/{model['id']}", json={"name": "   "}).status_code == 400
+    assert client.patch(f"/api/models/{model['id']}", json={"name": "x" * 201}).status_code == 400
+    assert client.patch("/api/models/missing", json={"name": "x"}).status_code == 404
+
+    deleted = client.delete(f"/api/models/{model['id']}")
+    assert deleted.status_code == 200
+    assert client.get(f"/api/models/{model['id']}").status_code == 404
+    assert client.post(f"/api/models/{model['id']}/predict", json={"x1": 1, "x2": 2}).status_code == 404
+    assert client.delete(f"/api/models/{model['id']}").status_code == 404
+    assert not artifact.exists() and not meta_path.exists()

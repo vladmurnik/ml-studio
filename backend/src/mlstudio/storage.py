@@ -473,6 +473,31 @@ class Store:
                 rows = conn.execute("SELECT * FROM models ORDER BY created_at DESC, rowid DESC").fetchall()
         return [self._model_row(r) for r in rows]
 
+    def rename_model(self, model_id: str, name: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            cur = conn.execute("UPDATE models SET name = ? WHERE id = ?", (name, model_id))
+            if cur.rowcount == 0:
+                return None
+        return self.get_model(model_id)
+
+    def delete_model(self, model_id: str) -> bool:
+        record = self.get_model(model_id)
+        if not record:
+            return False
+        with self.connect() as conn:
+            conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
+        path = Path(str(record.get("path") or ""))
+        models_dir = (self.artifacts_root / "models").resolve()
+        try:
+            resolved = path.resolve()
+            if resolved.parent == models_dir:
+                for p in (resolved, Path(str(resolved) + ".meta.json")):
+                    if p.is_file():
+                        p.unlink()
+        except OSError:
+            pass
+        return True
+
     # ---------- checkpoints & paths ----------
     def cache_dir(self, fingerprint: str) -> Path:
         return self.cache_root / safe_path_component(fingerprint)

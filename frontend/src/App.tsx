@@ -1918,7 +1918,13 @@ function ProjectEditor({
         />
       )}
 
-      {modelsOpen && <ModelsModal models={models} onClose={closeModal} />}
+      {modelsOpen && (
+        <ModelsModal
+          models={models}
+          onClose={closeModal}
+          onRefresh={onRefreshData}
+        />
+      )}
     </div>
   );
 }
@@ -2570,7 +2576,15 @@ function HistoryTable({
   );
 }
 
-function ModelsModal({ models, onClose }: { models: SavedModel[]; onClose: () => void }) {
+function ModelsModal({
+  models,
+  onClose,
+  onRefresh,
+}: {
+  models: SavedModel[];
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+}) {
   const [selectedId, setSelectedId] = useState<string>(models[0]?.id || "");
   const [bodyText, setBodyText] = useState("");
   const [result, setResult] = useState("");
@@ -2599,6 +2613,40 @@ function ModelsModal({ models, onClose }: { models: SavedModel[]; onClose: () =>
     setCopyStatus("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
+
+  async function renameSelected() {
+    if (!selected) return;
+    const next = window.prompt("Новое имя модели", selected.name);
+    if (next === null) return;
+    const name = next.trim();
+    if (!name) {
+      setErr("Имя модели не может быть пустым");
+      return;
+    }
+    setErr("");
+    try {
+      await api(`/api/models/${selected.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+      });
+      await onRefresh();
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
+  }
+
+  async function deleteSelected() {
+    if (!selected) return;
+    if (!window.confirm(`Удалить модель «${selected.name}»? Артефакт модели будет удалён без возможности восстановления.`)) return;
+    setErr("");
+    try {
+      await api(`/api/models/${selected.id}`, { method: "DELETE" });
+      await onRefresh();
+      setResult("");
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
+  }
 
   const endpoint = selected
     ? `${window.location.origin}/api/models/${selected.id}/predict`
@@ -2682,7 +2730,15 @@ function ModelsModal({ models, onClose }: { models: SavedModel[]; onClose: () =>
                       {selected.id} · {selected.model_type} · {selected.task}
                     </div>
                   </div>
-                  <span className="meta-chip">→ {selected.target}</span>
+                  <div className="model-detail-actions">
+                    <span className="meta-chip">→ {selected.target}</span>
+                    <button type="button" className="ghost small" onClick={renameSelected}>
+                      Переименовать
+                    </button>
+                    <button type="button" className="ghost danger-text small" onClick={deleteSelected}>
+                      Удалить
+                    </button>
+                  </div>
                 </div>
                 <div className="model-features">
                   <span className="muted small">Признаки:</span>

@@ -59,6 +59,10 @@ class RunBody(BaseModel):
     refresh_checkpoints: list[str] = Field(default_factory=list)
 
 
+class ModelRename(BaseModel):
+    name: str
+
+
 class ConnectionCreate(BaseModel):
     name: str
     kind: str = "sqlite"
@@ -269,6 +273,24 @@ def create_app(store: Store | None = None) -> FastAPI:
             except Exception:
                 pass
         return _jsonable(result)
+
+    @app.patch("/api/models/{model_id}")
+    def rename_model(model_id: str, body: ModelRename) -> dict[str, Any]:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(400, "Имя модели не может быть пустым")
+        if len(name) > 200:
+            raise HTTPException(400, "Имя модели слишком длинное (максимум 200 символов)")
+        updated = store.rename_model(model_id, name)
+        if not updated:
+            raise HTTPException(404, "Модель не найдена")
+        return {"ok": True, "id": model_id, "name": updated["name"]}
+
+    @app.delete("/api/models/{model_id}")
+    def delete_model(model_id: str) -> dict[str, Any]:
+        if not store.delete_model(model_id):
+            raise HTTPException(404, "Модель не найдена")
+        return {"ok": True}
 
     @app.post("/api/models/{model_id}/predict")
     def predict_model(model_id: str, body: Any = Body(...)) -> dict[str, Any]:
