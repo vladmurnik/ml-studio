@@ -534,8 +534,10 @@ export default function App() {
   const loadProjects = useCallback(async () => {
     try {
       setProjects(await api<ProjectSummary[]>("/api/projects"));
+      setFatal("");
     } catch (e) {
       setFatal(errorMessage(e));
+      throw e;
     }
   }, []);
 
@@ -551,15 +553,22 @@ export default function App() {
       setConnections(c);
       setModels(m);
       setDbKinds(k);
+      setFatal("");
     } catch (e) {
       setFatal(errorMessage(e));
+      throw e;
     }
   }, []);
 
   useEffect(() => {
     (async () => {
-      await Promise.all([refreshBase(), loadProjects()]);
-      setLoading(false);
+      try {
+        await Promise.all([refreshBase(), loadProjects()]);
+      } catch {
+        // Errors are surfaced via fatal/ProjectsPage banner.
+      } finally {
+        setLoading(false);
+      }
     })();
   }, [refreshBase, loadProjects]);
 
@@ -567,7 +576,7 @@ export default function App() {
     const onHash = () => {
       const m = window.location.hash.match(/^#project\/(.+)$/);
       setProjectId(m ? decodeURIComponent(m[1]) : null);
-      if (!m) loadProjects();
+      if (!m) loadProjects().catch(() => {});
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
@@ -580,7 +589,7 @@ export default function App() {
   const goHome = () => {
     window.location.hash = "";
     setProjectId(null);
-    loadProjects();
+    loadProjects().catch(() => {});
   };
 
   if (fatal && !blocks.length) {
@@ -796,7 +805,12 @@ function ProjectsPage({
               <span className="section-kicker">Рабочее пространство</span>
               <h2>Проекты <span className="count-badge">{projects.length}</span></h2>
             </div>
-            <button className="ghost small" onClick={() => onReload()}>
+            <button
+              className="ghost small"
+              onClick={() => {
+                onReload().catch(() => {});
+              }}
+            >
               <Icon name="refresh" size={14} />
               Обновить
             </button>
@@ -908,6 +922,10 @@ function ProjectEditor({
   const pollRef = useRef<number | null>(null);
   const startingRef = useRef(false);
   const saveSeqRef = useRef(0);
+  const saveChainRef = useRef<Promise<any>>(Promise.resolve());
+  const graphRevRef = useRef(0);
+  const runRef = useRef<Run | null>(null);
+  const validationRef = useRef<Validation | null>(null);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
@@ -926,13 +944,15 @@ function ProjectEditor({
     try {
       const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
       setProject(res.project);
+      validationRef.current = res.validation;
       setValidation(res.validation);
-      setNodes((ns: any[]) => decorateNodes(ns, res.validation, run).nodes);
+      setNodes((ns: any[]) => decorateNodes(ns, res.validation, runRef.current).nodes);
       setEdges((es: any[]) => decorateEdges(es, res.validation));
-    } catch {
-      // Keep current UI state if refresh fails; base refresh already reports errors.
+    } catch (e) {
+      setError(errorMessage(e));
+      throw e;
     }
-  }, [projectId, run, setNodes, setEdges]);
+  }, [projectId, setNodes, setEdges]);
 
   useEffect(() => {
     let cancelled = false;
@@ -954,6 +974,7 @@ function ProjectEditor({
         const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
         if (cancelled) return;
         setProject(res.project);
+        validationRef.current = res.validation;
         setValidation(res.validation);
         const flowNodes = res.project.graph.nodes.map((n) => toFlowNode(n, defs));
         const flowEdges = res.project.graph.edges.map(toFlowEdge);
@@ -963,6 +984,7 @@ function ProjectEditor({
         setSelectedNodeId(null);
         setSelectedEdgeId(null);
         setDirty(false);
+        runRef.current = null;
         setRun(null);
         setActiveRunId(null);
         const runs = await loadHistory();
@@ -974,8 +996,9 @@ function ProjectEditor({
               const full = await api<Run>(`/api/runs/${latest.id}`);
               if (!cancelled) {
                 setActiveRunId(full.id);
+                runRef.current = full;
                 setRun(full);
-                if (active) setRunning(true);
+                setRunning(active ? true : ["queued", "running"].includes(full.status));
                 const dec2 = decorateNodes(flowNodes, res.validation, full);
                 setNodes(dec2.nodes);
                 setEdges(decorateEdges(flowEdges, res.validation));
@@ -989,7 +1012,11 @@ function ProjectEditor({
                 if (evaluated) setSelectedNodeId(evaluated[0]);
               }
             } catch {
-              // ignore old run load errors
+              if (!cancelled && active) {
+                // Server still has an active run: keep polling so UI lock matches backend.
+                setActiveRunId(active.id);
+                setRunning(true);
+              }
             }
           }
         }
@@ -1019,31 +1046,44 @@ function ProjectEditor({
   const saveWith = useCallback(
     async (nodesArg: any[], edgesArg: any[], quiet = false): Promise<Validation | null> => {
       const seq = ++saveSeqRef.current;
-      try {
-        const graph = toApiGraph(nodesArg, edgesArg);
-        const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}/graph`, {
-          method: "PUT",
-          body: JSON.stringify(graph),
-        });
-        if (seq !== saveSeqRef.current) {
-          // A newer save is in flight or finished: never overwrite fresher local state.
+      const rev = graphRevRef.current;
+      const graph = toApiGraph(nodesArg, edgesArg);
+      const task = saveChainRef.current.then(async () => {
+        try {
+          const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}/graph`, {
+            method: "PUT",
+            body: JSON.stringify(graph),
+          });
+          if (seq !== saveSeqRef.current) {
+            // A newer save is queued or finished: never overwrite fresher local state.
+            return res.validation;
+          }
+          setProject(res.project);
+          validationRef.current = res.validation;
+          setValidation(res.validation);
+          if (rev !== graphRevRef.current) {
+            // Local edits happened while this save was in flight: keep them, stay dirty.
+            setDirty(true);
+            return res.validation;
+          }
+          const dec = decorateNodes(nodesArg, res.validation, runRef.current);
+          setNodes(dec.nodes);
+          setEdges(decorateEdges(edgesArg, res.validation));
+          setDirty(false);
+          setError("");
+          if (!quiet) setNotice(res.validation.ok ? "Сохранено" : "Сохранено, но есть ошибки проверки");
           return res.validation;
+        } catch (e) {
+          if (seq === saveSeqRef.current && rev === graphRevRef.current) {
+            setError(errorMessage(e));
+          }
+          return null;
         }
-        setProject(res.project);
-        setValidation(res.validation);
-        const dec = decorateNodes(nodesArg, res.validation, run);
-        setNodes(dec.nodes);
-        setEdges(decorateEdges(edgesArg, res.validation));
-        setDirty(false);
-        setError("");
-        if (!quiet) setNotice(res.validation.ok ? "Сохранено" : "Сохранено, но есть ошибки проверки");
-        return res.validation;
-      } catch (e) {
-        if (seq === saveSeqRef.current) setError(errorMessage(e));
-        return null;
-      }
+      });
+      saveChainRef.current = task.then(() => undefined, () => undefined);
+      return task;
     },
-    [projectId, run, setEdges, setNodes]
+    [projectId, setEdges, setNodes]
   );
 
   const saveGraph = useCallback(async (quiet = true) => {
@@ -1052,6 +1092,7 @@ function ProjectEditor({
 
   const handleRunUpdate = useCallback(
     (r: Run) => {
+      runRef.current = r;
       setRun(r);
       setNodes((ns: any[]) =>
         ns.map((n) => {
@@ -1091,13 +1132,14 @@ function ProjectEditor({
         } else {
           setRunning(false);
           loadHistory();
-          if (r.status === "success") onRefreshData();
+          if (r.status === "success") onRefreshData().catch(() => {});
           if (r.status === "failed") setError(`Запуск не удался: ${r.error || "ошибка"}`);
         }
       } catch (e) {
         if (!stopped) {
-          setRunning(false);
+          // Keep run lock active and retry: server run may still be executing.
           setError(errorMessage(e));
+          timer = window.setTimeout(tick, 2000);
         }
       }
     };
@@ -1112,6 +1154,7 @@ function ProjectEditor({
     if (!selectedNodeId) {
       setPreview(null);
       setPreviewError("");
+      setPreviewLoading(false);
       return;
     }
     let cancelled = false;
@@ -1154,7 +1197,9 @@ function ProjectEditor({
       try {
         const saved = await saveWith(nodes, edges, true);
         if (!saved) return;
-        if (!saved.ok) {
+        await saveChainRef.current;
+        const current = validationRef.current ?? saved;
+        if (!current.ok) {
           setNotice("Запуск отменён: исправьте ошибки проверки графа");
           return;
         }
@@ -1172,6 +1217,7 @@ function ProjectEditor({
             data: { ...n.data, status: undefined, error: n.data.validationError || undefined, stale: false },
           }))
         );
+        runRef.current = null;
         setRun(null);
         setRunning(true);
         setActiveRunId(res.run_id);
@@ -1205,6 +1251,7 @@ function ProjectEditor({
     const position = { x: 80 + (idx % 4) * 260, y: 80 + Math.floor(idx / 4) * 170 };
     const newNode = { id, type: "block", position, data: { blockType: def.type, def, params } };
     const next = [...nodes, newNode];
+    graphRevRef.current += 1;
     setNodes(next);
     setSelectedNodeId(id);
     setSelectedEdgeId(null);
@@ -1225,6 +1272,7 @@ function ProjectEditor({
       markerEnd: { type: MarkerType.ArrowClosed, color: "#7f8fb5" },
     };
     const nextEdges = [...edges, newEdge];
+    graphRevRef.current += 1;
     setEdges(nextEdges);
     setDirty(true);
     saveWith(nodes, nextEdges, true);
@@ -1256,6 +1304,7 @@ function ProjectEditor({
     const nextEdges = edges.filter(
       (e: any) => !edgeIds.has(e.id) && !nodeIds.has(e.source) && !nodeIds.has(e.target)
     );
+    graphRevRef.current += 1;
     setNodes(nextNodes);
     setEdges(nextEdges);
     if (selectedNodeId && nodeIds.has(selectedNodeId)) setSelectedNodeId(null);
@@ -1281,6 +1330,7 @@ function ProjectEditor({
 
   const updateParam = (key: string, value: any) => {
     if (!selectedNodeId) return;
+    graphRevRef.current += 1;
     setNodes((ns: any[]) =>
       ns.map((n) =>
         n.id === selectedNodeId
@@ -1300,6 +1350,7 @@ function ProjectEditor({
       }
       return { ...e, data, label: edgeLabel(data) };
     });
+    graphRevRef.current += 1;
     setEdges(nextEdges);
     setDirty(true);
     saveWith(nodes, nextEdges, true);
@@ -1325,9 +1376,11 @@ function ProjectEditor({
     setExportCopyStatus("");
     setExportFailed(false);
     const saved = await saveWith(nodes, edges, true);
-    if (!saved || !saved.ok) {
-      const details = saved
-        ? saved.errors.map((e) => e.message).join("\n# ")
+    if (saved) await saveChainRef.current;
+    const current = saved ? validationRef.current ?? saved : null;
+    if (!current || !current.ok) {
+      const details = current
+        ? current.errors.map((e) => e.message).join("\n# ")
         : "не удалось сохранить граф";
       setExportFailed(true);
       setExportCode("# Экспорт невозможен: исправьте ошибки проверки графа.\n# " + details);
@@ -1351,8 +1404,10 @@ function ProjectEditor({
     try {
       const saved = await saveWith(nodes, edges, true);
       if (!saved) return;
-      if (!saved.ok) {
-        setError("Экспорт JSON невозможен: " + saved.errors.map((e) => e.message).join("; "));
+      await saveChainRef.current;
+      const current = validationRef.current ?? saved;
+      if (!current.ok) {
+        setError("Экспорт JSON невозможен: " + current.errors.map((e) => e.message).join("; "));
         return;
       }
       const res = await fetch(`/api/projects/${projectId}/export/json`);
@@ -1627,8 +1682,25 @@ function ProjectEditor({
               <ReactFlow
                 nodes={nodes}
                 edges={edges}
-                onNodesChange={onNodesChange}
-                onEdgesChange={onEdgesChange}
+                onNodesChange={(changes) => {
+                  if (changes.some((c: any) => c.type === "position" || c.type === "remove" || c.type === "replace")) {
+                    graphRevRef.current += 1;
+                  }
+                  onNodesChange(changes);
+                }}
+                onEdgesChange={(changes) => {
+                  if (changes.some((c: any) => c.type === "remove" || c.type === "replace")) {
+                    graphRevRef.current += 1;
+                  }
+                  onEdgesChange(changes);
+                }}
+                onBeforeDelete={async () => {
+                  if (running) {
+                    setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы изменить граф");
+                    return false;
+                  }
+                  return true;
+                }}
                 onConnect={onConnect}
                 onNodeClick={(_e, node) => {
                   setSelectedNodeId(node.id);
@@ -1644,7 +1716,10 @@ function ProjectEditor({
                   setSelectedEdgeId(null);
                 }}
                 onDelete={onDelete}
-                onNodeDragStop={() => setDirty(true)}
+                onNodeDragStop={() => {
+                  graphRevRef.current += 1;
+                  setDirty(true);
+                }}
                 isValidConnection={isValidConnection}
                 nodeTypes={nodeTypes}
                 fitView
@@ -1759,6 +1834,7 @@ function ProjectEditor({
                   const r = await api<Run>(`/api/runs/${id}`);
                   setActiveRunId(id);
                   handleRunUpdate(r);
+                  setRunning(["queued", "running"].includes(r.status));
                   setHistoryOpen(false);
                 } catch (e) {
                   setError(errorMessage(e));
@@ -2061,22 +2137,37 @@ function EdgeInspector({
   const rows = edgeRowsOf(edge.data);
   const [filterDraft, setFilterDraft] = useState(rows.row_filter || "");
   const [offsetDraft, setOffsetDraft] = useState(rows.row_offset ?? 0);
+  const onRowsRef = useRef(onRows);
+  onRowsRef.current = onRows;
+  const filterTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setFilterDraft(rows.row_filter || "");
     setOffsetDraft(rows.row_offset ?? 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [edge.id]);
+  }, [edge.id, rows.rows_mode]);
 
   useEffect(() => {
     if (rows.rows_mode !== "filter") return;
     if (filterDraft === (rows.row_filter || "")) return;
     const timer = window.setTimeout(() => {
-      onRows({ row_filter: filterDraft });
+      filterTimerRef.current = null;
+      onRowsRef.current({ row_filter: filterDraft });
     }, 500);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterDraft, rows.rows_mode]);
+    filterTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (filterTimerRef.current === timer) filterTimerRef.current = null;
+    };
+  }, [filterDraft, rows.rows_mode, rows.row_filter, edge.id]);
+
+  const commitFilter = () => {
+    if (filterTimerRef.current !== null) {
+      window.clearTimeout(filterTimerRef.current);
+      filterTimerRef.current = null;
+    }
+    if (filterDraft !== (rows.row_filter || "")) onRowsRef.current({ row_filter: filterDraft });
+  };
 
   const toggle = (name: string) => {
     const base = isAll ? allCols.map((c) => c.name) : knownSelected;
@@ -2124,14 +2215,16 @@ function EdgeInspector({
                 value={rows.rows_mode}
                 onChange={(e) => {
                   const mode = e.target.value;
+                  setFilterDraft("");
+                  setOffsetDraft(0);
                   if (mode === "all") {
                     onRows({ rows_mode: mode, row_limit: null, row_offset: 0, row_filter: "" });
                   } else if (mode === "filter") {
-                    onRows({ rows_mode: mode, row_limit: null, row_offset: 0, row_filter: filterDraft });
+                    onRows({ rows_mode: mode, row_limit: null, row_offset: 0, row_filter: "" });
                   } else if (mode === "first") {
                     onRows({ rows_mode: mode, row_limit: rows.row_limit || 100, row_offset: 0, row_filter: "" });
                   } else {
-                    onRows({ rows_mode: mode, row_limit: rows.row_limit || 100, row_offset: offsetDraft, row_filter: "" });
+                    onRows({ rows_mode: mode, row_limit: rows.row_limit || 100, row_offset: 0, row_filter: "" });
                   }
                 }}
               >
@@ -2176,13 +2269,9 @@ function EdgeInspector({
                 <input
                   value={filterDraft}
                   onChange={(e) => setFilterDraft(e.target.value)}
-                  onBlur={() => {
-                    if (filterDraft !== (rows.row_filter || "")) onRows({ row_filter: filterDraft });
-                  }}
+                  onBlur={commitFilter}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && filterDraft !== (rows.row_filter || "")) {
-                      onRows({ row_filter: filterDraft });
-                    }
+                    if (e.key === "Enter") commitFilter();
                   }}
                   placeholder="amount > 100 AND region = 'North'"
                 />
