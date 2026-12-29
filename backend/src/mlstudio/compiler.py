@@ -222,6 +222,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 "    model.fit(df[features], df[target])",
                 '    joblib.dump(model, outputs["model"])',
                 "    meta = " + meta_src.replace("\n", "\n    "),
+                '    meta["feature_importance"] = _feature_importance(model, features)',
                 '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
                 "        json.dump(meta, f, ensure_ascii=False, indent=2)",
             ]
@@ -329,6 +330,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             lines += [
                 '    joblib.dump(model, outputs["model"])',
                 "    meta = dict(meta)",
+                '    meta["feature_importance"] = _feature_importance(model, meta["features"])',
                 '    meta["operation"] = "finetune"',
                 f'    meta["finetune_mode"] = {mode!r}',
                 '    meta["finetune_rows"] = int(len(df))',
@@ -479,6 +481,7 @@ import tempfile
 
 import duckdb
 import joblib
+import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
@@ -540,6 +543,29 @@ def _read_projected(path, columns=None, rows=None):
     if columns:
         df = df[list(columns)]
     return df
+
+
+def _feature_importance(model, features):
+    vals = getattr(model, "feature_importances_", None)
+    if vals is None:
+        coef = getattr(model, "coef_", None)
+        if coef is not None:
+            arr = np.asarray(coef, dtype=float)
+            vals = np.abs(arr).mean(axis=0) if arr.ndim > 1 else np.abs(arr)
+    if vals is None:
+        return None
+    arr = np.abs(np.asarray(vals, dtype=float)).ravel()
+    if len(arr) != len(features):
+        return None
+    total = float(arr.sum())
+    if not math.isfinite(total) or total <= 0:
+        return None
+    items = sorted(
+        ({"feature": str(f), "importance": round(float(v) / total, 6)} for f, v in zip(features, arr)),
+        key=lambda item: item["importance"],
+        reverse=True,
+    )
+    return items
 
 
 def _parse_options(raw):

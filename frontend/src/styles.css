@@ -2776,3 +2776,43 @@ code {
   flex-wrap: wrap;
   gap: 4px;
 }
+
+.model-importance {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.importance-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) 1fr 46px;
+  gap: 8px;
+  align-items: center;
+  font-size: 11px;
+}
+
+.importance-name {
+  font-family: var(--font-mono);
+  color: #b8caeb;
+  overflow-wrap: anywhere;
+}
+
+.importance-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: #101a2c;
+  overflow: hidden;
+}
+
+.importance-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3f6fd8, #6aa9ff);
+}
+
+.importance-value {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #9db2d7;
+}

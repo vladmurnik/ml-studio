@@ -136,6 +136,7 @@ export type SavedModel = {
   features: string[];
   description?: string;
   tags?: string[];
+  feature_importance?: { feature: string; importance: number }[];
   created_at: string;
 };
 export type Preview = {

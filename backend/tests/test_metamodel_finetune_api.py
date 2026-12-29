@@ -688,3 +688,76 @@ def test_prediction_model_cache_invalidates_on_file_change(tmp_path: Path):
     artifact.unlink()
     gone = client.post(url, json={"x1": 0.0, "x2": -2.0})
     assert gone.status_code == 404
+
+
+def test_feature_importance_saved_in_meta_and_api(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "random_forest_classifier",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"n_estimators": 5}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("Importance", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    model = next(m for m in store.list_models() if m["node_id"] == "train")
+    importance = model["meta"]["feature_importance"]
+    assert len(importance) == 2
+    assert {item["feature"] for item in importance} == {"x1", "x2"}
+    assert all(0 <= item["importance"] <= 1 for item in importance)
+    assert abs(sum(item["importance"] for item in importance) - 1.0) < 0.01
+    assert importance[0]["importance"] >= importance[1]["importance"]
+
+    client = TestClient(create_app(store))
+    info = client.get(f"/api/models/{model['id']}").json()
+    assert info["feature_importance"] == importance
+
+    # Models without importances/coef (e.g. KNN) keep an empty list, not an error.
+    graph2 = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "knn_classifier",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"n_neighbors": 3}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    graph2_model = Graph.model_validate(graph2)
+    val2 = validate_graph(graph2_model, store)
+    assert val2["ok"], val2["errors"]
+    project2 = store.create_project("KNN", graph2)
+    run2 = store.create_run(project2["id"], graph2)
+    assert execute_run(run2["id"], store) == 0
+    knn = next(m for m in store.list_models() if m["node_id"] == "train" and m["project_id"] == project2["id"])
+    assert knn["meta"].get("feature_importance") is None
+    knn_info = client.get(f"/api/models/{knn['id']}").json()
+    assert knn_info["feature_importance"] == []

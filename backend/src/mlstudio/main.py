@@ -374,6 +374,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "operation": meta.get("operation"),
             "description": meta.get("description", ""),
             "tags": meta.get("tags", []),
+            "feature_importance": meta.get("feature_importance") or [],
             "endpoint": f"/api/models/{model_id}/predict",
         }
         path = Path(str(record.get("path") or ""))

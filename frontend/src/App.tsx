@@ -2798,6 +2798,23 @@ function ModelsModal({
                     <span className="feature-chip" key={f}>{f}</span>
                   ))}
                 </div>
+                {(selected.feature_importance || []).length > 0 && (
+                  <div className="model-importance">
+                    <div className="muted small">Важность признаков</div>
+                    {(selected.feature_importance || []).map((item) => (
+                      <div className="importance-row" key={item.feature}>
+                        <span className="importance-name">{item.feature}</span>
+                        <span className="importance-bar">
+                          <span
+                            className="importance-fill"
+                            style={{ width: `${Math.max(2, Math.min(100, item.importance * 100))}%` }}
+                          />
+                        </span>
+                        <span className="importance-value">{item.importance.toFixed(3)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="api-endpoint">
                   <code>POST {endpoint}</code>
                   <button
