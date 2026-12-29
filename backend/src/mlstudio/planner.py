@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from typing import Any
 
 from .blocks import BLOCKS, edge_rows_spec
@@ -87,6 +88,17 @@ def build_plan(
                     "password_env": conn.get("password_env"),
                     "options": conn.get("options"),
                 }
+        if node.type == "model_input":
+            model_id = params_map.get(nid, {}).get("model_id") or ""
+            record = store.get_model(model_id) if model_id else None
+            if not record or not record.get("path") or not os.path.isfile(str(record["path"])):
+                raise ValueError(f"Сохранённая модель не найдена или файл отсутствует: {model_id or '—'}")
+            stat = os.stat(str(record["path"]))
+            config_payload["model_artifact"] = {
+                "id": record["id"],
+                "mtime_ns": stat.st_mtime_ns,
+                "size": stat.st_size,
+            }
         if refresh_sources and node.type == "sql_source":
             config_payload["refresh"] = refresh_nonce
         normal_fp = _hash(config_payload)

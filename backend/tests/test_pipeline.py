@@ -774,6 +774,43 @@ def test_sql_source_cache_invalidates_when_connection_profile_changes(tmp_path: 
     assert out2["x"].tolist() == [2]
 
 
+def test_model_input_cache_invalidates_when_artifact_changes(tmp_path: Path):
+    store = Store(tmp_path / "data")
+    project, _demo_graph = _demo(store)
+    demo_run = store.create_run(project["id"], project["graph"])
+    assert execute_run(demo_run["id"], store) == 0
+    model = store.list_models("demo")[0]
+    model_path = Path(store.get_model(model["id"])["path"])
+    graph = {
+        "nodes": [
+            {"id": "loaded", "type": "model_input", "params": {"model_id": model["id"]}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [],
+    }
+    g = Graph.model_validate(graph)
+    validation = validate_graph(g, store)
+    assert validation["ok"], validation["errors"]
+    r1 = store.create_run(project["id"], graph)
+    assert execute_run(r1["id"], store) == 0
+    assert store.get_run(r1["id"])["nodes"]["loaded"]["status"] == "success"
+
+    r2 = store.create_run(project["id"], graph)
+    assert execute_run(r2["id"], store) == 0
+    assert store.get_run(r2["id"])["nodes"]["loaded"]["status"] == "cached"
+
+    stat = model_path.stat()
+    os.utime(model_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    r3 = store.create_run(project["id"], graph)
+    assert execute_run(r3["id"], store) == 0
+    run3 = store.get_run(r3["id"])
+    assert run3["nodes"]["loaded"]["status"] == "success"
+
+    model_path.unlink()
+    r4 = store.create_run(project["id"], graph)
+    assert execute_run(r4["id"], store) == 1
+    assert "сохранённой модели не найден" in store.get_run(r4["id"])["error"]
+
+
 def test_classification_proba_schema_matches_runtime(tmp_path: Path):
     import sqlite3
 
