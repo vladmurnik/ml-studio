@@ -443,6 +443,63 @@ def test_stacking_regression_metamodel_oof_metrics(tmp_path: Path):
     assert isinstance(pred.json()["predictions"][0], float)
 
 
+def test_predict_block_saves_predictions_to_sqlite(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    sqlite_out = tmp_path / "out" / "predictions.sqlite"
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 300}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "pred",
+                "type": "predict",
+                "params": {
+                    "prediction_column": "prediction",
+                    "sqlite_path": str(sqlite_out),
+                    "sqlite_table": "scored_rows",
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "pred", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "pred", "targetHandle": "data"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("SqlitePred", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    assert sqlite_out.exists()
+    rows = pd.read_sql_query("SELECT * FROM scored_rows", sqlite3.connect(sqlite_out))
+    assert len(rows) == 60
+    assert "prediction" in rows.columns
+    assert rows["prediction"].isin([0, 1]).all()
+
+    import pytest
+
+    from mlstudio.blocks import BlockError, normalize_params
+
+    with pytest.raises(BlockError):
+        normalize_params("predict", {"sqlite_table": "bad name; drop"})
+
+
 def test_model_rename_delete_endpoints(tmp_path: Path):
     store, cid = _classification_store(tmp_path)
     graph = {

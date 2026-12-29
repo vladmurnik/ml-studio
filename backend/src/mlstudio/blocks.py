@@ -147,6 +147,8 @@ class EvaluateParams(BaseModel):
 class PredictParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     prediction_column: str = "prediction"
+    sqlite_path: str = Field("", max_length=1000)
+    sqlite_table: str = Field("predictions", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class ModelInputParams(BaseModel):
@@ -558,10 +560,14 @@ BLOCKS: dict[str, BlockDef] = {
         type="predict",
         label="Применение модели",
         category="Модели и оценка",
-        description="Применяет модель к таблице и добавляет предсказание.",
+        description="Применяет модель к таблице и добавляет предсказание. Результат сохраняется в Parquet узла, при необходимости дублируется в SQLite.",
         inputs=[_port("model", "Модель", "model"), _port("data", "Данные", "table")],
         outputs=[_port("out", "Предсказания", "table")],
-        fields=[_field("prediction_column", "Колонка предсказания", "text", "prediction")],
+        fields=[
+            _field("prediction_column", "Колонка предсказания", "text", "prediction"),
+            _field("sqlite_path", "Дополнительно сохранить в SQLite (путь, необязательно)", "text", ""),
+            _field("sqlite_table", "Таблица SQLite", "text", "predictions"),
+        ],
         params_model=PredictParams,
     ),
     "checkpoint": BlockDef(

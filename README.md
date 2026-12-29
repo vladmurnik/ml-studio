@@ -71,6 +71,7 @@ HOST=0.0.0.0 PORT=8000 ./run.sh
 - **Подготовка данных**: `Фильтр`, `Вычисляемая колонка`, `Удалить пропуски`, `Заполнить пропуски` (mean/median/mode/constant), `Кодирование категорий` (DENSE_RANK, NULL сохраняется), `Переименование колонок`.
 - **Совмещение и выборка**: `JOIN таблиц`, `Группировка и агрегация`, `Объединение UNION ALL`, `Выборка строк` (random %, первые строки %, диапазон дат), `Сортировка`.
 - **Модели и оценка**: `Разделение Train / Test`, `Обучение модели`, `Метамодель (ансамбль)`, `Дообучение модели`, `Оценка модели`, `Применение модели`.
+- Блок «Применение модели» пишет предсказания в Parquet-выход узла (доступен в preview) и при заполненном поле пути дополнительно сохраняет таблицу в SQLite (таблица из поля `sqlite_table`, по умолчанию `predictions`, перезапись при повторе).
 - **Служебные**: `Контрольная точка` (Checkpoint).
 
 Модели (32): регрессия — LinearRegression, Ridge, Lasso, ElasticNet, SGDRegressor, HuberRegressor, BayesianRidge, DecisionTreeRegressor, RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor, HistGradientBoostingRegressor, AdaBoostRegressor, KNeighborsRegressor, SVR, LinearSVR, MLPRegressor; классификация — LogisticRegression, SGDClassifier, DecisionTreeClassifier, RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier, AdaBoostClassifier, KNeighborsClassifier, SVC, LinearSVC, GaussianNB, MLPClassifier, LDA, QDA. Гиперпараметры задаются JSON-объектом.

@@ -413,6 +413,22 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 '            df[pred_col + "_proba"] = proba.max(axis=1)',
                 '    df.to_parquet(outputs["out"], index=False)',
             ]
+            if block_type == "predict":
+                sqlite_path = str(params.get("sqlite_path") or "").strip()
+                sqlite_table = str(params.get("sqlite_table") or "predictions").strip() or "predictions"
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sqlite_table):
+                    raise ValueError(f"Недопустимое имя таблицы SQLite: {sqlite_table}")
+                if sqlite_path:
+                    lines += [
+                        f"    _sqlite_path = {sqlite_path!r}",
+                        "    if _sqlite_path:",
+                        "        import os as _os",
+                        "        import sqlite3 as _sqlite3",
+                        "        _parent = _os.path.dirname(_os.path.abspath(_sqlite_path))",
+                        "        _os.makedirs(_parent, exist_ok=True)",
+                        "        with _sqlite3.connect(_sqlite_path) as _con:",
+                        f"            df.to_sql({sqlite_table!r}, _con, if_exists=\"replace\", index=False)",
+                    ]
             if block_type == "evaluate":
                 lines += [
                     '    y_true = df[meta["target"]]',
