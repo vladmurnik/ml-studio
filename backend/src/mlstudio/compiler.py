@@ -292,6 +292,18 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 "    model.fit(df[features], df[target])",
                 '    joblib.dump(model, outputs["model"])',
                 "    meta = " + pprint.pformat(meta, sort_dicts=False, width=110).replace("\n", "\n    "),
+            ]
+            if ensemble == "stacking":
+                cv_value = int(params.get("cv") or 3)
+                lines += [
+                    f"    oof = cross_val_predict(clone(model), df[features], df[target], cv={cv_value})",
+                    '    if meta["task"] == "classification":',
+                    '        oof_metrics = {"accuracy": float(accuracy_score(df[target], oof)), "f1": float(f1_score(df[target], oof, average="weighted", zero_division=0))}',
+                    "    else:",
+                    '        oof_metrics = {"rmse": float(mean_squared_error(df[target], oof) ** 0.5), "mae": float(mean_absolute_error(df[target], oof)), "r2": float(r2_score(df[target], oof))}',
+                    '    meta["oof_metrics"] = {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in oof_metrics.items()}',
+                ]
+            lines += [
                 '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
                 "        json.dump(meta, f, ensure_ascii=False, indent=2)",
             ]
@@ -522,7 +534,7 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import cross_val_predict, train_test_split
 
 
 def _fill_sql(sql, inputs):

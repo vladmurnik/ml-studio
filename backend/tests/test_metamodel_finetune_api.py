@@ -105,6 +105,9 @@ def test_stacking_metamodel_runs_saves_serves_api_and_exports(tmp_path: Path):
     assert info.status_code == 200
     assert info.json()["features"] == ["x1", "x2"]
     assert info.json()["classes"] == [0, 1]
+    assert model["meta"]["oof_metrics"]["accuracy"] >= 0.5
+    assert 0.0 <= model["meta"]["oof_metrics"]["f1"] <= 1.0
+    assert info.json()["oof_metrics"]["accuracy"] == model["meta"]["oof_metrics"]["accuracy"]
 
     single = client.post(f"/api/models/{model['id']}/predict", json={"x1": 5.0, "x2": 2.0})
     assert single.status_code == 200, single.text
@@ -393,6 +396,51 @@ def test_voting_metamodel_regression_runs(tmp_path: Path):
     assert result["status"] == "success", result["error"]
     assert "rmse" in result["nodes"]["eval"]["metrics"]
     assert "prediction_proba" not in pd.read_parquet(result["nodes"]["eval"]["outputs"]["out"]).columns
+
+
+def test_stacking_regression_metamodel_oof_metrics(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "meta",
+                "type": "metamodel",
+                "params": {
+                    "ensemble": "stacking",
+                    "base_models": "linear_regression,decision_tree_regressor",
+                    "meta_model": "ridge",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "cv": 2,
+                    "seed": 3,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "meta", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("StackReg", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    model = next(m for m in store.list_models() if m["node_id"] == "meta")
+    oof = model["meta"]["oof_metrics"]
+    assert set(oof) == {"rmse", "mae", "r2"}
+    assert all(isinstance(v, float) for v in oof.values())
+    info = TestClient(create_app(store)).get(f"/api/models/{model['id']}").json()
+    assert info["oof_metrics"] == oof
+    pred = TestClient(create_app(store)).post(
+        f"/api/models/{model['id']}/predict", json={"x1": 5.0, "x2": 2.0}
+    )
+    assert pred.status_code == 200, pred.text
+    assert isinstance(pred.json()["predictions"][0], float)
 
 
 def test_model_rename_delete_endpoints(tmp_path: Path):

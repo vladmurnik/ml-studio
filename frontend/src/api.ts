@@ -137,6 +137,7 @@ export type SavedModel = {
   description?: string;
   tags?: string[];
   feature_importance?: { feature: string; importance: number }[];
+  oof_metrics?: Record<string, number | null>;
   version?: number;
   parent_model_id?: string | null;
   created_at: string;

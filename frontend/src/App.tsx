@@ -2849,6 +2849,18 @@ console.log(await res.json());`
                     <span className="feature-chip" key={f}>{f}</span>
                   ))}
                 </div>
+                {Object.keys(selected.oof_metrics || {}).length > 0 && (
+                  <div className="model-importance">
+                    <div className="muted small">OOF-метрики ансамбля</div>
+                    <div className="model-row-tags">
+                      {Object.entries(selected.oof_metrics || {}).map(([key, value]) => (
+                        <span className="tag-chip" key={key}>
+                          {key}: {value === null || value === undefined ? "—" : Number(value).toFixed(4)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {(selected.feature_importance || []).length > 0 && (
                   <div className="model-importance">
                     <div className="muted small">Важность признаков</div>
