@@ -134,6 +134,8 @@ export type SavedModel = {
   task: string;
   target: string;
   features: string[];
+  description?: string;
+  tags?: string[];
   created_at: string;
 };
 export type Preview = {

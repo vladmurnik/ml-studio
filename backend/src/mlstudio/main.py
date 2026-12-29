@@ -64,8 +64,10 @@ class RunBody(BaseModel):
     refresh_checkpoints: list[str] = Field(default_factory=list)
 
 
-class ModelRename(BaseModel):
-    name: str
+class ModelUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
 
 
 class ConnectionCreate(BaseModel):
@@ -317,6 +319,8 @@ def create_app(store: Store | None = None) -> FastAPI:
                 "task": m["task"],
                 "target": m["target"],
                 "features": m["features"],
+                "description": (m.get("meta") or {}).get("description", ""),
+                "tags": (m.get("meta") or {}).get("tags", []),
                 "created_at": m["created_at"],
             }
             for m in models
@@ -342,6 +346,8 @@ def create_app(store: Store | None = None) -> FastAPI:
             "target_type": meta.get("target_type"),
             "has_proba": bool(meta.get("has_proba", record["task"] == "classification")),
             "operation": meta.get("operation"),
+            "description": meta.get("description", ""),
+            "tags": meta.get("tags", []),
             "endpoint": f"/api/models/{model_id}/predict",
         }
         path = Path(str(record.get("path") or ""))
@@ -356,16 +362,52 @@ def create_app(store: Store | None = None) -> FastAPI:
         return _jsonable(result)
 
     @app.patch("/api/models/{model_id}")
-    def rename_model(model_id: str, body: ModelRename) -> dict[str, Any]:
-        name = body.name.strip()
-        if not name:
-            raise HTTPException(400, "Имя модели не может быть пустым")
-        if len(name) > 200:
-            raise HTTPException(400, "Имя модели слишком длинное (максимум 200 символов)")
-        updated = store.rename_model(model_id, name)
-        if not updated:
+    def update_model(model_id: str, body: ModelUpdate) -> dict[str, Any]:
+        if not store.get_model(model_id):
             raise HTTPException(404, "Модель не найдена")
-        return {"ok": True, "id": model_id, "name": updated["name"]}
+        fields = body.model_fields_set
+        meta_updates: dict[str, Any] = {}
+        if "description" in fields:
+            description = (body.description or "").strip()
+            if len(description) > 1000:
+                raise HTTPException(400, "Описание слишком длинное (максимум 1000 символов)")
+            meta_updates["description"] = description
+        if "tags" in fields:
+            raw_tags = body.tags or []
+            if len(raw_tags) > 20:
+                raise HTTPException(400, "Слишком много тегов (максимум 20)")
+            tags: list[str] = []
+            for raw in raw_tags:
+                if not isinstance(raw, str):
+                    raise HTTPException(400, "Тег должен быть строкой")
+                tag = raw.strip()
+                if not tag:
+                    continue
+                if len(tag) > 40:
+                    raise HTTPException(400, "Тег слишком длинный (максимум 40 символов)")
+                if tag not in tags:
+                    tags.append(tag)
+            meta_updates["tags"] = tags
+        if "name" in fields:
+            name = (body.name or "").strip()
+            if not name:
+                raise HTTPException(400, "Имя модели не может быть пустым")
+            if len(name) > 200:
+                raise HTTPException(400, "Имя модели слишком длинное (максимум 200 символов)")
+            store.rename_model(model_id, name)
+        if meta_updates:
+            store.update_model_meta(model_id, meta_updates)
+        if "name" not in fields and not meta_updates:
+            raise HTTPException(400, "Нет полей для обновления")
+        updated = store.get_model(model_id)
+        meta = (updated or {}).get("meta") or {}
+        return {
+            "ok": True,
+            "id": model_id,
+            "name": (updated or {}).get("name"),
+            "description": meta.get("description", ""),
+            "tags": meta.get("tags", []),
+        }
 
     @app.delete("/api/models/{model_id}")
     def delete_model(model_id: str) -> dict[str, Any]:

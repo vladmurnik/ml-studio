@@ -2614,6 +2614,38 @@ function ModelsModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
 
+  async function patchModel(body: Record<string, unknown>) {
+    if (!selected) return;
+    setErr("");
+    try {
+      await api(`/api/models/${selected.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      });
+      await onRefresh();
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
+  }
+
+  async function editDescription() {
+    if (!selected) return;
+    const next = window.prompt("Описание модели", selected.description || "");
+    if (next === null) return;
+    await patchModel({ description: next });
+  }
+
+  async function editTags() {
+    if (!selected) return;
+    const next = window.prompt("Теги через запятую", (selected.tags || []).join(", "));
+    if (next === null) return;
+    const tags = next
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    await patchModel({ tags });
+  }
+
   async function renameSelected() {
     if (!selected) return;
     const next = window.prompt("Новое имя модели", selected.name);
@@ -2625,11 +2657,7 @@ function ModelsModal({
     }
     setErr("");
     try {
-      await api(`/api/models/${selected.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ name }),
-      });
-      await onRefresh();
+      await patchModel({ name });
     } catch (e) {
       setErr(errorMessage(e));
     }
@@ -2718,6 +2746,13 @@ function ModelsModal({
                   <span className="model-row-meta">
                     {m.task === "classification" ? "классификация" : "регрессия"} · {m.created_at?.slice(0, 16).replace("T", " ")}
                   </span>
+                  {(m.tags || []).length > 0 && (
+                    <span className="model-row-tags">
+                      {(m.tags || []).map((t) => (
+                        <span className="tag-chip" key={t}>{t}</span>
+                      ))}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -2735,11 +2770,28 @@ function ModelsModal({
                     <button type="button" className="ghost small" onClick={renameSelected}>
                       Переименовать
                     </button>
+                    <button type="button" className="ghost small" onClick={editDescription}>
+                      Описание
+                    </button>
+                    <button type="button" className="ghost small" onClick={editTags}>
+                      Теги
+                    </button>
                     <button type="button" className="ghost danger-text small" onClick={deleteSelected}>
                       Удалить
                     </button>
                   </div>
                 </div>
+                {selected.description && (
+                  <div className="model-description">{selected.description}</div>
+                )}
+                {(selected.tags || []).length > 0 && (
+                  <div className="model-features">
+                    <span className="muted small">Теги:</span>
+                    {(selected.tags || []).map((t) => (
+                      <span className="tag-chip" key={t}>{t}</span>
+                    ))}
+                  </div>
+                )}
                 <div className="model-features">
                   <span className="muted small">Признаки:</span>
                   {(selected.features || []).map((f) => (

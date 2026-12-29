@@ -558,3 +558,75 @@ def test_finetune_partial_fit_rejects_unknown_classes(tmp_path: Path):
     result = store.get_run(run["id"])
     assert result["status"] == "failed"
     assert "новые классы" in (result["error"] or "")
+
+
+def test_model_metadata_description_and_tags(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 200}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("MetaEdit", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    model = next(m for m in store.list_models() if m["node_id"] == "train")
+
+    client = TestClient(create_app(store))
+    res = client.patch(
+        f"/api/models/{model['id']}",
+        json={
+            "name": "Churn v2",
+            "description": "  Модель оттока для продакшена  ",
+            "tags": ["prod", " churn ", "prod", ""],
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["name"] == "Churn v2"
+    assert body["description"] == "Модель оттока для продакшена"
+    assert body["tags"] == ["prod", "churn"]
+
+    info = client.get(f"/api/models/{model['id']}").json()
+    assert info["name"] == "Churn v2"
+    assert info["description"] == "Модель оттока для продакшена"
+    assert info["tags"] == ["prod", "churn"]
+    listed = next(m for m in client.get("/api/models").json() if m["id"] == model["id"])
+    assert listed["tags"] == ["prod", "churn"]
+    assert listed["description"] == "Модель оттока для продакшена"
+
+    # Partial patch keeps other metadata and the original model meta.
+    res2 = client.patch(f"/api/models/{model['id']}", json={"description": "Новое описание"})
+    assert res2.status_code == 200
+    info2 = client.get(f"/api/models/{model['id']}").json()
+    assert info2["name"] == "Churn v2"
+    assert info2["tags"] == ["prod", "churn"]
+    assert info2["description"] == "Новое описание"
+    assert info2["features"] == ["x1", "x2"]
+
+    assert client.patch(f"/api/models/{model['id']}", json={}).status_code == 400
+    assert client.patch(f"/api/models/{model['id']}", json={"description": "x" * 1001}).status_code == 400
+    assert client.patch(f"/api/models/{model['id']}", json={"tags": ["t"] * 21}).status_code == 400
+    assert client.patch(f"/api/models/{model['id']}", json={"tags": ["x" * 41]}).status_code == 400
+    assert client.patch("/api/models/missing", json={"description": "x"}).status_code == 404
+
+    pred = client.post(f"/api/models/{model['id']}/predict", json={"x1": 5.0, "x2": 2.0})
+    assert pred.status_code == 200

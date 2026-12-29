@@ -2753,3 +2753,26 @@ code {
   justify-content: flex-end;
   gap: 6px;
 }
+
+.model-description {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #c4d4f0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tag-chip {
+  padding: 1px 7px;
+  border: 1px solid #3a5d47;
+  border-radius: 999px;
+  background: #0f2219;
+  color: #a8e0bd;
+  font-size: 10px;
+}
+
+.model-row-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}

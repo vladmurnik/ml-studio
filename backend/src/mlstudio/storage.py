@@ -480,6 +480,20 @@ class Store:
                 return None
         return self.get_model(model_id)
 
+    def update_model_meta(self, model_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            if row is None:
+                return None
+            record = self._model_row(row)
+            meta = dict(record.get("meta") or {})
+            meta.update(updates)
+            conn.execute(
+                "UPDATE models SET meta_json = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), model_id),
+            )
+        return self.get_model(model_id)
+
     def delete_model(self, model_id: str) -> bool:
         record = self.get_model(model_id)
         if not record:
