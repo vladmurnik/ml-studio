@@ -2769,6 +2769,18 @@ code {
   background: rgba(126, 164, 226, 0.1);
 }
 
+.model-batch {
+  margin-top: 12px;
+}
+
+.model-upload {
+  cursor: pointer;
+}
+
+.model-upload input[type="file"] {
+  display: none;
+}
+
 .model-detail-actions {
   display: flex;
   flex-wrap: wrap;

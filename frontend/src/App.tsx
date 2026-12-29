@@ -2603,6 +2603,10 @@ function ModelsModal({
   const [copyStatus, setCopyStatus] = useState("");
   const [historyEntries, setHistoryEntries] = useState<PredictionHistoryEntry[]>([]);
   const [query, setQuery] = useState("");
+  const [batchText, setBatchText] = useState("");
+  const [batchName, setBatchName] = useState("");
+  const [batchErr, setBatchErr] = useState("");
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const needle = query.trim().toLowerCase();
   const visible = needle
@@ -2632,6 +2636,9 @@ function ModelsModal({
     setResult("");
     setErr("");
     setCopyStatus("");
+    setBatchText("");
+    setBatchName("");
+    setBatchErr("");
     setHistoryEntries([...(PREDICTION_HISTORY.get(selected.id) || [])]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
@@ -2721,6 +2728,46 @@ print(response.json())`
 });
 console.log(await res.json());`
     : "";
+
+  async function testBatch(file: File) {
+    if (!selected) return;
+    setBatchBusy(true);
+    setBatchErr("");
+    setBatchText("");
+    setBatchName(file.name);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch(endpoint + "/csv", { method: "POST", body: form });
+      const text = await res.text();
+      if (!res.ok) {
+        let message = text || `HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(text);
+          message = typeof parsed?.detail === "string" ? parsed.detail : parsed?.detail?.message || message;
+        } catch {
+          // keep raw text
+        }
+        throw new Error(message);
+      }
+      setBatchText(text);
+    } catch (e) {
+      setBatchErr(errorMessage(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  function downloadBatch() {
+    if (!batchText) return;
+    const blob = new Blob([batchText], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = (batchName.replace(/\.[^.]+$/, "") || "predictions") + "_predictions.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   async function copyText(text: string, label: string) {
     try {
@@ -2994,6 +3041,34 @@ console.log(await res.json());`
                     ))}
                   </div>
                 )}
+                <div className="model-batch">
+                  <div className="section-title">Пакетный инференс файлом</div>
+                  <div className="muted small">
+                    Загрузите CSV или JSONL (до 5 МБ и 10000 строк) — ответ можно скачать как CSV.
+                  </div>
+                  <div className="modal-actions">
+                    <label className="ghost-link small model-upload">
+                      {batchBusy ? "Обработка…" : "Выбрать CSV / JSONL"}
+                      <input
+                        type="file"
+                        accept=".csv,.jsonl,.ndjson,text/csv,application/x-ndjson"
+                        disabled={batchBusy}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (file) void testBatch(file);
+                        }}
+                      />
+                    </label>
+                    {batchText && (
+                      <button type="button" className="ghost small" onClick={downloadBatch}>
+                        Скачать CSV
+                      </button>
+                    )}
+                  </div>
+                  {batchErr && <div className="box error">{batchErr}</div>}
+                  {batchText && <pre className="code-block model-api-result">{batchText}</pre>}
+                </div>
                 <details className="model-curl">
                   <summary>Пример curl</summary>
                   <div className="code-example">
