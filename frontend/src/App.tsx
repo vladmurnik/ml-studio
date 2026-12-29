@@ -2783,7 +2783,7 @@ console.log(await res.json());`
                     </div>
                   </div>
                   <div className="model-detail-actions">
-                    <span className="meta-chip">→ {selected.target}</span>
+                    <span className="meta-chip">v{selected.version ?? 1} · → {selected.target}</span>
                     <button type="button" className="ghost small" onClick={renameSelected}>
                       Переименовать
                     </button>

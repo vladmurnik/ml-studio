@@ -204,6 +204,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             cls = info["cls"]
             meta = {
                 "model_type": model_type,
+                "version": 1,
                 "task": info["task"],
                 "target": target,
                 "features": features,
@@ -242,6 +243,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             meta = {
                 "model_type": "metamodel",
                 "operation": "metamodel",
+                "version": 1,
                 "ensemble": ensemble,
                 "base_models": base_ids,
                 "meta_model": params.get("meta_model") if ensemble == "stacking" else None,
@@ -331,6 +333,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 '    joblib.dump(model, outputs["model"])',
                 "    meta = dict(meta)",
                 '    meta["feature_importance"] = _feature_importance(model, meta["features"])',
+                '    meta["version"] = int(meta.get("version") or 1) + 1',
                 '    meta["operation"] = "finetune"',
                 f'    meta["finetune_mode"] = {mode!r}',
                 '    meta["finetune_rows"] = int(len(df))',

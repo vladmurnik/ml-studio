@@ -372,6 +372,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "target_type": meta.get("target_type"),
             "has_proba": bool(meta.get("has_proba", record["task"] == "classification")),
             "operation": meta.get("operation"),
+            "version": int(meta.get("version") or 1),
             "description": meta.get("description", ""),
             "tags": meta.get("tags", []),
             "feature_importance": meta.get("feature_importance") or [],

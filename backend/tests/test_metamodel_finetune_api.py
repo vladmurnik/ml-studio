@@ -195,6 +195,11 @@ def test_finetune_partial_fit_refit_validation_and_export(tmp_path: Path):
     assert len(finetuned) == 1
     assert finetuned[0]["meta"]["operation"] == "finetune"
     assert finetuned[0]["meta"]["finetune_mode"] == "partial_fit"
+    assert finetuned[0]["meta"]["version"] == 2
+    train_model = next(m for m in saved if m["node_id"] == "train")
+    assert train_model["meta"]["version"] == 1
+    ft_info = TestClient(create_app(store)).get(f"/api/models/{finetuned[0]['id']}")
+    assert ft_info.json()["version"] == 2
 
     # Refit mode works for estimators without partial_fit.
     refit_graph = {
