@@ -410,6 +410,33 @@ def test_api_flow(tmp_path: Path):
     assert conn.status_code == 200
     conn_id = conn.json()["id"]
     assert any(c["id"] == conn_id for c in client.get("/api/connections").json())
+    updated = client.put(
+        f"/api/connections/{conn_id}",
+        json={
+            "name": "Renamed SQLite",
+            "kind": "sqlite",
+            "database": str(tmp_path / "other.sqlite"),
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["id"] == conn_id
+    assert updated.json()["name"] == "Renamed SQLite"
+    listed_conn = next(c for c in client.get("/api/connections").json() if c["id"] == conn_id)
+    assert listed_conn["database"] == str(tmp_path / "other.sqlite")
+    assert (
+        client.put(
+            f"/api/connections/{conn_id}",
+            json={"name": "Bad", "kind": "sqlite", "database": "x", "password_env": "SECRET"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.put(
+            "/api/connections/missing",
+            json={"name": "X", "kind": "sqlite", "database": "x"},
+        ).status_code
+        == 404
+    )
     assert client.delete(f"/api/connections/{conn_id}").json()["ok"] is True
 
     # save a new project with a validation error and verify rejection

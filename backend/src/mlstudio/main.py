@@ -87,6 +87,30 @@ class ConnectionCreate(BaseModel):
     options: Any = None
 
 
+def _validated_connection(body: ConnectionCreate) -> dict[str, Any]:
+    try:
+        kind = normalize_db_kind(body.kind)
+        options = connection_options_json(body.options) if body.options else None
+        port = validate_connection_port(body.port)
+        password_env = validate_password_env(body.password_env)
+    except BlockError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not body.name.strip():
+        raise HTTPException(400, "Укажите название подключения")
+    if not (body.database or "").strip():
+        raise HTTPException(400, "Укажите базу или путь к файлу БД")
+    if kind not in ("sqlite", "duckdb"):
+        if not body.host or not body.username:
+            raise HTTPException(400, "Для сервера БД укажите host и username")
+    data = body.model_dump()
+    data["kind"] = kind
+    data["options"] = options
+    data["port"] = port
+    data["password_env"] = password_env
+    data["database"] = body.database.strip() if body.database else None
+    return data
+
+
 def _jsonable(value: Any) -> Any:
     if value is None:
         return None
@@ -384,27 +408,16 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.post("/api/connections", tags=["connections"], summary="Добавить подключение")
     def add_connection(body: ConnectionCreate) -> dict[str, Any]:
-        try:
-            kind = normalize_db_kind(body.kind)
-            options = connection_options_json(body.options) if body.options else None
-            port = validate_connection_port(body.port)
-            password_env = validate_password_env(body.password_env)
-        except BlockError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        if not body.name.strip():
-            raise HTTPException(400, "Укажите название подключения")
-        if not (body.database or "").strip():
-            raise HTTPException(400, "Укажите базу или путь к файлу БД")
-        if kind not in ("sqlite", "duckdb"):
-            if not body.host or not body.username:
-                raise HTTPException(400, "Для сервера БД укажите host и username")
-        data = body.model_dump()
-        data["kind"] = kind
-        data["options"] = options
-        data["port"] = port
-        data["password_env"] = password_env
-        data["database"] = body.database.strip() if body.database else None
-        return store.add_connection(data)
+        return store.add_connection(_validated_connection(body))
+
+    @app.put("/api/connections/{connection_id}", tags=["connections"], summary="Обновить подключение")
+    def update_connection(connection_id: str, body: ConnectionCreate) -> dict[str, Any]:
+        if not store.get_connection(connection_id):
+            raise HTTPException(404, "Подключение не найдено")
+        updated = store.update_connection(connection_id, _validated_connection(body))
+        if not updated:
+            raise HTTPException(404, "Подключение не найдено")
+        return updated
 
     @app.delete("/api/connections/{connection_id}", tags=["connections"], summary="Удалить подключение")
     def delete_connection(connection_id: str) -> dict[str, Any]:

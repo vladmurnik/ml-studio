@@ -3159,8 +3159,33 @@ function ConnectionsModal({
   const [options, setOptions] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [editingId, setEditingId] = useState("");
   const kindInfo = kinds.find((k) => k.kind === kind);
   const isFile = !!kindInfo?.file;
+
+  function resetForm() {
+    setEditingId("");
+    setName("");
+    setDatabase("");
+    setHost("");
+    setPort("");
+    setUsername("");
+    setPasswordEnv("");
+    setOptions("");
+  }
+
+  function startEdit(c: DbConnection) {
+    setErr("");
+    setEditingId(c.id);
+    setName(c.name || "");
+    setKind(c.kind || "sqlite");
+    setDatabase(c.database || "");
+    setHost(c.host || "");
+    setPort(c.port === null || c.port === undefined ? "" : String(c.port));
+    setUsername(c.username || "");
+    setPasswordEnv(c.password_env || "");
+    setOptions(c.options || "");
+  }
 
   async function add() {
     setErr("");
@@ -3176,18 +3201,12 @@ function ConnectionsModal({
         password_env: isFile ? null : passwordEnv || null,
         options: isFile ? null : options.trim() || null,
       };
-      await api("/api/connections", {
-        method: "POST",
+      await api(editingId ? `/api/connections/${editingId}` : "/api/connections", {
+        method: editingId ? "PUT" : "POST",
         body: JSON.stringify(payload),
       });
       await onRefresh();
-      setName("");
-      setDatabase("");
-      setHost("");
-      setPort("");
-      setUsername("");
-      setPasswordEnv("");
-      setOptions("");
+      resetForm();
     } catch (e) {
       setErr(errorMessage(e));
     } finally {
@@ -3231,13 +3250,18 @@ function ConnectionsModal({
                   {c.options ? ` · параметры: ${c.options}` : ""}
                 </div>
               </div>
-              <button className="ghost danger-text small" onClick={() => remove(c.id, c.name)}>
-                Удалить
-              </button>
+              <div className="connection-actions">
+                <button className="ghost small" onClick={() => startEdit(c)}>
+                  Изменить
+                </button>
+                <button className="ghost danger-text small" onClick={() => remove(c.id, c.name)}>
+                  Удалить
+                </button>
+              </div>
             </div>
           ))}
         </div>
-        <div className="section-title">Новое подключение</div>
+        <div className="section-title">{editingId ? "Изменение подключения" : "Новое подключение"}</div>
         {err && <div className="box error">{err}</div>}
         <div className="form-grid">
           <label className="field">
@@ -3286,8 +3310,13 @@ function ConnectionsModal({
           )}
         </div>
         <div className="modal-actions" style={{ marginTop: 12 }}>
+          {editingId && (
+            <button className="ghost" onClick={resetForm} disabled={busy}>
+              Отмена
+            </button>
+          )}
           <button className="primary" onClick={add} disabled={busy}>
-            Добавить подключение
+            {editingId ? "Сохранить изменения" : "Добавить подключение"}
           </button>
         </div>
       </div>

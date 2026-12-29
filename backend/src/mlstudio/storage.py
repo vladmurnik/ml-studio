@@ -299,6 +299,30 @@ class Store:
             )
         return self.get_connection(conn_id)  # type: ignore[return-value]
 
+    def update_connection(self, connection_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
+        from .blocks import connection_options_json, validate_connection_port, validate_password_env
+
+        options = connection_options_json(data.get("options"))
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE connections SET name = ?, kind = ?, host = ?, port = ?, database = ?, "
+                "username = ?, password_env = ?, options = ? WHERE id = ?",
+                (
+                    data.get("name") or "Без имени",
+                    data.get("kind") or "sqlite",
+                    data.get("host") or None,
+                    validate_connection_port(data.get("port")),
+                    data.get("database") or None,
+                    data.get("username") or None,
+                    validate_password_env(data.get("password_env")),
+                    options,
+                    connection_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_connection(connection_id)
+
     def delete_connection(self, connection_id: str) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM connections WHERE id = ?", (connection_id,))

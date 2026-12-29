@@ -2746,6 +2746,12 @@ code {
   }
 }
 
+.connection-actions {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
 .models-search {
   width: 100%;
   margin-bottom: 4px;
