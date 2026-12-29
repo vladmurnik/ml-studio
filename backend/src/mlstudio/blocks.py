@@ -638,16 +638,49 @@ _SENSITIVE_OPTION_MARKERS = (
     "password",
     "passwd",
     "pwd",
+    "passphrase",
+    "pass",
     "secret",
     "token",
     "credential",
     "apikey",
-    "api_key",
-    "private_key",
+    "privatekey",
+    "accesskey",
+    "auth",
+    "bearer",
+    "cookie",
+    "sessionkey",
 )
 
 
-def parse_connection_options(raw: Any) -> dict[str, Any]:
+def _normalize_option_key(key: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _is_sensitive_option_key(key: Any) -> bool:
+    normalized = _normalize_option_key(key)
+    return any(marker in normalized for marker in _SENSITIVE_OPTION_MARKERS)
+
+
+def _find_sensitive_option_key(value: Any, path: str = "") -> str | None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = str(key)
+            full_path = f"{path}.{name}" if path else name
+            if _is_sensitive_option_key(name):
+                return full_path
+            found = _find_sensitive_option_key(item, full_path)
+            if found:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            found = _find_sensitive_option_key(item, f"{path}[{idx}]")
+            if found:
+                return found
+    return None
+
+
+def _decode_options_object(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         value = raw
     else:
@@ -660,17 +693,56 @@ def parse_connection_options(raw: Any) -> dict[str, Any]:
             raise BlockError(f"options: некорректный JSON ({e.msg})")
     if not isinstance(value, dict):
         raise BlockError("options: ожидается JSON-объект")
+    return value
+
+
+def parse_connection_options(raw: Any) -> dict[str, Any]:
+    value = _decode_options_object(raw)
     result = {str(k): v for k, v in value.items()}
-    for key in result:
-        low = key.lower()
-        if any(marker in low for marker in _SENSITIVE_OPTION_MARKERS):
-            raise BlockError(
-                f"options: ключ «{key}» похож на секрет; пароли и токены задавайте через password_env"
-            )
+    sensitive = _find_sensitive_option_key(result)
+    if sensitive:
+        raise BlockError(
+            f"options: ключ «{sensitive}» похож на секрет; пароли и токены задавайте через password_env"
+        )
     return result
 
 
+def _sanitize_option_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if _is_sensitive_option_key(k):
+                continue
+            item = _sanitize_option_value(v)
+            if isinstance(item, (dict, list)) and not item:
+                continue
+            cleaned[str(k)] = item
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        items = [_sanitize_option_value(item) for item in value]
+        return [item for item in items if not (isinstance(item, (dict, list)) and not item)]
+    return value
+
+
+def safe_connection_options_dict(raw: Any) -> dict[str, Any]:
+    """Return legacy-safe options without secret-like keys (any nesting depth)."""
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        value: Any = raw
+    else:
+        try:
+            value = json.loads(str(raw))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    return _sanitize_option_value(value)
+
+
 def validate_password_env(value: str | None) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise BlockError("password_env должен быть строкой или null")
     name = (value or "").strip()
     if not name:
         return None
@@ -681,13 +753,31 @@ def validate_password_env(value: str | None) -> str | None:
     return name
 
 
+def safe_password_env(value: Any) -> str | None:
+    try:
+        return validate_password_env(value)
+    except BlockError:
+        return None
+
+
 def validate_connection_port(value: Any) -> int | None:
     if value in (None, ""):
         return None
-    try:
+    if isinstance(value, bool):
+        raise BlockError("port должен быть целым числом от 1 до 65535")
+    if isinstance(value, int):
+        port = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise BlockError("port должен быть целым числом от 1 до 65535")
         port = int(value)
-    except (TypeError, ValueError) as exc:
-        raise BlockError("port должен быть целым числом от 1 до 65535") from exc
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"[0-9]+", text):
+            raise BlockError("port должен быть целым числом от 1 до 65535")
+        port = int(text)
+    else:
+        raise BlockError("port должен быть целым числом от 1 до 65535")
     if not (1 <= port <= 65535):
         raise BlockError("port должен быть от 1 до 65535")
     return port
@@ -698,25 +788,9 @@ def connection_options_json(raw: Any) -> str | None:
     return json.dumps(options, ensure_ascii=False) if options else None
 
 
-def _is_sensitive_option_key(key: str) -> bool:
-    low = key.lower()
-    return any(marker in low for marker in _SENSITIVE_OPTION_MARKERS)
-
-
 def safe_connection_options_json(raw: Any) -> str | None:
     """Return options JSON for export/compiler, dropping legacy secret-like keys."""
-    if not raw:
-        return None
-    if isinstance(raw, dict):
-        value: Any = raw
-    else:
-        try:
-            value = json.loads(str(raw))
-        except (json.JSONDecodeError, TypeError, ValueError):
-            return None
-    if not isinstance(value, dict):
-        return None
-    cleaned = {str(k): v for k, v in value.items() if not _is_sensitive_option_key(str(k))}
+    cleaned = safe_connection_options_dict(raw)
     return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
 
 
@@ -729,8 +803,8 @@ def db_engine_from_profile(profile: dict[str, Any]):
         return create_engine("sqlite:///" + str(database))
     if kind == "duckdb":
         return create_engine("duckdb:///" + str(database))
-    options = parse_connection_options(profile.get("options"))
-    password_env = validate_password_env(profile.get("password_env"))
+    options = safe_connection_options_dict(profile.get("options"))
+    password_env = safe_password_env(profile.get("password_env"))
     password = os.environ.get(password_env or "", "")
     port = validate_connection_port(profile.get("port"))
     driver = DB_KINDS[kind]["driver"]
@@ -867,7 +941,88 @@ def _sqlite_top_level_parts(text: str, separator: str) -> list[str]:
     return parts
 
 
-def _sqlite_select_expressions(query: str) -> list[str]:
+_SQLITE_ALIAS_STOP_WORDS = {
+    "and", "or", "not", "is", "in", "like", "glob", "regexp", "match", "between",
+    "then", "else", "when", "case", "end", "cast", "as", "collate", "escape",
+    "null", "true", "false", "asc", "desc", "over", "filter", "distinct", "all",
+}
+
+
+def _sqlite_strip_quotes(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] in ('"', "`", "[") and text[-1] in ('"', "`", "]"):
+        return text[1:-1]
+    return text
+
+
+def _sqlite_find_matching_paren(text: str, start: int) -> int | None:
+    depth = 0
+    quote: str | None = None
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                if quote != "]" and i + 1 < len(text) and text[i + 1] == quote:
+                    i += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "[":
+            quote = "]"
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _sqlite_split_alias(item: str) -> tuple[str, str | None]:
+    """Split SELECT item into expression and explicit/implicit alias."""
+    text = item.strip()
+    depth = 0
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                if quote != "]" and i + 1 < len(text) and text[i + 1] == quote:
+                    i += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "[":
+            quote = "]"
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if text[i : i + 2].upper() == "AS" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ")"):
+                after = i + 2
+                if after >= len(text) or text[after].isspace() or text[after] == "(":
+                    alias = text[after:].strip()
+                    if alias:
+                        return text[:i].strip(), _sqlite_strip_quotes(alias)
+        i += 1
+    implicit = re.match(r"^(.*\S)\s+([A-Za-z_][A-Za-z0-9_]*)$", text, re.S)
+    if implicit:
+        expr, alias = implicit.group(1).strip(), implicit.group(2)
+        if alias.lower() not in _SQLITE_ALIAS_STOP_WORDS:
+            if expr and expr[-1] not in "+-*/%<>=!,(":
+                last_word = next((w for w in reversed(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr)) ), "")
+                if last_word.lower() not in _SQLITE_ALIAS_STOP_WORDS:
+                    return expr, alias
+    return text, None
+
+
+def _sqlite_select_items(query: str) -> list[tuple[str, str | None]]:
     depth = 0
     quote: str | None = None
     select_end: int | None = None
@@ -878,7 +1033,7 @@ def _sqlite_select_expressions(query: str) -> list[str]:
         ch = query[i]
         if quote:
             if ch == quote:
-                if i + 1 < len(query) and query[i + 1] == quote:
+                if quote != "]" and i + 1 < len(query) and query[i + 1] == quote:
                     i += 1
                 else:
                     quote = None
@@ -905,17 +1060,87 @@ def _sqlite_select_expressions(query: str) -> list[str]:
         i += 1
     if select_end is None:
         return []
-    body = query[select_end:from_start if from_start is not None else len(query)].strip()
+    body = query[select_end : from_start if from_start is not None else len(query)].strip()
     if re.match(r"^(DISTINCT|ALL)\b", body, re.I):
         body = re.sub(r"^(DISTINCT|ALL)\b", "", body, count=1, flags=re.I).strip()
-    items = []
+    items: list[tuple[str, str | None]] = []
     for part in _sqlite_top_level_parts(body, ","):
-        item = part.strip()
-        as_parts = re.split(r"\s+AS\s+", item, maxsplit=1, flags=re.I) if len(_sqlite_top_level_parts(item, ",")) == 1 else [item]
-        if len(as_parts) > 1:
-            item = as_parts[0].strip()
-        items.append(item)
+        if not part.strip():
+            continue
+        items.append(_sqlite_split_alias(part.strip()))
     return items
+
+
+def _sqlite_select_expressions(query: str) -> list[str]:
+    return [expr for expr, _ in _sqlite_select_items(query)]
+
+
+def _sqlite_expr_output_name(expr: str) -> str | None:
+    text = expr.strip()
+    if re.fullmatch(r"(?:[A-Za-z_][A-Za-z0-9_]*|\"[^\"]+\"|`[^`]+`|\[[^\]]+\])(?:\.(?:[A-Za-z_][A-Za-z0-9_]*|\"[^\"]+\"|`[^`]+`|\[[^\]]+\]))*", text):
+        return _sqlite_strip_quotes(text.split(".")[-1])
+    return None
+
+
+def _sqlite_add_cte_types(query: str, column_types: dict[str, str]) -> None:
+    text = query.lstrip()
+    if not re.match(r"^WITH\b", text, re.I):
+        return
+    pos = 4
+    m = re.match(r"\s+RECURSIVE\b", text[pos:], re.I)
+    if m:
+        pos += m.end()
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        name_match = re.match(r"(?:[A-Za-z_][A-Za-z0-9_]*|\"[^\"]+\"|`[^`]+`|\[[^\]]+\])", text[pos:])
+        if not name_match:
+            break
+        pos += name_match.end()
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        explicit_cols: list[str] | None = None
+        if pos < len(text) and text[pos] == "(":
+            close_cols = _sqlite_find_matching_paren(text, pos)
+            if close_cols is None:
+                break
+            explicit_cols = [
+                _sqlite_strip_quotes(item.strip())
+                for item in _sqlite_top_level_parts(text[pos + 1 : close_cols], ",")
+                if item.strip()
+            ]
+            pos = close_cols + 1
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if not re.match(r"^AS\b", text[pos:], re.I):
+            break
+        pos += 2
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        mat = re.match(r"^(?:NOT\s+)?MATERIALIZED\b", text[pos:], re.I)
+        if mat:
+            pos += mat.end()
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+        if pos >= len(text) or text[pos] != "(":
+            break
+        close_sub = _sqlite_find_matching_paren(text, pos)
+        if close_sub is None:
+            break
+        subquery = text[pos + 1 : close_sub]
+        _sqlite_add_cte_types(subquery, column_types)
+        sub_items = _sqlite_select_items(subquery)
+        for idx, (expr, alias) in enumerate(sub_items):
+            out_name = explicit_cols[idx] if explicit_cols and idx < len(explicit_cols) else (alias or _sqlite_expr_output_name(expr))
+            if out_name:
+                column_types[out_name.lower()] = _infer_sqlite_expr_type(expr, column_types)
+        pos = close_sub + 1
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+            continue
+        break
 
 
 def _infer_sqlite_expr_type(expr: str, column_types: dict[str, str]) -> str:
@@ -946,10 +1171,10 @@ def _infer_sqlite_expr_type(expr: str, column_types: dict[str, str]) -> str:
 
     cast = re.match(r"^CAST\s*\((.*)\s+AS\s+([^()]+)\)$", expr, re.I | re.S)
     if cast:
-        return _sqlite_map_type(cast.group(2)) or "VARCHAR"
+        return _sqlite_map_type(cast.group(2).strip()) or "VARCHAR"
 
     if re.match(r"^CASE\b", expr, re.I):
-        then = re.search(r"\bTHEN\s+(.*?)(?:\bWHEN\b|\bELSE\b|\bEND\b)", expr, re.I | re.S)
+        then = re.search(r"\bTHEN\s+(.*?)(?=\bWHEN\b|\bELSE\b|\bEND\b)", expr, re.I | re.S)
         if then:
             return _infer_sqlite_expr_type(then.group(1), column_types)
         return "VARCHAR"
@@ -965,12 +1190,14 @@ def _infer_sqlite_expr_type(expr: str, column_types: dict[str, str]) -> str:
         ch = expr[i]
         if quote:
             if ch == quote:
-                if i + 1 < len(expr) and expr[i + 1] == quote:
+                if quote != "]" and i + 1 < len(expr) and expr[i + 1] == quote:
                     i += 1
                 else:
                     quote = None
         elif ch in ("'", '"', "`"):
             quote = ch
+        elif ch == "[":
+            quote = "]"
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -1012,9 +1239,9 @@ def _infer_sqlite_expr_type(expr: str, column_types: dict[str, str]) -> str:
             return "BIGINT"
         if name in ("avg", "total", "julianday", "sin", "cos", "tan", "sqrt", "pow", "power", "log", "exp"):
             return "DOUBLE"
-        if name in ("sum",):
+        if name == "sum":
             inner = _infer_sqlite_expr_type(args[0], column_types) if args else "DOUBLE"
-            return "BIGINT" if inner == "BIGINT" else "DOUBLE"
+            return "BIGINT" if inner in ("BIGINT", "BOOLEAN") else "DOUBLE"
         if name in ("min", "max", "coalesce", "ifnull", "nullif", "round", "abs"):
             inner = _infer_sqlite_expr_type(args[0], column_types) if args else "VARCHAR"
             return inner
@@ -1030,8 +1257,56 @@ def _infer_sqlite_expr_type(expr: str, column_types: dict[str, str]) -> str:
         return "DOUBLE"
     if re.search(r"\b(TRUE|FALSE)\b", expr, re.I):
         return "BOOLEAN"
-    ident = expr.strip().strip('`"[]').split(".")[-1].strip('`"[]').lower()
+    ident = _sqlite_strip_quotes(expr).split(".")[-1].strip().lower()
     return column_types.get(ident, "VARCHAR")
+
+
+def _sqlite_query_schema(conn: Any, query: str) -> list[dict[str, str]] | None:
+    try:
+        conn.exec_driver_sql(f"CREATE TEMP VIEW __mlstudio_probe AS {query}")
+        info = conn.exec_driver_sql("PRAGMA table_info(__mlstudio_probe)").fetchall()
+        if not info:
+            return None
+        column_types: dict[str, str] = {}
+        try:
+            tables = conn.exec_driver_sql(
+                "SELECT name FROM main.sqlite_master WHERE type IN ('table','view') "
+                "UNION ALL SELECT name FROM temp.sqlite_master "
+                "WHERE type IN ('table','view') AND name != '__mlstudio_probe'"
+            ).fetchall()
+            for (tname,) in tables:
+                quoted_table = '"' + str(tname).replace('"', '""') + '"'
+                tinfo = conn.exec_driver_sql(f"PRAGMA table_info({quoted_table})").fetchall()
+                for col in tinfo:
+                    mapped = _sqlite_map_type(str(col[2] or ""))
+                    if not mapped:
+                        continue
+                    key = str(col[1]).lower()
+                    prev = column_types.get(key)
+                    if prev is None or (prev == "BIGINT" and mapped == "DOUBLE"):
+                        column_types[key] = mapped
+        except Exception:
+            pass
+        try:
+            _sqlite_add_cte_types(query, column_types)
+        except Exception:
+            pass
+        items = _sqlite_select_items(query)
+        resolved: list[dict[str, str]] = []
+        for idx, r in enumerate(info):
+            mapped = _sqlite_map_type(str(r[2] or ""))
+            if not mapped:
+                expr = items[idx][0] if idx < len(items) else str(r[1])
+                mapped = _infer_sqlite_expr_type(expr, column_types)
+            resolved.append({"name": str(r[1]), "type": mapped or "VARCHAR"})
+        return resolved
+    except Exception:
+        return None
+    finally:
+        try:
+            conn.exec_driver_sql("DROP VIEW IF EXISTS temp.__mlstudio_probe")
+        except Exception:
+            pass
 
 
 def schema_from_df(df: pd.DataFrame) -> list[dict[str, str]]:
@@ -1443,49 +1718,18 @@ def infer_schemas(
                                 {"name": str(r[0]), "type": _normalize_db_type(str(r[1]))}
                                 for r in desc
                             ]
-                    elif len(df) == 0 and dialect == "sqlite":
-                        try:
-                            conn.exec_driver_sql(f"CREATE TEMP VIEW __mlstudio_probe AS {query}")
-                            info = conn.exec_driver_sql("PRAGMA table_info(__mlstudio_probe)").fetchall()
-                            if info:
-                                column_types: dict[str, str] = {}
-                                try:
-                                    tables = conn.exec_driver_sql(
-                                        "SELECT name FROM main.sqlite_master WHERE type IN ('table','view') "
-                                        "UNION ALL SELECT name FROM temp.sqlite_master "
-                                        "WHERE type IN ('table','view') AND name != '__mlstudio_probe'"
-                                    ).fetchall()
-                                    for (tname,) in tables:
-                                        quoted_table = '"' + str(tname).replace('"', '""') + '"'
-                                        tinfo = conn.exec_driver_sql(
-                                            f"PRAGMA table_info({quoted_table})"
-                                        ).fetchall()
-                                        for col in tinfo:
-                                            mapped = _sqlite_map_type(str(col[2] or ""))
-                                            if not mapped:
-                                                continue
-                                            key = str(col[1]).lower()
-                                            prev = column_types.get(key)
-                                            if prev is None or (prev == "BIGINT" and mapped == "DOUBLE"):
-                                                column_types[key] = mapped
-                                except Exception:
-                                    pass
-                                exprs = _sqlite_select_expressions(query)
-                                resolved = []
-                                for idx, r in enumerate(info):
-                                    mapped = _sqlite_map_type(str(r[2] or ""))
-                                    if not mapped:
-                                        expr = exprs[idx] if idx < len(exprs) else str(r[1])
-                                        mapped = _infer_sqlite_expr_type(expr, column_types)
-                                    resolved.append({"name": str(r[1]), "type": mapped or "VARCHAR"})
-                                schema = resolved
-                        except Exception:
-                            pass
-                        finally:
-                            try:
-                                conn.exec_driver_sql("DROP VIEW IF EXISTS temp.__mlstudio_probe")
-                            except Exception:
-                                pass
+                    if dialect == "sqlite" and (
+                        len(df) == 0
+                        or any(bool(df.iloc[:, idx].isna().all()) for idx in range(len(df.columns)))
+                    ):
+                        sqlite_schema = _sqlite_query_schema(conn, query)
+                        if sqlite_schema:
+                            if len(df) == 0:
+                                schema = sqlite_schema
+                            else:
+                                for idx in range(min(len(schema), len(sqlite_schema))):
+                                    if bool(df.iloc[:, idx].isna().all()):
+                                        schema[idx]["type"] = sqlite_schema[idx]["type"]
                     col_names = [str(c) for c in df.columns]
                     for idx, col_name in enumerate(col_names):
                         if col_names.count(col_name) != 1 or not df.iloc[:, idx].isna().all():

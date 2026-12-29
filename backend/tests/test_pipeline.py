@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -203,8 +204,12 @@ def test_checkpoint_pin_stale_refresh_and_model_input(tmp_path: Path):
     demo_db.unlink()
     workdir = tmp_path / "moved_run"
     workdir.mkdir()
-    proc = subprocess.run([sys.executable, str(script)], cwd=workdir, capture_output=True, text=True, timeout=120)
+    tmpx = tmp_path / "tmpx"
+    tmpx.mkdir()
+    env = dict(os.environ, TMPDIR=str(tmpx))
+    proc = subprocess.run([sys.executable, str(script)], cwd=workdir, env=env, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
+    assert not list(tmpx.glob("mlstudio_db_*"))
     out_files = list((workdir / "out").glob("*pred_out.parquet"))
     assert out_files
     assert "prediction" in pd.read_parquet(out_files[0]).columns
@@ -599,6 +604,17 @@ def test_corrupted_pin_recomputes(tmp_path: Path):
     assert run2["nodes"]["cp"]["status"] == "success"
     assert cp_out.exists()
 
+    # Non-object pin.json must be treated as corrupted, not crash planner.
+    pin_path = store.checkpoint_root / "demo" / "cp" / "pin.json"
+    pin_path.write_text("[]", encoding="utf-8")
+    cp_out.unlink()
+    r3 = store.create_run("demo", graph)
+    assert execute_run(r3["id"], store) == 0
+    run3 = store.get_run(r3["id"])
+    assert run3["status"] == "success", run3["error"]
+    assert run3["nodes"]["cp"]["status"] == "success"
+    assert cp_out.exists()
+
 
 def test_evaluate_metrics_are_strict_json(tmp_path: Path):
     import sqlite3
@@ -828,6 +844,19 @@ def test_empty_sql_schema_union_types_right_join_and_validation_guards(tmp_path:
     sschema = {c["name"]: c["type"] for c in sv["schemas"]["s"]["out"]}
     assert sschema == {"inc": "BIGINT", "dbl": "DOUBLE", "txt": "VARCHAR"}, sschema
 
+    for query, expected in [
+        ("SELECT CAST(val AS DOUBLE) * 2 AS d FROM items WHERE 1=0", {"d": "DOUBLE"}),
+        ("SELECT COALESCE(CAST(val AS DOUBLE), 0) AS d FROM items WHERE 1=0", {"d": "DOUBLE"}),
+        ("SELECT SUM(val) AS total FROM items WHERE 1=0", {"total": "DOUBLE"}),
+        ("SELECT id + 1 inc FROM items WHERE 1=0", {"inc": "BIGINT"}),
+        ("WITH x AS (SELECT id + 1 AS inc FROM items) SELECT inc FROM x WHERE 1=0", {"inc": "BIGINT"}),
+    ]:
+        g = {"nodes": [{"id": "s", "type": "sql_source", "params": {"connection_id": scid, "query": query}, "position": {"x": 0, "y": 0}}], "edges": []}
+        vq = validate_graph(Graph.model_validate(g), store)
+        assert vq["ok"], (query, vq["errors"])
+        got = {c["name"]: c["type"] for c in vq["schemas"]["s"]["out"]}
+        assert got == expected, (query, got)
+
     # Direct row-selection validation branches
     from mlstudio.blocks import edge_rows_error, edge_rows_spec
     assert edge_rows_error(edge_rows_spec({"rows_mode": "all", "row_limit": 5})) is not None
@@ -980,3 +1009,30 @@ def test_all_declared_models_initialize_and_fit():
         if info["task"] == "classification" and expected_proba:
             proba = estimator.predict_proba(x)
             assert proba.shape[0] == len(x), model_type
+
+
+def test_delete_project_stops_active_run_and_aborts_worker_writes(tmp_path: Path):
+    import subprocess
+
+    store = Store(tmp_path / "data")
+    project = store.create_project("Active")
+    run = store.create_run(project["id"], {"nodes": [], "edges": []})
+    run_dir = store.run_dir(run["id"])
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        store.update_run(run["id"], status="running", pid=proc.pid)
+        checkpoint_dir = store.checkpoint_root / project["id"] / "cp"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        store.delete_project(project["id"])
+        proc.wait(timeout=3)
+        assert proc.poll() is not None
+        assert store.get_project(project["id"]) is None
+        assert not run_dir.exists()
+        assert not (store.checkpoint_root / project["id"]).exists()
+        # Worker invoked after deletion must not recreate checkpoint/run directories.
+        assert execute_run(run["id"], store) == 1
+        assert not (store.checkpoint_root / project["id"]).exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

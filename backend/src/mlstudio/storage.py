@@ -5,8 +5,10 @@ import json
 import math
 import os
 import random
+import signal
 import shutil
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -196,7 +198,51 @@ class Store:
             conn.execute("UPDATE projects SET name = ?, updated_at = ? WHERE id = ?", (name, now_iso(), project_id))
         return self.get_project(project_id)
 
+    def _stop_run_process(self, pid: int | None) -> None:
+        if not pid or int(pid) == os.getpid():
+            return
+        pid = int(pid)
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            pgid = None
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                return
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except Exception:
+                break
+            time.sleep(0.05)
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
     def delete_project(self, project_id: str) -> None:
+        with self.connect() as conn:
+            active_rows = conn.execute(
+                "SELECT id, pid FROM runs WHERE project_id = ? AND status IN ('queued', 'running')",
+                (project_id,),
+            ).fetchall()
+        for row in active_rows:
+            self._stop_run_process(row["pid"])
         with self.connect() as conn:
             run_rows = conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()
             conn.execute("DELETE FROM run_nodes WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)", (project_id,))
@@ -438,7 +484,11 @@ class Store:
             pin = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return None
-        output_dir = self.checkpoint_dir(node_id, pin.get("output_fingerprint", ""), project_id)
+        if not isinstance(pin, dict):
+            return None
+        if not isinstance(pin.get("source_fingerprint"), str) or not isinstance(pin.get("output_fingerprint"), str):
+            return None
+        output_dir = self.checkpoint_dir(node_id, pin["output_fingerprint"], project_id)
         if not output_dir.exists() or not (output_dir / ".complete").exists():
             return None
         return pin
@@ -450,6 +500,8 @@ class Store:
         output_fingerprint: str,
         project_id: str | None = None,
     ) -> None:
+        if project_id and self.get_project(project_id) is None:
+            return
         path = self._checkpoint_base(node_id, project_id)
         path.mkdir(parents=True, exist_ok=True)
         (path / "pin.json").write_text(

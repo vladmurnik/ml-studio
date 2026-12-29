@@ -27,6 +27,7 @@ from .blocks import (
     db_kinds_for_api,
     normalize_db_kind,
     safe_connection_options_json,
+    safe_password_env,
     sql_literal,
     validate_connection_port,
     validate_password_env,
@@ -55,7 +56,7 @@ class ConnectionCreate(BaseModel):
     name: str
     kind: str = "sqlite"
     host: str | None = None
-    port: int | None = None
+    port: Any = None
     database: str | None = None
     username: str | None = None
     password_env: str | None = None
@@ -176,6 +177,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         for conn in store.list_connections():
             safe = dict(conn)
             safe["options"] = safe_connection_options_json(conn.get("options"))
+            safe["password_env"] = safe_password_env(conn.get("password_env"))
             items.append(safe)
         return items
 

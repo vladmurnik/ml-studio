@@ -11,6 +11,7 @@ from .blocks import (
     db_kinds_for_api,
     normalize_db_kind,
     safe_connection_options_json,
+    safe_password_env,
     validate_connection_port,
     validate_password_env,
 )
@@ -43,7 +44,7 @@ class ImportConnection(BaseModel):
     name: str
     kind: str = "sqlite"
     host: str | None = None
-    port: int | None = None
+    port: Any = None
     database: str | None = None
     username: str | None = None
     password_env: str | None = None
@@ -95,6 +96,7 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
             continue
         seen_ids.add(connection_id)
         item = {field: connection.get(field) for field in CONNECTION_EXPORT_FIELDS}
+        item["password_env"] = safe_password_env(connection.get("password_env"))
         safe_options = safe_connection_options_json(connection.get("options"))
         if safe_options:
             item["options"] = safe_options

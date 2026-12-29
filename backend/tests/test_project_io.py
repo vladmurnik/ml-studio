@@ -330,14 +330,22 @@ def test_connection_security_and_field_validation(tmp_path: Path):
     assert bad_password.status_code == 400
     assert "MLSTUDIO_" in bad_password.text
 
-    bad_secret_option = client.post(
-        "/api/connections",
-        json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "options": {"password": "secret"}},
-    )
-    assert bad_secret_option.status_code == 400
-    assert "секрет" in bad_secret_option.text
+    for bad_options in (
+        {"password": "secret"},
+        {"api-key": "secret"},
+        {"privateKey": "secret"},
+        {"passphrase": "secret"},
+        {"headers": {"Authorization": "Bearer secret"}},
+        {"nested": [{"access_key": "secret"}]},
+    ):
+        bad_secret_option = client.post(
+            "/api/connections",
+            json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "options": bad_options},
+        )
+        assert bad_secret_option.status_code == 400, (bad_options, bad_secret_option.text)
+        assert "секрет" in bad_secret_option.text
 
-    for bad_port in (0, 70000, 10**100):
+    for bad_port in (0, 70000, 10**100, True, 5432.9):
         resp = client.post(
             "/api/connections",
             json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "port": bad_port},
@@ -455,3 +463,101 @@ def test_legacy_secret_options_are_sanitized_on_read_export_and_compile(tmp_path
     code = compile_graph(graph, validation, store)["code"]
     assert "leaked" not in code and "tok" not in code
     assert '"warehouse"' in code
+
+
+def test_port_and_password_env_validation_strictness(tmp_path: Path):
+    from mlstudio.blocks import BlockError, validate_connection_port
+
+    for bad in (True, False, 5432.9, "5432.9", 0, 65536, -1, [], {}):
+        try:
+            validate_connection_port(bad)
+            raise AssertionError(f"port {bad!r} must be rejected")
+        except BlockError:
+            pass
+    assert validate_connection_port(5432) == 5432
+    assert validate_connection_port("5432") == 5432
+    assert validate_connection_port(5432.0) == 5432
+
+    store = Store(tmp_path / "data")
+    client = TestClient(create_app(store))
+    source = Store(tmp_path / "source")
+    base_doc = _export(TestClient(create_app(source)), "demo")
+    for bad in (True, 5432.9):
+        resp = client.post(
+            "/api/connections",
+            json={"name": "x", "kind": "postgres", "host": "h", "username": "u", "database": "d", "port": bad},
+        )
+        assert resp.status_code == 400, (bad, resp.text)
+        doc = copy.deepcopy(base_doc)
+        doc["connections"][0]["port"] = bad
+        imp = client.post("/api/projects/import", json=doc)
+        assert imp.status_code == 400, (bad, imp.text)
+
+
+def test_legacy_invalid_password_env_and_nested_secret_options(tmp_path: Path):
+    import sqlite3
+    from mlstudio.compiler import compile_graph
+    from mlstudio.graph import Graph, validate_graph
+    from mlstudio.blocks import db_engine_from_profile
+
+    store = Store(tmp_path / "source")
+    client = TestClient(create_app(store))
+    demo_conn = next(c for c in store.list_connections() if c["id"] == store.get_project("demo")["graph"]["nodes"][0]["params"]["connection_id"])
+    con = sqlite3.connect(store.db_path)
+    con.execute(
+        "UPDATE connections SET password_env = ?, options = ? WHERE id = ?",
+        (
+            "HOME",
+            '{"password": "leaked", "privateKey": "key", "passphrase": "pp", "headers": {"Authorization": "Bearer tok"}, "warehouse": "WH", "role": "READER"}',
+            demo_conn["id"],
+        ),
+    )
+    con.commit()
+    con.close()
+
+    listed = client.get("/api/connections").json()
+    listed_conn = next(c for c in listed if c["id"] == demo_conn["id"])
+    assert listed_conn["password_env"] is None
+    for secret in ("leaked", "privateKey", "passphrase", "Bearer tok", "Authorization"):
+        assert secret not in (listed_conn.get("options") or ""), (secret, listed_conn.get("options"))
+    assert '"warehouse"' in listed_conn["options"] and '"role"' in listed_conn["options"]
+
+    document = _export(client, "demo")
+    exported = next(c for c in document["connections"] if c["id"] == demo_conn["id"])
+    assert exported["password_env"] is None
+    for secret in ("leaked", "privateKey", "passphrase", "Bearer tok", "Authorization"):
+        assert secret not in exported["options"], (secret, exported["options"])
+
+    # Export with legacy invalid password_env must be importable after sanitization.
+    target = Store(tmp_path / "target")
+    target_client = TestClient(create_app(target))
+    imported = target_client.post("/api/projects/import", json=document)
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["validation"]["ok"], imported.json()["validation"]["errors"]
+
+    project = store.get_project("demo")
+    graph = Graph.model_validate(project["graph"])
+    validation = validate_graph(graph, store)
+    code = compile_graph(graph, validation, store)["code"]
+    for secret in ("leaked", "privateKey", "passphrase", "Bearer tok", "Authorization"):
+        assert secret not in code, secret
+    assert '"warehouse"' in code
+
+    # Runtime engine construction for legacy non-file connections must use sanitized options.
+    engine = db_engine_from_profile(
+        {
+            "kind": "postgres",
+            "host": "db.local",
+            "port": 5432,
+            "database": "app",
+            "username": "u",
+            "password_env": "HOME",
+            "options": '{"password": "leaked", "headers": {"Authorization": "Bearer tok"}, "warehouse": "WH"}',
+        }
+    )
+    try:
+        assert "warehouse" in engine.url.query
+        assert "headers" not in engine.url.query and "password" not in engine.url.query
+        assert "HOME" not in (engine.url.password or "")
+    finally:
+        engine.dispose()

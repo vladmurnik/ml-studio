@@ -114,7 +114,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
 
         for nid in plan["order"]:
             current = store.get_run(run_id)
-            if current and current.get("status") == "cancelled":
+            if current is None or current.get("status") == "cancelled":
                 return 1
             p = plan["nodes"].get(nid)
             if not p or p["action"] == "skip":
@@ -149,6 +149,9 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                     tmp_outputs = _output_paths(tmp_dir, block.outputs)
                     fn = namespace[compiled["functions"][nid]]
                     fn(inputs, tmp_outputs, namespace["CONNECTIONS"])
+                    current = store.get_run(run_id)
+                    if current is None or current.get("status") == "cancelled":
+                        return 1
 
                     target_dir.mkdir(parents=True, exist_ok=True)
                     for item in tmp_dir.iterdir():
@@ -158,7 +161,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
 
                     if node.type == "checkpoint":
                         store.save_pin(nid, p["computed_fingerprint"], p["fingerprint"], project_id)
-                    if node.type == "train":
+                    if node.type == "train" and store.get_project(project_id) is not None:
                         _register_model(store, project_id, nid, run_id, str(target_dir / "model.joblib"))
                     outputs = _output_paths(target_dir, block.outputs)
                     metrics = _read_metrics(outputs, node.type)
@@ -190,7 +193,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                 return 1
 
         current = store.get_run(run_id)
-        if current and current.get("status") == "cancelled":
+        if current is None or current.get("status") == "cancelled":
             return 1
         store.update_run(run_id, status="success", finished_at=now_iso(), error=None)
         return 0

@@ -15,6 +15,7 @@ from .blocks import (
     parse_hyperparams,
     quote_ident,
     safe_connection_options_json,
+    safe_password_env,
     split_csv,
 )
 from .graph import Graph
@@ -299,7 +300,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             "port": c.get("port"),
             "database": c.get("database"),
             "username": c.get("username"),
-            "password_env": c.get("password_env"),
+            "password_env": safe_password_env(c.get("password_env")),
             "options": safe_connection_options_json(c.get("options")),
         }
         if str(c.get("kind") or "").lower() in ("sqlite", "duckdb", "sqlite3"):
@@ -338,6 +339,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
     helpers = '''# -*- coding: utf-8 -*-
 # Сгенерировано ML Studio. Скрипт самостоятельный: запускается без backend.
+import atexit
 import base64
 import json
 import math
@@ -349,7 +351,7 @@ import tempfile
 import duckdb
 import joblib
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
 
 __MODEL_IMPORTS__
@@ -421,19 +423,28 @@ def _parse_options(raw):
 def _materialize_embedded(profile):
     key = profile.get("embedded_key")
     if not key or key not in EMBEDDED_FILES:
-        return profile
+        return profile, None
     suffix = ".duckdb" if str(profile.get("kind") or "").lower() == "duckdb" else ".sqlite"
     tmp_dir = tempfile.mkdtemp(prefix="mlstudio_db_")
+    atexit.register(shutil.rmtree, tmp_dir, True)
     path = os.path.join(tmp_dir, "data" + suffix)
     with open(path, "wb") as f:
         f.write(base64.b64decode(EMBEDDED_FILES[key]))
     profile = dict(profile)
     profile["database"] = path
-    return profile
+    return profile, tmp_dir
+
+
+def _attach_temp_cleanup(engine, tmp_dir):
+    if tmp_dir:
+        @event.listens_for(engine, "engine_disposed")
+        def _cleanup_disposed(_engine):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return engine
 
 
 def _make_engine(profile):
-    profile = _materialize_embedded(profile)
+    profile, tmp_dir = _materialize_embedded(profile)
     kind = str(profile.get("kind") or "").strip().lower()
     aliases = {
         "sqlite3": "sqlite",
@@ -448,9 +459,9 @@ def _make_engine(profile):
     if not database:
         raise ValueError("Не указана база данных или путь к файлу")
     if kind == "sqlite":
-        return create_engine("sqlite:///" + str(database))
+        return _attach_temp_cleanup(create_engine("sqlite:///" + str(database)), tmp_dir)
     if kind == "duckdb":
-        return create_engine("duckdb:///" + str(database))
+        return _attach_temp_cleanup(create_engine("duckdb:///" + str(database)), tmp_dir)
     drivers = {
         "postgres": "postgresql+psycopg",
         "mysql": "mysql+pymysql",
@@ -479,7 +490,7 @@ def _make_engine(profile):
             oracle_db = query.pop("sid")
         elif "service_name" not in query:
             query["service_name"] = str(database)
-        return create_engine(
+        return _attach_temp_cleanup(create_engine(
             URL.create(
                 driver,
                 username=profile.get("username") or None,
@@ -489,9 +500,9 @@ def _make_engine(profile):
                 database=oracle_db,
                 query=query,
             )
-        )
+        ), tmp_dir)
     if kind == "snowflake":
-        return create_engine(
+        return _attach_temp_cleanup(create_engine(
             URL.create(
                 driver,
                 username=profile.get("username") or None,
@@ -500,8 +511,8 @@ def _make_engine(profile):
                 database=str(database),
                 query={str(k): str(v) for k, v in options.items()},
             )
-        )
-    return create_engine(
+        ), tmp_dir)
+    return _attach_temp_cleanup(create_engine(
         URL.create(
             driver,
             username=profile.get("username") or None,
@@ -511,7 +522,7 @@ def _make_engine(profile):
             database=str(database),
             query={str(k): str(v) for k, v in options.items()} or None,
         )
-    )
+    ), tmp_dir)
 '''.replace("__MODEL_IMPORTS__", model_import_lines)
 
     connections_src = pprint.pformat(connections, sort_dicts=False, width=110, compact=False)
