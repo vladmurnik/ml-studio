@@ -2828,3 +2828,26 @@ code {
   width: 100%;
   margin: 0;
 }
+
+.prediction-history {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prediction-history-row {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid transparent;
+}
+
+.prediction-history-row:hover {
+  border-color: var(--border, #333);
+}

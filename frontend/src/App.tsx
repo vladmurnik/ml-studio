@@ -2576,6 +2576,16 @@ function HistoryTable({
   );
 }
 
+type PredictionHistoryEntry = {
+  time: string;
+  request: string;
+  response: string;
+  summary: string;
+};
+
+const PREDICTION_HISTORY_LIMIT = 5;
+const PREDICTION_HISTORY = new Map<string, PredictionHistoryEntry[]>();
+
 function ModelsModal({
   models,
   onClose,
@@ -2591,6 +2601,7 @@ function ModelsModal({
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
+  const [historyEntries, setHistoryEntries] = useState<PredictionHistoryEntry[]>([]);
 
   const selected = models.find((m) => m.id === selectedId) || models[0];
 
@@ -2611,6 +2622,7 @@ function ModelsModal({
     setResult("");
     setErr("");
     setCopyStatus("");
+    setHistoryEntries([...(PREDICTION_HISTORY.get(selected.id) || [])]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
 
@@ -2722,7 +2734,26 @@ console.log(await res.json());`
         body: bodyText,
       });
       if (!res.ok) throw new Error(await readError(res));
-      setResult(JSON.stringify(await res.json(), null, 2));
+      const data = await res.json();
+      const text = JSON.stringify(data, null, 2);
+      setResult(text);
+      const predictions = Array.isArray(data?.predictions) ? data.predictions : [];
+      const preview = predictions.slice(0, 3).map(String).join(", ");
+      const summary = predictions.length
+        ? `${predictions.length} предсказ.: ${preview}${predictions.length > 3 ? "…" : ""}`
+        : "ответ получен";
+      const entry: PredictionHistoryEntry = {
+        time: new Date().toISOString(),
+        request: bodyText,
+        response: text,
+        summary,
+      };
+      const next = [entry, ...(PREDICTION_HISTORY.get(selected.id) || [])].slice(
+        0,
+        PREDICTION_HISTORY_LIMIT
+      );
+      PREDICTION_HISTORY.set(selected.id, next);
+      setHistoryEntries(next);
     } catch (e) {
       setErr(errorMessage(e));
     } finally {
@@ -2886,6 +2917,26 @@ console.log(await res.json());`
                 </div>
                 {err && <div className="box error">{err}</div>}
                 {result && <pre className="code-block model-api-result">{result}</pre>}
+                {historyEntries.length > 0 && (
+                  <div className="prediction-history">
+                    <div className="section-title">Последние предсказания (в памяти)</div>
+                    {historyEntries.map((h, idx) => (
+                      <button
+                        type="button"
+                        key={`${h.time}-${idx}`}
+                        className="prediction-history-row"
+                        title="Показать этот запрос и ответ"
+                        onClick={() => {
+                          setBodyText(h.request);
+                          setResult(h.response);
+                        }}
+                      >
+                        <span className="muted small">{formatTime(h.time)}</span>
+                        <span>{h.summary}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <details className="model-curl">
                   <summary>Пример curl</summary>
                   <div className="code-example">
