@@ -347,6 +347,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                 "features": m["features"],
                 "description": (m.get("meta") or {}).get("description", ""),
                 "tags": (m.get("meta") or {}).get("tags", []),
+                "parent_model_id": (m.get("meta") or {}).get("parent_model_id"),
                 "created_at": m["created_at"],
             }
             for m in models
@@ -373,6 +374,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "has_proba": bool(meta.get("has_proba", record["task"] == "classification")),
             "operation": meta.get("operation"),
             "version": int(meta.get("version") or 1),
+            "parent_model_id": meta.get("parent_model_id"),
             "description": meta.get("description", ""),
             "tags": meta.get("tags", []),
             "feature_importance": meta.get("feature_importance") or [],

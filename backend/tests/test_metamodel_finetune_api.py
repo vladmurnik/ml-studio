@@ -200,6 +200,32 @@ def test_finetune_partial_fit_refit_validation_and_export(tmp_path: Path):
     assert train_model["meta"]["version"] == 1
     ft_info = TestClient(create_app(store)).get(f"/api/models/{finetuned[0]['id']}")
     assert ft_info.json()["version"] == 2
+    assert ft_info.json()["parent_model_id"] is None
+
+    # Finetuning a saved model records lineage to the parent registry record.
+    lineage_graph = {
+        "nodes": [
+            _source(cid),
+            {"id": "loaded", "type": "model_input", "params": {"model_id": train_model["id"]}, "position": {"x": 0, "y": 0}},
+            {"id": "ft2", "type": "finetune", "params": {"mode": "refit"}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "l1", "source": "loaded", "sourceHandle": "model", "target": "ft2", "targetHandle": "model"},
+            {"id": "l2", "source": "src", "sourceHandle": "out", "target": "ft2", "targetHandle": "train"},
+        ],
+    }
+    lg = Graph.model_validate(lineage_graph)
+    lv = validate_graph(lg, store)
+    assert lv["ok"], lv["errors"]
+    lp = store.create_project("Lineage", lineage_graph)
+    lr = store.create_run(lp["id"], lineage_graph)
+    assert execute_run(lr["id"], store) == 0
+    assert store.get_run(lr["id"])["status"] == "success"
+    child = next(m for m in store.list_models() if m["node_id"] == "ft2")
+    assert child["meta"]["parent_model_id"] == train_model["id"]
+    assert child["meta"]["version"] == 2
+    child_info = TestClient(create_app(store)).get(f"/api/models/{child['id']}").json()
+    assert child_info["parent_model_id"] == train_model["id"]
 
     # Refit mode works for estimators without partial_fit.
     refit_graph = {

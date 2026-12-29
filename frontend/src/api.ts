@@ -138,6 +138,7 @@ export type SavedModel = {
   tags?: string[];
   feature_importance?: { feature: string; importance: number }[];
   version?: number;
+  parent_model_id?: string | null;
   created_at: string;
 };
 export type Preview = {

@@ -332,6 +332,9 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             lines += [
                 '    joblib.dump(model, outputs["model"])',
                 "    meta = dict(meta)",
+                '    parent_id = meta.pop("registry_id", None)',
+                "    if parent_id:",
+                '        meta["parent_model_id"] = parent_id',
                 '    meta["feature_importance"] = _feature_importance(model, meta["features"])',
                 '    meta["version"] = int(meta.get("version") or 1) + 1',
                 '    meta["operation"] = "finetune"',
@@ -350,8 +353,10 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 f'    art = MODEL_ARTIFACTS[{model_id!r}]',
                 '    with open(outputs["model"], "wb") as f:',
                 '        f.write(base64.b64decode(art["artifact_b64"]))',
+                '    meta = json.loads(art["meta_text"]) if art["meta_text"] else {}',
+                f'    meta["registry_id"] = {model_id!r}',
                 '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
-                '        f.write(art["meta_text"])',
+                '        json.dump(meta, f, ensure_ascii=False, indent=2)',
             ]
             functions_code.append("\n".join(lines))
             continue
