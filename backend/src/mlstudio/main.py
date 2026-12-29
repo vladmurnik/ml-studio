@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+from collections import OrderedDict
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import math
@@ -121,14 +123,38 @@ def _extract_multipart_file(content_type: str, raw: bytes) -> tuple[bytes, str]:
     raise HTTPException(400, "Передайте CSV/JSONL файл в поле file")
 
 
+_MODEL_CACHE_LIMIT = 8
+_model_cache: OrderedDict[str, tuple[int, int, Any]] = OrderedDict()
+_model_cache_lock = threading.Lock()
+
+
 def _load_prediction_model(record: dict[str, Any]):
     path = Path(str(record.get("path") or ""))
     if not path.is_file():
         raise HTTPException(404, "Файл модели не найден")
     try:
-        return joblib.load(path)
+        stat = path.stat()
+        key = str(path.resolve())
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        raise HTTPException(404, "Файл модели не найден")
+    with _model_cache_lock:
+        cached = _model_cache.get(key)
+        if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
+            _model_cache.move_to_end(key)
+            return cached[2]
+    try:
+        model = joblib.load(path)
     except Exception:
+        with _model_cache_lock:
+            _model_cache.pop(key, None)
         raise HTTPException(500, "Не удалось загрузить модель")
+    with _model_cache_lock:
+        _model_cache[key] = (stamp[0], stamp[1], model)
+        _model_cache.move_to_end(key)
+        while len(_model_cache) > _MODEL_CACHE_LIMIT:
+            _model_cache.popitem(last=False)
+    return model
 
 
 def _prepare_features(record: dict[str, Any], df: pd.DataFrame) -> pd.DataFrame:

@@ -630,3 +630,61 @@ def test_model_metadata_description_and_tags(tmp_path: Path):
 
     pred = client.post(f"/api/models/{model['id']}/predict", json={"x1": 5.0, "x2": 2.0})
     assert pred.status_code == 200
+
+
+def test_prediction_model_cache_invalidates_on_file_change(tmp_path: Path):
+    import os
+
+    import joblib
+    from sklearn.dummy import DummyClassifier
+
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 300}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("Cache", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    model = next(m for m in store.list_models() if m["node_id"] == "train")
+    client = TestClient(create_app(store))
+    url = f"/api/models/{model['id']}/predict"
+
+    before = client.post(url, json={"x1": 0.0, "x2": -2.0})
+    assert before.status_code == 200
+    assert before.json()["predictions"] == [0]
+
+    # Replace artifact with a constant-1 dummy model; cache must reload by mtime/size.
+    artifact = Path(model["path"])
+    dummy = DummyClassifier(strategy="constant", constant=1).fit([[0.0, 0.0], [1.0, 1.0]], [0, 1])
+    joblib.dump(dummy, artifact)
+    st = artifact.stat()
+    os.utime(artifact, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    after = client.post(url, json={"x1": 0.0, "x2": -2.0})
+    assert after.status_code == 200, after.text
+    assert after.json()["predictions"] == [1]
+
+    # Deleting the artifact returns 404 even if it was cached.
+    artifact.unlink()
+    gone = client.post(url, json={"x1": 0.0, "x2": -2.0})
+    assert gone.status_code == 404
