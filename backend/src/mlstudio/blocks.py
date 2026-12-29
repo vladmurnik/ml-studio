@@ -811,6 +811,229 @@ def _normalize_db_type(raw: str) -> str:
     return "VARCHAR"
 
 
+def _sqlite_map_type(raw: str) -> str | None:
+    t = (raw or "").upper().split("(")[0].strip()
+    if not t:
+        return None
+    mapping = {
+        "INTEGER": "BIGINT",
+        "INT": "BIGINT",
+        "BIGINT": "BIGINT",
+        "REAL": "DOUBLE",
+        "FLOAT": "DOUBLE",
+        "DOUBLE": "DOUBLE",
+        "NUMERIC": "DOUBLE",
+        "DECIMAL": "DOUBLE",
+        "TEXT": "VARCHAR",
+        "VARCHAR": "VARCHAR",
+        "CHAR": "VARCHAR",
+        "CLOB": "VARCHAR",
+        "BLOB": "VARCHAR",
+        "BOOLEAN": "BOOLEAN",
+        "DATE": "TIMESTAMP",
+        "DATETIME": "TIMESTAMP",
+        "TIMESTAMP": "TIMESTAMP",
+    }
+    return mapping.get(t, _normalize_db_type(t))
+
+
+def _sqlite_top_level_parts(text: str, separator: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(text) and text[i + 1] == quote:
+                    i += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "[":
+            quote = "]"
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == separator and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _sqlite_select_expressions(query: str) -> list[str]:
+    depth = 0
+    quote: str | None = None
+    select_end: int | None = None
+    from_start: int | None = None
+    upper = query.upper()
+    i = 0
+    while i < len(query):
+        ch = query[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(query) and query[i + 1] == quote:
+                    i += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "[":
+            quote = "]"
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if select_end is None and upper.startswith("SELECT", i) and (i == 0 or not (query[i - 1].isalnum() or query[i - 1] == "_")):
+                after = i + 6
+                if after >= len(query) or not (query[after].isalnum() or query[after] == "_"):
+                    select_end = after
+                    i = after
+                    continue
+            if select_end is not None and from_start is None and upper.startswith("FROM", i) and (i == 0 or not (query[i - 1].isalnum() or query[i - 1] == "_")):
+                after = i + 4
+                if after >= len(query) or not (query[after].isalnum() or query[after] == "_"):
+                    from_start = i
+                    break
+        i += 1
+    if select_end is None:
+        return []
+    body = query[select_end:from_start if from_start is not None else len(query)].strip()
+    if re.match(r"^(DISTINCT|ALL)\b", body, re.I):
+        body = re.sub(r"^(DISTINCT|ALL)\b", "", body, count=1, flags=re.I).strip()
+    items = []
+    for part in _sqlite_top_level_parts(body, ","):
+        item = part.strip()
+        as_parts = re.split(r"\s+AS\s+", item, maxsplit=1, flags=re.I) if len(_sqlite_top_level_parts(item, ",")) == 1 else [item]
+        if len(as_parts) > 1:
+            item = as_parts[0].strip()
+        items.append(item)
+    return items
+
+
+def _infer_sqlite_expr_type(expr: str, column_types: dict[str, str]) -> str:
+    expr = (expr or "").strip()
+    if not expr:
+        return "VARCHAR"
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        quote: str | None = None
+        wraps_all = True
+        for i, ch in enumerate(expr):
+            if quote:
+                if ch == quote:
+                    quote = None
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(expr) - 1:
+                    wraps_all = False
+                    break
+        if not wraps_all:
+            break
+        expr = expr[1:-1].strip()
+
+    cast = re.match(r"^CAST\s*\((.*)\s+AS\s+([^()]+)\)$", expr, re.I | re.S)
+    if cast:
+        return _sqlite_map_type(cast.group(2)) or "VARCHAR"
+
+    if re.match(r"^CASE\b", expr, re.I):
+        then = re.search(r"\bTHEN\s+(.*?)(?:\bWHEN\b|\bELSE\b|\bEND\b)", expr, re.I | re.S)
+        if then:
+            return _infer_sqlite_expr_type(then.group(1), column_types)
+        return "VARCHAR"
+
+    # Top-level concatenation/arithmetic speaks for the result type.
+    ops: list[str] = []
+    pieces: list[str] = []
+    start = 0
+    depth = 0
+    quote = None
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(expr) and expr[i + 1] == quote:
+                    i += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if expr.startswith("||", i):
+                pieces.append(expr[start:i].strip())
+                ops.append("||")
+                i += 2
+                start = i
+                continue
+            if ch in "+-*/%":
+                prev_non_space = next((c for c in reversed(expr[:i]) if not c.isspace()), "")
+                if ch == "*" and i > 0 and expr[i - 1] == ".":
+                    pass
+                elif prev_non_space and prev_non_space not in "(,+-*/%<>=!":
+                    pieces.append(expr[start:i].strip())
+                    ops.append(ch)
+                    start = i + 1
+        i += 1
+    if ops:
+        pieces.append(expr[start:].strip())
+        if "||" in ops:
+            return "VARCHAR"
+        if "/" in ops:
+            return "DOUBLE"
+        types = [_infer_sqlite_expr_type(p, column_types) for p in pieces]
+        if any(t in ("DOUBLE", "TIMESTAMP") for t in types):
+            return "DOUBLE"
+        if all(t in ("BIGINT", "BOOLEAN") for t in types):
+            return "BIGINT"
+        return "DOUBLE"
+
+    func = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", expr, re.S)
+    if func:
+        name = func.group(1).lower()
+        args = _sqlite_top_level_parts(func.group(2), ",")
+        if name in ("count", "length", "instr", "unicode", "row_number", "rank", "dense_rank", "random"):
+            return "BIGINT"
+        if name in ("avg", "total", "julianday", "sin", "cos", "tan", "sqrt", "pow", "power", "log", "exp"):
+            return "DOUBLE"
+        if name in ("sum",):
+            inner = _infer_sqlite_expr_type(args[0], column_types) if args else "DOUBLE"
+            return "BIGINT" if inner == "BIGINT" else "DOUBLE"
+        if name in ("min", "max", "coalesce", "ifnull", "nullif", "round", "abs"):
+            inner = _infer_sqlite_expr_type(args[0], column_types) if args else "VARCHAR"
+            return inner
+        if name in ("typeof", "lower", "upper", "substr", "substring", "trim", "ltrim", "rtrim", "replace", "printf", "format", "hex", "quote", "group_concat", "strftime", "date", "time", "datetime"):
+            return "VARCHAR"
+        return "VARCHAR"
+
+    if expr.startswith("'") and expr.endswith("'"):
+        return "VARCHAR"
+    if re.fullmatch(r"[+-]?\d+", expr):
+        return "BIGINT"
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)", expr):
+        return "DOUBLE"
+    if re.search(r"\b(TRUE|FALSE)\b", expr, re.I):
+        return "BOOLEAN"
+    ident = expr.strip().strip('`"[]').split(".")[-1].strip('`"[]').lower()
+    return column_types.get(ident, "VARCHAR")
+
+
 def schema_from_df(df: pd.DataFrame) -> list[dict[str, str]]:
     schema: list[dict[str, str]] = []
     for col in df.columns:
@@ -1225,30 +1448,37 @@ def infer_schemas(
                             conn.exec_driver_sql(f"CREATE TEMP VIEW __mlstudio_probe AS {query}")
                             info = conn.exec_driver_sql("PRAGMA table_info(__mlstudio_probe)").fetchall()
                             if info:
-                                sqlite_map = {
-                                    "INTEGER": "BIGINT",
-                                    "INT": "BIGINT",
-                                    "REAL": "DOUBLE",
-                                    "FLOAT": "DOUBLE",
-                                    "DOUBLE": "DOUBLE",
-                                    "NUMERIC": "DOUBLE",
-                                    "DECIMAL": "DOUBLE",
-                                    "TEXT": "VARCHAR",
-                                    "VARCHAR": "VARCHAR",
-                                    "CHAR": "VARCHAR",
-                                    "CLOB": "VARCHAR",
-                                    "BLOB": "VARCHAR",
-                                    "BOOLEAN": "BOOLEAN",
-                                    "DATE": "TIMESTAMP",
-                                    "DATETIME": "TIMESTAMP",
-                                }
-                                schema = [
-                                    {
-                                        "name": str(r[1]),
-                                        "type": sqlite_map.get(str(r[2] or "").upper().split("(")[0].strip(), "VARCHAR"),
-                                    }
-                                    for r in info
-                                ]
+                                column_types: dict[str, str] = {}
+                                try:
+                                    tables = conn.exec_driver_sql(
+                                        "SELECT name FROM main.sqlite_master WHERE type IN ('table','view') "
+                                        "UNION ALL SELECT name FROM temp.sqlite_master "
+                                        "WHERE type IN ('table','view') AND name != '__mlstudio_probe'"
+                                    ).fetchall()
+                                    for (tname,) in tables:
+                                        quoted_table = '"' + str(tname).replace('"', '""') + '"'
+                                        tinfo = conn.exec_driver_sql(
+                                            f"PRAGMA table_info({quoted_table})"
+                                        ).fetchall()
+                                        for col in tinfo:
+                                            mapped = _sqlite_map_type(str(col[2] or ""))
+                                            if not mapped:
+                                                continue
+                                            key = str(col[1]).lower()
+                                            prev = column_types.get(key)
+                                            if prev is None or (prev == "BIGINT" and mapped == "DOUBLE"):
+                                                column_types[key] = mapped
+                                except Exception:
+                                    pass
+                                exprs = _sqlite_select_expressions(query)
+                                resolved = []
+                                for idx, r in enumerate(info):
+                                    mapped = _sqlite_map_type(str(r[2] or ""))
+                                    if not mapped:
+                                        expr = exprs[idx] if idx < len(exprs) else str(r[1])
+                                        mapped = _infer_sqlite_expr_type(expr, column_types)
+                                    resolved.append({"name": str(r[1]), "type": mapped or "VARCHAR"})
+                                schema = resolved
                         except Exception:
                             pass
                         finally:

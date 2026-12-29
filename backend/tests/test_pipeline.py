@@ -811,6 +811,49 @@ def test_empty_sql_schema_union_types_right_join_and_validation_guards(tmp_path:
     schema = {c["name"]: c["type"] for c in v["schemas"]["src"]["out"]}
     assert schema["id"] == "BIGINT" and schema["val"] == "DOUBLE" and schema["grp"] == "VARCHAR"
 
+    # SQLite empty-result expressions must not fall back to VARCHAR
+    import sqlite3
+    sdb = tmp_path / "empty.sqlite"
+    con = sqlite3.connect(sdb)
+    con.execute("CREATE TABLE items (id INTEGER, val DOUBLE, grp TEXT)")
+    con.commit()
+    con.close()
+    scid = store.add_connection({"name": "S", "kind": "sqlite", "database": str(sdb)})["id"]
+    sqlite_empty = {
+        "nodes": [{"id": "s", "type": "sql_source", "params": {"connection_id": scid, "query": "SELECT id + 1 AS inc, val * 2 AS dbl, CAST(id AS TEXT) AS txt FROM items WHERE 1=0"}, "position": {"x": 0, "y": 0}}],
+        "edges": [],
+    }
+    sv = validate_graph(Graph.model_validate(sqlite_empty), store)
+    assert sv["ok"], sv["errors"]
+    sschema = {c["name"]: c["type"] for c in sv["schemas"]["s"]["out"]}
+    assert sschema == {"inc": "BIGINT", "dbl": "DOUBLE", "txt": "VARCHAR"}, sschema
+
+    # Direct row-selection validation branches
+    from mlstudio.blocks import edge_rows_error, edge_rows_spec
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "all", "row_limit": 5})) is not None
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "all", "row_filter": "x > 1"})) is not None
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "all", "row_offset": 1})) is not None
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "first", "row_limit": 0})) is not None
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "first", "row_limit": -2})) is not None
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "range", "row_limit": 1, "row_offset": -1})) is not None
+    assert edge_rows_error(edge_rows_spec({"rows_mode": "unknown"})) is not None
+    # Model ports reject column selection; packet data ports reject hidden row fields.
+    model_edge_graph = {
+        "nodes": [
+            src("src", "SELECT id, val FROM items"),
+            {"id": "train", "type": "train", "params": {"model_type": "linear_regression", "target": "val", "features": "id", "hyperparams": "{}", "seed": 1}, "position": {"x": 0, "y": 0}},
+            {"id": "pred", "type": "predict", "params": {}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "pred", "targetHandle": "model", "columns": ["id"]},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "pred", "targetHandle": "data"},
+        ],
+    }
+    mv = validate_graph(Graph.model_validate(model_edge_graph), store)
+    assert not mv["ok"]
+    assert any(e.get("edge_id") == "e2" and "порта модели" in e["message"] for e in mv["errors"]), mv["errors"]
+
     union_graph = {
         "nodes": [src("a", "SELECT id FROM items"), src("b", "SELECT grp AS id FROM items"), {"id": "u", "type": "union", "params": {}, "position": {"x": 0, "y": 0}}],
         "edges": [
@@ -868,3 +911,72 @@ def test_empty_sql_schema_union_types_right_join_and_validation_guards(tmp_path:
     )
     assert eng.url.database == "ORCL"
     eng.dispose()
+
+
+def test_positive_proba_and_conditional_estimators(tmp_path: Path):
+    import sqlite3
+
+    store = Store(tmp_path / "data")
+    db = tmp_path / "clf.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x DOUBLE, y INTEGER)")
+    con.executemany("INSERT INTO t VALUES (?, ?)", [(float(i), i % 2) for i in range(40)])
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "C", "kind": "sqlite", "database": str(db)})["id"]
+
+    def run_case(model_type, hyperparams, expect_proba):
+        nodes = [
+            {"id": "src", "type": "sql_source", "params": {"connection_id": cid, "query": "SELECT x, y FROM t"}, "position": {"x": 0, "y": 0}},
+            {"id": "train", "type": "train", "params": {"model_type": model_type, "target": "y", "features": "x", "hyperparams": hyperparams, "seed": 1}, "position": {"x": 0, "y": 0}},
+            {"id": "pred", "type": "predict", "params": {"prediction_column": "prediction"}, "position": {"x": 0, "y": 0}},
+        ]
+        edges = [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "pred", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "pred", "targetHandle": "data"},
+        ]
+        graph = {"nodes": nodes, "edges": edges}
+        validation = validate_graph(Graph.model_validate(graph), store)
+        assert validation["ok"], validation["errors"]
+        cols = [c["name"] for c in validation["schemas"]["pred"]["out"]]
+        assert ("prediction_proba" in cols) is expect_proba, (model_type, cols)
+        run = store.create_run(store.create_project(f"P-{model_type}", graph)["id"], graph)
+        assert execute_run(run["id"], store) == 0
+        result = store.get_run(run["id"])
+        assert result["status"] == "success", result["error"]
+        df = pd.read_parquet(result["nodes"]["pred"]["outputs"]["out"])
+        assert ("prediction_proba" in df.columns) is expect_proba, (model_type, df.columns)
+
+    run_case("logistic_regression", "{}", True)
+    run_case("svc", '{"probability": false}', False)
+    run_case("svc", '{"probability": true}', True)
+    run_case("sgd_classifier", '{"loss": "hinge"}', False)
+    run_case("sgd_classifier", '{"loss": "log_loss"}', True)
+    run_case("linear_svc", "{}", False)
+
+
+def test_all_declared_models_initialize_and_fit():
+    import importlib
+    import numpy as np
+    from mlstudio.blocks import MODEL_TYPES, model_supports_proba
+
+    rng = np.random.default_rng(7)
+    x = np.column_stack([rng.normal(size=60), rng.normal(size=60)])
+    y_cls = (x[:, 0] + x[:, 1] > 0).astype(int)
+    y_reg = x[:, 0] * 2.5 - x[:, 1] + 0.1
+    for model_type, info in MODEL_TYPES.items():
+        module = importlib.import_module("sklearn." + info["module"])
+        cls = getattr(module, info["cls"])
+        kwargs = dict(info.get("defaults", {}))
+        if info.get("random_state"):
+            kwargs["random_state"] = 1
+        estimator = cls(**kwargs)
+        y = y_cls if info["task"] == "classification" else y_reg
+        estimator.fit(x, y)
+        preds = estimator.predict(x)
+        assert len(preds) == len(x), model_type
+        expected_proba = model_supports_proba(model_type, info.get("defaults", {}))
+        if info["task"] == "classification" and expected_proba:
+            proba = estimator.predict_proba(x)
+            assert proba.shape[0] == len(x), model_type

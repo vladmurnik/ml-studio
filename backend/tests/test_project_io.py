@@ -376,3 +376,82 @@ def test_connection_security_and_field_validation(tmp_path: Path):
     doc_bad_port["connections"][0]["port"] = 100000
     r = client.post("/api/projects/import", json=doc_bad_port)
     assert r.status_code == 400
+
+
+def test_edge_selection_fields_roundtrip_json(tmp_path: Path):
+    source = Store(tmp_path / "source")
+    client = TestClient(create_app(source))
+    project = source.get_project("demo")
+    graph = copy.deepcopy(project["graph"])
+    for edge in graph["edges"]:
+        if edge["id"] == "e1":
+            edge.update(
+                {
+                    "columns": ["customer_id", "age", "churn"],
+                    "rows_mode": "filter",
+                    "row_filter": "age > 0",
+                    "row_limit": None,
+                    "row_offset": 0,
+                }
+            )
+        elif edge["id"] == "e2":
+            edge.update({"rows_mode": "range", "row_limit": 5, "row_offset": 2, "row_filter": ""})
+        elif edge["id"] == "e9":
+            edge.update({"rows_mode": "first", "row_limit": 10, "row_offset": 0, "row_filter": ""})
+    source.update_project_graph("demo", graph)
+    document = _export(client, "demo")
+    exported_edges = {e["id"]: e for e in document["project"]["graph"]["edges"]}
+    assert exported_edges["e1"]["columns"] == ["customer_id", "age", "churn"]
+    assert exported_edges["e1"]["rows_mode"] == "filter"
+    assert exported_edges["e1"]["row_filter"] == "age > 0"
+    assert exported_edges["e2"]["rows_mode"] == "range"
+    assert exported_edges["e2"]["row_limit"] == 5 and exported_edges["e2"]["row_offset"] == 2
+    assert exported_edges["e9"]["rows_mode"] == "first" and exported_edges["e9"]["row_limit"] == 10
+
+    target = Store(tmp_path / "target")
+    target_client = TestClient(create_app(target))
+    imported = target_client.post("/api/projects/import", json=document)
+    assert imported.status_code == 200, imported.text
+    result = imported.json()
+    assert result["validation"]["ok"], result["validation"]["errors"]
+    restored = {e["id"]: e for e in target.get_project(result["project"]["id"])["graph"]["edges"]}
+    assert restored["e1"]["columns"] == ["customer_id", "age", "churn"]
+    assert restored["e1"]["rows_mode"] == "filter"
+    assert restored["e1"]["row_filter"] == "age > 0"
+    assert restored["e2"]["row_limit"] == 5 and restored["e2"]["row_offset"] == 2
+    assert restored["e9"]["rows_mode"] == "first"
+
+
+def test_legacy_secret_options_are_sanitized_on_read_export_and_compile(tmp_path: Path):
+    import sqlite3
+    from mlstudio.compiler import compile_graph
+    from mlstudio.graph import Graph, validate_graph
+
+    store = Store(tmp_path / "source")
+    client = TestClient(create_app(store))
+    demo_conn = next(c for c in store.list_connections() if c["id"] == store.get_project("demo")["graph"]["nodes"][0]["params"]["connection_id"])
+    con = sqlite3.connect(store.db_path)
+    con.execute(
+        "UPDATE connections SET options = ? WHERE id = ?",
+        ('{"password": "leaked", "warehouse": "WH", "api_token": "tok", "role": "READER"}', demo_conn["id"]),
+    )
+    con.commit()
+    con.close()
+
+    listed = client.get("/api/connections").json()
+    listed_conn = next(c for c in listed if c["id"] == demo_conn["id"])
+    assert "leaked" not in (listed_conn.get("options") or "")
+    assert "tok" not in (listed_conn.get("options") or "")
+    assert '"warehouse"' in listed_conn["options"] and '"role"' in listed_conn["options"]
+
+    document = _export(client, "demo")
+    exported = next(c for c in document["connections"] if c["id"] == demo_conn["id"])
+    assert "leaked" not in exported["options"] and "tok" not in exported["options"]
+    assert '"warehouse"' in exported["options"]
+
+    project = store.get_project("demo")
+    graph = Graph.model_validate(project["graph"])
+    validation = validate_graph(graph, store)
+    code = compile_graph(graph, validation, store)["code"]
+    assert "leaked" not in code and "tok" not in code
+    assert '"warehouse"' in code

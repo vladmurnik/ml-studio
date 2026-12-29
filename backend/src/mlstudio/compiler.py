@@ -244,7 +244,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 f"    pred_col = {pred_col!r}",
                 "    df[pred_col] = bundle.predict(X)",
                 "    proba_bin = None",
-                '    if meta["task"] == "classification" and hasattr(bundle, "predict_proba"):',
+                '    if meta["task"] == "classification" and meta.get("has_proba", hasattr(bundle, "predict_proba")):',
                 "        proba = bundle.predict_proba(X)",
                 "        if proba.shape[1] == 2:",
                 '            df[pred_col + "_proba"] = proba[:, 1]',
