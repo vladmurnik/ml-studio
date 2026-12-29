@@ -161,22 +161,57 @@ def _prepare_features(record: dict[str, Any], df: pd.DataFrame) -> pd.DataFrame:
     features = list(record.get("features") or [])
     missing = [feature for feature in features if feature not in df.columns]
     if missing:
-        raise HTTPException(400, "В запросе нет признаков: " + ", ".join(missing))
+        raise HTTPException(
+            400,
+            {
+                "message": "В запросе нет признаков: " + ", ".join(missing),
+                "errors": [
+                    {"feature": feature, "message": f"строка данных: нет признака {feature}"}
+                    for feature in missing
+                ],
+            },
+        )
     X = df[features].copy()
+    errors: list[dict[str, Any]] = []
+    total_bad = 0
     for feature in features:
         original = X[feature]
         if not pd.api.types.is_numeric_dtype(original):
             numeric = pd.to_numeric(original, errors="coerce")
-            bad = numeric.isna() & original.notna()
-            if bool(bad.any()):
-                raise HTTPException(400, f"Признак {feature} должен быть числовым")
+            non_numeric = numeric.isna() & original.notna()
         else:
             numeric = original.astype(float)
-        if bool(numeric.isna().any()) or (
-            len(numeric) > 0 and not bool(np.isfinite(numeric.to_numpy(dtype=float)).all())
-        ):
-            raise HTTPException(400, f"Признак {feature} содержит пустые или неконечные значения (NaN/Inf)")
+            non_numeric = pd.Series(False, index=original.index)
+        empty = numeric.isna() & original.isna()
+        infinite = pd.Series(
+            ~np.isfinite(numeric.to_numpy(dtype=float, na_value=np.nan)) & original.notna(),
+            index=original.index,
+        )
+        bad_rows = np.flatnonzero((non_numeric | empty | infinite).to_numpy())
+        total_bad += len(bad_rows)
+        for pos in bad_rows:
+            if len(errors) >= 20:
+                break
+            if bool(non_numeric.iloc[pos]):
+                reason = "не число"
+            elif bool(empty.iloc[pos]):
+                reason = "пустое значение"
+            else:
+                reason = "NaN/Inf"
+            row_number = int(pos) + 1
+            errors.append(
+                {
+                    "row": row_number,
+                    "feature": feature,
+                    "message": f"строка {row_number}, {feature}: {reason}",
+                }
+            )
         X[feature] = numeric
+    if errors:
+        message = "Некорректные значения признаков"
+        if total_bad > len(errors):
+            message += f" (показаны первые {len(errors)} из {total_bad})"
+        raise HTTPException(400, {"message": message, "errors": errors})
     return X
 
 

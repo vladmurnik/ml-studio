@@ -452,6 +452,26 @@ def test_batch_csv_jsonl_inference_and_validation(tmp_path: Path):
     assert non_numeric.status_code == 400
     nan_value = client.post(endpoint, content="x1,x2\n,1.0\n", headers={"Content-Type": "text/csv"})
     assert nan_value.status_code == 400
+    mixed = client.post(
+        endpoint,
+        content="x1,x2\n1.0,2.0\nbad,1.0\n2.0,\n3.0,inf\n",
+        headers={"Content-Type": "text/csv"},
+    )
+    assert mixed.status_code == 400
+    detail = mixed.json()["detail"]
+    assert detail["message"].startswith("Некорректные значения признаков")
+    assert [(e["row"], e["feature"]) for e in detail["errors"]] == [
+        (2, "x1"),
+        (3, "x2"),
+        (4, "x2"),
+    ]
+    assert "строка 2, x1: не число" in detail["errors"][0]["message"]
+    many = "x1,x2\n" + "\n".join(["oops,1.0"] * 25)
+    capped = client.post(endpoint, content=many, headers={"Content-Type": "text/csv"})
+    assert capped.status_code == 400
+    capped_detail = capped.json()["detail"]
+    assert len(capped_detail["errors"]) == 20
+    assert "из 25" in capped_detail["message"]
     bad_body = client.post(endpoint, content="", headers={"Content-Type": "text/csv"})
     assert bad_body.status_code == 400
     assert client.post("/api/models/nope/predict/csv", content="x1\n1\n").status_code == 404
