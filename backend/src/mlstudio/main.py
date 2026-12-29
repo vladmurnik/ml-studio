@@ -282,6 +282,31 @@ def create_app(store: Store | None = None) -> FastAPI:
         graph = Graph.model_validate(project["graph"])
         return validate_graph(graph, store)
 
+    def model_eval_metrics(record: dict[str, Any]) -> dict[str, Any]:
+        run_id = record.get("run_id")
+        node_id = record.get("node_id")
+        if not run_id or not node_id:
+            return {}
+        graph = store.get_run_graph(run_id) or {}
+        nodes = {n.get("id"): n for n in graph.get("nodes") or []}
+        eval_ids = [
+            e.get("target")
+            for e in graph.get("edges") or []
+            if e.get("source") == node_id
+            and e.get("sourceHandle") == "model"
+            and (nodes.get(e.get("target")) or {}).get("type") == "evaluate"
+        ]
+        run = store.get_run(run_id)
+        if not run:
+            return {}
+        metrics: dict[str, Any] = {}
+        for eid in eval_ids:
+            node_run = (run.get("nodes") or {}).get(eid) or {}
+            if node_run.get("metrics"):
+                metrics = node_run["metrics"]
+                break
+        return metrics
+
     @app.get("/api/health", tags=["system"], summary="Проверка состояния")
     def health() -> dict[str, Any]:
         return {"status": "ok", "version": __version__, "data_dir": str(store.data_dir)}
@@ -399,6 +424,36 @@ def create_app(store: Store | None = None) -> FastAPI:
             for m in models
         ]
 
+    @app.get("/api/models/export/json", tags=["models"], summary="Экспорт метаданных библиотеки моделей")
+    def export_models_json() -> JSONResponse:
+        items = []
+        for record in store.list_models():
+            meta = record.get("meta") or {}
+            items.append(
+                {
+                    "id": record["id"],
+                    "name": record["name"],
+                    "project_id": record["project_id"],
+                    "node_id": record["node_id"],
+                    "run_id": record["run_id"],
+                    "model_type": record["model_type"],
+                    "task": record["task"],
+                    "target": record["target"],
+                    "features": record["features"],
+                    "created_at": record["created_at"],
+                    "operation": meta.get("operation"),
+                    "version": int(meta.get("version") or 1),
+                    "parent_model_id": meta.get("parent_model_id"),
+                    "description": meta.get("description", ""),
+                    "tags": meta.get("tags", []),
+                    "feature_importance": meta.get("feature_importance") or [],
+                    "oof_metrics": meta.get("oof_metrics") or {},
+                    "metrics": model_eval_metrics(record),
+                    "artifact_exists": Path(str(record.get("path") or "")).is_file(),
+                }
+            )
+        return JSONResponse({"version": 1, "models": items})
+
     @app.get("/api/models/{model_id}/download", tags=["models"], summary="Скачать артефакт модели")
     def download_model(model_id: str) -> FileResponse:
         record = store.get_model(model_id)
@@ -440,6 +495,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "tags": meta.get("tags", []),
             "feature_importance": meta.get("feature_importance") or [],
             "oof_metrics": meta.get("oof_metrics") or {},
+            "metrics": model_eval_metrics(record),
             "endpoint": f"/api/models/{model_id}/predict",
         }
         path = Path(str(record.get("path") or ""))

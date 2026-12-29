@@ -2799,6 +2799,13 @@ console.log(await res.json());`
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
+              <a
+                className="ghost-link small"
+                href="/api/models/export/json"
+                download="mlstudio_models.json"
+              >
+                Экспорт метаданных JSON
+              </a>
               {visible.length === 0 && <div className="muted small">Модели не найдены</div>}
               {visible.map((m) => (
                 <button
@@ -2875,6 +2882,18 @@ console.log(await res.json());`
                     <span className="feature-chip" key={f}>{f}</span>
                   ))}
                 </div>
+                {Object.keys(selected.metrics || {}).length > 0 && (
+                  <div className="model-importance">
+                    <div className="muted small">Метрики оценки</div>
+                    <div className="model-row-tags">
+                      {Object.entries(selected.metrics || {}).map(([key, value]) => (
+                        <span className="tag-chip" key={key}>
+                          {key}: {value === null || value === undefined ? "—" : Number(value).toFixed(4)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {Object.keys(selected.oof_metrics || {}).length > 0 && (
                   <div className="model-importance">
                     <div className="muted small">OOF-метрики ансамбля</div>

@@ -549,6 +549,51 @@ def test_predict_block_saves_predictions_to_sqlite(tmp_path: Path):
         normalize_params("predict", {"sqlite_table": "bad name; drop"})
 
 
+def test_model_detail_includes_evaluation_metrics(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 200}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "eval",
+                "type": "evaluate",
+                "params": {"prediction_column": "prediction"},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "eval", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "eval", "targetHandle": "data"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("Metrics", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    run_data = store.get_run(run["id"])
+    model = next(m for m in store.list_models() if m["node_id"] == "train")
+    client = TestClient(create_app(store))
+    info = client.get(f"/api/models/{model['id']}").json()
+    assert info["metrics"] == run_data["nodes"]["eval"]["metrics"]
+    assert "accuracy" in info["metrics"] and "f1" in info["metrics"]
+    assert "metrics" not in client.get("/api/models").json()[0]
+
+
 def test_model_rename_delete_endpoints(tmp_path: Path):
     store, cid = _classification_store(tmp_path)
     graph = {
@@ -592,6 +637,14 @@ def test_model_rename_delete_endpoints(tmp_path: Path):
     assert downloaded.content == artifact.read_bytes()
     assert "My_churn_model" in downloaded.headers.get("content-disposition", "")
     assert client.get("/api/models/missing/download").status_code == 404
+    exported = client.get("/api/models/export/json")
+    assert exported.status_code == 200
+    catalog = exported.json()
+    assert catalog["version"] == 1
+    item = next(m for m in catalog["models"] if m["id"] == model["id"])
+    assert item["name"] == "My churn model"
+    assert item["artifact_exists"] is True
+    assert "path" not in item and "meta" not in item
     assert client.patch(f"/api/models/{model['id']}", json={"name": "   "}).status_code == 400
     assert client.patch(f"/api/models/{model['id']}", json={"name": "x" * 201}).status_code == 400
     assert client.patch("/api/models/missing", json={"name": "x"}).status_code == 404
