@@ -243,7 +243,18 @@ def _run_prediction(record: dict[str, Any], model: Any, df: pd.DataFrame) -> tup
 
 def create_app(store: Store | None = None) -> FastAPI:
     store = store or Store()
-    app = FastAPI(title="ML Studio", version=__version__)
+    app = FastAPI(
+        title="ML Studio",
+        version=__version__,
+        description="Локальный визуальный конструктор ML-пайплайнов: графы блоков, SQL-источники, обучение и дообучение моделей, метамодели, инференс.",
+        openapi_tags=[
+            {"name": "system", "description": "Служебные эндпоинты и справочники блоков/СУБД."},
+            {"name": "projects", "description": "Проекты, графы, экспорт и импорт JSON."},
+            {"name": "connections", "description": "Подключения к SQL-базам (пароль только через MLSTUDIO_* env)."},
+            {"name": "models", "description": "Библиотека сохранённых моделей и REST-инференс."},
+            {"name": "runs", "description": "Запуски пайплайна, история, отмена и preview узлов."},
+        ],
+    )
     app.state.store = store
     cors_origins = [
         item.strip()
@@ -271,54 +282,54 @@ def create_app(store: Store | None = None) -> FastAPI:
         graph = Graph.model_validate(project["graph"])
         return validate_graph(graph, store)
 
-    @app.get("/api/health")
+    @app.get("/api/health", tags=["system"], summary="Проверка состояния")
     def health() -> dict[str, Any]:
         return {"status": "ok", "version": __version__, "data_dir": str(store.data_dir)}
 
-    @app.get("/api/blocks")
+    @app.get("/api/blocks", tags=["system"], summary="Справочник блоков")
     def blocks() -> list[dict[str, Any]]:
         return block_defs_for_api()
 
-    @app.get("/api/db-kinds")
+    @app.get("/api/db-kinds", tags=["system"], summary="Поддерживаемые СУБД")
     def db_kinds() -> list[dict[str, Any]]:
         return db_kinds_for_api()
 
     # ---------- projects ----------
-    @app.get("/api/projects")
+    @app.get("/api/projects", tags=["projects"], summary="Список проектов")
     def list_projects() -> list[dict[str, Any]]:
         return store.list_projects()
 
-    @app.post("/api/projects")
+    @app.post("/api/projects", tags=["projects"], summary="Создать проект")
     def create_project(body: ProjectCreate) -> dict[str, Any]:
         name = body.name.strip() or "Новый проект"
         project = store.create_project(name)
         return {"project": project, "validation": validate_project(project)}
 
-    @app.get("/api/projects/{project_id}")
+    @app.get("/api/projects/{project_id}", tags=["projects"], summary="Получить проект и валидацию")
     def get_project(project_id: str) -> dict[str, Any]:
         project = project_or_404(project_id)
         return {"project": project, "validation": validate_project(project)}
 
-    @app.put("/api/projects/{project_id}/graph")
+    @app.put("/api/projects/{project_id}/graph", tags=["projects"], summary="Сохранить граф проекта")
     def save_graph(project_id: str, graph: Graph) -> dict[str, Any]:
         project_or_404(project_id)
         project = store.update_project_graph(project_id, graph_to_payload(graph))
         validation = validate_project(project)  # type: ignore[arg-type]
         return {"project": project, "validation": validation}
 
-    @app.patch("/api/projects/{project_id}")
+    @app.patch("/api/projects/{project_id}", tags=["projects"], summary="Переименовать проект")
     def rename_project(project_id: str, body: RenameBody) -> dict[str, Any]:
         project_or_404(project_id)
         project = store.rename_project(project_id, body.name.strip() or "Проект")
         return {"project": project}
 
-    @app.delete("/api/projects/{project_id}")
+    @app.delete("/api/projects/{project_id}", tags=["projects"], summary="Удалить проект")
     def delete_project(project_id: str) -> dict[str, Any]:
         project_or_404(project_id)
         store.delete_project(project_id)
         return {"ok": True}
 
-    @app.post("/api/projects/import")
+    @app.post("/api/projects/import", tags=["projects"], summary="Импортировать JSON-экспорт проекта")
     def import_project(body: Any = Body(...)) -> dict[str, Any]:
         try:
             return import_project_document(store, body)
@@ -326,7 +337,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
 
     # ---------- connections ----------
-    @app.get("/api/connections")
+    @app.get("/api/connections", tags=["connections"], summary="Список подключений")
     def list_connections() -> list[dict[str, Any]]:
         items = []
         for conn in store.list_connections():
@@ -336,7 +347,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             items.append(safe)
         return items
 
-    @app.post("/api/connections")
+    @app.post("/api/connections", tags=["connections"], summary="Добавить подключение")
     def add_connection(body: ConnectionCreate) -> dict[str, Any]:
         try:
             kind = normalize_db_kind(body.kind)
@@ -360,13 +371,13 @@ def create_app(store: Store | None = None) -> FastAPI:
         data["database"] = body.database.strip() if body.database else None
         return store.add_connection(data)
 
-    @app.delete("/api/connections/{connection_id}")
+    @app.delete("/api/connections/{connection_id}", tags=["connections"], summary="Удалить подключение")
     def delete_connection(connection_id: str) -> dict[str, Any]:
         store.delete_connection(connection_id)
         return {"ok": True}
 
     # ---------- models ----------
-    @app.get("/api/models")
+    @app.get("/api/models", tags=["models"], summary="Список сохранённых моделей")
     def list_models(project_id: str | None = None) -> list[dict[str, Any]]:
         models = store.list_models(project_id)
         return [
@@ -388,7 +399,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             for m in models
         ]
 
-    @app.get("/api/models/{model_id}")
+    @app.get("/api/models/{model_id}", tags=["models"], summary="Модель, метаданные и важность признаков")
     def get_model(model_id: str) -> dict[str, Any]:
         record = store.get_model(model_id)
         if not record:
@@ -426,7 +437,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                 pass
         return _jsonable(result)
 
-    @app.patch("/api/models/{model_id}")
+    @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание и теги")
     def update_model(model_id: str, body: ModelUpdate) -> dict[str, Any]:
         if not store.get_model(model_id):
             raise HTTPException(404, "Модель не найдена")
@@ -474,13 +485,18 @@ def create_app(store: Store | None = None) -> FastAPI:
             "tags": meta.get("tags", []),
         }
 
-    @app.delete("/api/models/{model_id}")
+    @app.delete("/api/models/{model_id}", tags=["models"], summary="Удалить модель и артефакт")
     def delete_model(model_id: str) -> dict[str, Any]:
         if not store.delete_model(model_id):
             raise HTTPException(404, "Модель не найдена")
         return {"ok": True}
 
-    @app.post("/api/models/{model_id}/predict")
+    @app.post(
+        "/api/models/{model_id}/predict",
+        tags=["models"],
+        summary="Инференс JSON-записями",
+        description="Принимает один JSON-объект, список записей или поле records (до 10000 записей). Числовые признаки проверяются на NaN/Inf; ошибки содержат построчные детали.",
+    )
     def predict_model(model_id: str, body: Any = Body(...)) -> dict[str, Any]:
         record = store.get_model(model_id)
         if not record:
@@ -512,7 +528,12 @@ def create_app(store: Store | None = None) -> FastAPI:
             }
         )
 
-    @app.post("/api/models/{model_id}/predict/csv")
+    @app.post(
+        "/api/models/{model_id}/predict/csv",
+        tags=["models"],
+        summary="Пакетный инференс CSV/JSONL",
+        description="Принимает CSV/JSONL текстом (text/csv, application/x-ndjson) или файлом в multipart-поле file (до 5 МБ, до 10000 строк). Возвращает CSV с prediction и proba_<класс> для классификации.",
+    )
     async def predict_model_csv(model_id: str, request: Request) -> Response:
         record = store.get_model(model_id)
         if not record:
@@ -573,7 +594,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
 
     # ---------- runs ----------
-    @app.post("/api/projects/{project_id}/run")
+    @app.post("/api/projects/{project_id}/run", tags=["runs"], summary="Запустить пайплайн")
     def start_run(project_id: str, body: RunBody) -> dict[str, Any]:
         project = project_or_404(project_id)
         graph = Graph.model_validate(project["graph"])
@@ -611,14 +632,14 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(500, f"Не удалось запустить worker: {exc}")
         return {"run_id": run_id, "status": "queued"}
 
-    @app.get("/api/runs/{run_id}")
+    @app.get("/api/runs/{run_id}", tags=["runs"], summary="Статус запуска")
     def get_run(run_id: str) -> dict[str, Any]:
         run = store.get_run(run_id)
         if not run:
             raise HTTPException(404, "Запуск не найден")
         return run
 
-    @app.post("/api/runs/{run_id}/cancel")
+    @app.post("/api/runs/{run_id}/cancel", tags=["runs"], summary="Отменить запуск")
     def cancel_run(run_id: str) -> dict[str, Any]:
         run = store.get_run(run_id)
         if not run:
@@ -642,13 +663,13 @@ def create_app(store: Store | None = None) -> FastAPI:
                 store.update_run_node(run_id, nid, status="cancelled")
         return {"ok": True, "status": "cancelled"}
 
-    @app.get("/api/projects/{project_id}/runs")
+    @app.get("/api/projects/{project_id}/runs", tags=["runs"], summary="История запусков")
     def list_runs(project_id: str, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
         project_or_404(project_id)
         return store.list_runs(project_id, limit=limit)
 
     # ---------- preview ----------
-    @app.get("/api/projects/{project_id}/nodes/{node_id}/preview")
+    @app.get("/api/projects/{project_id}/nodes/{node_id}/preview", tags=["runs"], summary="Preview таблицы узла")
     def node_preview(
         project_id: str,
         node_id: str,
@@ -721,7 +742,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         }
 
     # ---------- export ----------
-    @app.get("/api/projects/{project_id}/export")
+    @app.get("/api/projects/{project_id}/export", tags=["projects"], summary="Экспорт standalone-скрипта")
     def export_project(project_id: str) -> Response:
         project = project_or_404(project_id)
         graph = Graph.model_validate(project["graph"])
@@ -736,7 +757,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
-    @app.get("/api/projects/{project_id}/export/json")
+    @app.get("/api/projects/{project_id}/export/json", tags=["projects"], summary="Экспорт проекта в JSON")
     def export_project_json(project_id: str) -> Response:
         project = project_or_404(project_id)
         graph = Graph.model_validate(project["graph"])
@@ -756,7 +777,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")
     else:
 
-        @app.get("/")
+        @app.get("/", include_in_schema=False)
         def frontend_missing() -> JSONResponse:
             return JSONResponse(
                 {

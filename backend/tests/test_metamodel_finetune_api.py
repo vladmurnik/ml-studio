@@ -476,6 +476,11 @@ def test_batch_csv_jsonl_inference_and_validation(tmp_path: Path):
     model = next(m for m in store.list_models() if m["node_id"] == "train")
 
     client = TestClient(create_app(store))
+    openapi = client.get("/openapi.json").json()
+    assert openapi["info"]["title"] == "ML Studio"
+    assert openapi["paths"]["/api/models/{model_id}/predict/csv"]["post"]["tags"] == ["models"]
+    assert "multipart" in openapi["paths"]["/api/models/{model_id}/predict/csv"]["post"]["description"]
+    assert openapi["paths"]["/api/health"]["get"]["summary"] == "Проверка состояния"
     endpoint = f"/api/models/{model['id']}/predict/csv"
 
     csv_body = "x1,x2\n5.0,2.0\n0.0,-2.0\n"
