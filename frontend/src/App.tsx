@@ -2987,6 +2987,20 @@ console.log(await res.json());`
                     <span className="feature-chip" key={f}>{f}</span>
                   ))}
                 </div>
+                {((selected.seed !== undefined && selected.seed !== null) ||
+                  Object.keys(selected.hyperparams || {}).length > 0) && (
+                  <div className="model-features">
+                    <span className="muted small">Обучение:</span>
+                    {selected.seed !== undefined && selected.seed !== null && (
+                      <span className="feature-chip">seed: {String(selected.seed)}</span>
+                    )}
+                    {Object.entries(selected.hyperparams || {}).map(([key, value]) => (
+                      <span className="feature-chip" key={key}>
+                        {key}: {typeof value === "object" ? JSON.stringify(value) : String(value)}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {Object.keys(selected.metrics || {}).length > 0 && (
                   <div className="model-importance">
                     <div className="muted small">Метрики оценки</div>

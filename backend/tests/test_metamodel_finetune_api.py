@@ -591,6 +591,8 @@ def test_model_detail_includes_evaluation_metrics(tmp_path: Path):
     info = client.get(f"/api/models/{model['id']}").json()
     assert info["metrics"] == run_data["nodes"]["eval"]["metrics"]
     assert "accuracy" in info["metrics"] and "f1" in info["metrics"]
+    assert info["seed"] == 1
+    assert info["hyperparams"].get("max_iter") == 200
     assert "metrics" not in client.get("/api/models").json()[0]
 
 

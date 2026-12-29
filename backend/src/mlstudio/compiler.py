@@ -769,7 +769,8 @@ def _make_engine(profile):
     main_lines.append('    print("Готово. Результаты: " + os.path.abspath(output_dir))')
     main_lines.append("")
     main_lines.append('if __name__ == "__main__":')
-    main_lines.append("    main()")
+    main_lines.append("    import sys")
+    main_lines.append('    main(sys.argv[1] if len(sys.argv) > 1 else "out")')
 
     code = "\n\n".join(
         [

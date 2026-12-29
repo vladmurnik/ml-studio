@@ -59,6 +59,17 @@ def test_demo_run_cache_and_export(tmp_path: Path):
     exported = json.loads(exported_metrics[0].read_text())
     assert abs(exported["accuracy"] - metrics["accuracy"]) < 1e-9
 
+    custom_dir = workdir / "custom_out"
+    proc_custom = subprocess.run(
+        [sys.executable, str(script), str(custom_dir)],
+        cwd=workdir,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc_custom.returncode == 0, proc_custom.stderr
+    assert list(custom_dir.glob("*.parquet"))
+
     # change split seed: upstream cached, split and downstream recomputed
     changed = project["graph"]
     for node in changed["nodes"]:
