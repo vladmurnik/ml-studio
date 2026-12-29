@@ -573,6 +573,16 @@ def create_app(store: Store | None = None) -> FastAPI:
                 pass
         return _jsonable(result)
 
+    @app.post("/api/models/{model_id}/duplicate", tags=["models"], summary="Дублировать модель")
+    def duplicate_model(model_id: str) -> dict[str, Any]:
+        try:
+            created = store.duplicate_model(model_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if not created:
+            raise HTTPException(404, "Модель не найдена")
+        return {"model": {"id": created["id"], "name": created["name"]}}
+
     @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание и теги")
     def update_model(model_id: str, body: ModelUpdate) -> dict[str, Any]:
         if not store.get_model(model_id):

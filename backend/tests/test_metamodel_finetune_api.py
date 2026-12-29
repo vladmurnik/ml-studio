@@ -650,6 +650,22 @@ def test_model_rename_delete_endpoints(tmp_path: Path):
     assert client.patch(f"/api/models/{model['id']}", json={"name": "   "}).status_code == 400
     assert client.patch(f"/api/models/{model['id']}", json={"name": "x" * 201}).status_code == 400
     assert client.patch("/api/models/missing", json={"name": "x"}).status_code == 404
+    assert client.post("/api/models/missing/duplicate").status_code == 404
+
+    copy_resp = client.post(f"/api/models/{model['id']}/duplicate")
+    assert copy_resp.status_code == 200, copy_resp.text
+    copy_id = copy_resp.json()["model"]["id"]
+    assert copy_id != model["id"]
+    copy_detail = client.get(f"/api/models/{copy_id}").json()
+    assert copy_detail["name"] == "My churn model (копия)"
+    assert copy_detail["parent_model_id"] == model["id"]
+    assert copy_detail["features"] == client.get(f"/api/models/{model['id']}").json()["features"]
+    copy_artifact = Path(next(m["path"] for m in store.list_models() if m["id"] == copy_id))
+    assert copy_artifact != artifact and copy_artifact.read_bytes() == artifact.read_bytes()
+    assert client.post(f"/api/models/{copy_id}/predict", json={"x1": 1, "x2": 2}).status_code == 200
+    assert client.delete(f"/api/models/{copy_id}").status_code == 200
+    assert not copy_artifact.exists()
+    assert artifact.exists()
 
     deleted = client.delete(f"/api/models/{model['id']}")
     assert deleted.status_code == 200

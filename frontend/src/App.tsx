@@ -2795,6 +2795,24 @@ function ModelsModal({
     }
   }
 
+  async function duplicateSelected() {
+    if (!selected) return;
+    setErr("");
+    try {
+      const res = await api<{ model: { id: string; name: string } }>(
+        `/api/models/${selected.id}/duplicate`,
+        { method: "POST" }
+      );
+      await onRefresh();
+      if (res?.model?.id) {
+        setQuery("");
+        setSelectedId(res.model.id);
+      }
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
+  }
+
   async function deleteSelected() {
     if (!selected) return;
     if (!window.confirm(`Удалить модель «${selected.name}»? Артефакт модели будет удалён без возможности восстановления.`)) return;
@@ -3009,6 +3027,9 @@ console.log(await res.json());`
                     </button>
                     <button type="button" className="ghost small" onClick={editTags}>
                       Теги
+                    </button>
+                    <button type="button" className="ghost small" onClick={duplicateSelected}>
+                      Дублировать
                     </button>
                     <button type="button" className="ghost danger-text small" onClick={deleteSelected}>
                       Удалить

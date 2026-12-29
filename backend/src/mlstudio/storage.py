@@ -538,6 +538,38 @@ class Store:
             )
         return self.get_model(model_id)
 
+    def duplicate_model(self, model_id: str) -> dict[str, Any] | None:
+        record = self.get_model(model_id)
+        if not record:
+            return None
+        source = Path(str(record.get("path") or ""))
+        if not source.is_file():
+            raise FileNotFoundError("Файл модели не найден")
+        new_id = "model_" + uuid.uuid4().hex[:8]
+        models_dir = self.artifacts_root / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        dest = models_dir / f"{new_id}.joblib"
+        shutil.copy2(source, dest)
+        meta = dict(record.get("meta") or {})
+        meta["parent_model_id"] = record["id"]
+        Path(str(dest) + ".meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        name = f"{record['name']} (копия)"[:200]
+        return self.add_model(
+            {
+                "id": new_id,
+                "project_id": record.get("project_id"),
+                "node_id": record.get("node_id"),
+                "run_id": record.get("run_id"),
+                "name": name,
+                "model_type": record["model_type"],
+                "task": record["task"],
+                "target": record["target"],
+                "features": record.get("features", []),
+                "meta": meta,
+                "path": str(dest),
+            }
+        )
+
     def delete_model(self, model_id: str) -> bool:
         record = self.get_model(model_id)
         if not record:
