@@ -421,6 +421,11 @@ def test_api_flow(tmp_path: Path):
     assert conn.status_code == 200
     conn_id = conn.json()["id"]
     assert any(c["id"] == conn_id for c in client.get("/api/connections").json())
+    tested = client.post(f"/api/connections/{conn_id}/test")
+    assert tested.status_code == 200
+    assert tested.json()["ok"] is True
+    assert "SQLite" in tested.json()["message"]
+    assert client.post("/api/connections/missing/test").status_code == 404
     updated = client.put(
         f"/api/connections/{conn_id}",
         json={
@@ -434,6 +439,9 @@ def test_api_flow(tmp_path: Path):
     assert updated.json()["name"] == "Renamed SQLite"
     listed_conn = next(c for c in client.get("/api/connections").json() if c["id"] == conn_id)
     assert listed_conn["database"] == str(tmp_path / "other.sqlite")
+    missing_file = client.post(f"/api/connections/{conn_id}/test").json()
+    assert missing_file["ok"] is False
+    assert "не найден" in missing_file["message"]
     assert (
         client.put(
             f"/api/connections/{conn_id}",

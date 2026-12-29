@@ -3192,6 +3192,7 @@ function ConnectionsModal({
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [editingId, setEditingId] = useState("");
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const kindInfo = kinds.find((k) => k.kind === kind);
   const isFile = !!kindInfo?.file;
 
@@ -3246,6 +3247,17 @@ function ConnectionsModal({
     }
   }
 
+  async function testConnection(id: string) {
+    try {
+      const res = await api<{ ok: boolean; message: string }>(`/api/connections/${id}/test`, {
+        method: "POST",
+      });
+      setTestResults((prev) => ({ ...prev, [id]: res }));
+    } catch (e) {
+      setTestResults((prev) => ({ ...prev, [id]: { ok: false, message: errorMessage(e) } }));
+    }
+  }
+
   async function remove(id: string, label: string) {
     if (!window.confirm(`Удалить подключение «${label}»?`)) return;
     try {
@@ -3281,8 +3293,18 @@ function ConnectionsModal({
                   {c.password_env ? ` · пароль из $${c.password_env}` : ""}
                   {c.options ? ` · параметры: ${c.options}` : ""}
                 </div>
+                {testResults[c.id] && (
+                  <div className={`connection-test ${testResults[c.id].ok ? "ok" : "err"}`}>
+                    {testResults[c.id].message}
+                  </div>
+                )}
               </div>
               <div className="connection-actions">
+                {(c.kind === "sqlite" || c.kind === "duckdb") && (
+                  <button className="ghost small" onClick={() => testConnection(c.id)}>
+                    Проверить
+                  </button>
+                )}
                 <button className="ghost small" onClick={() => startEdit(c)}>
                   Изменить
                 </button>

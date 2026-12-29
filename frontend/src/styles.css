@@ -2752,6 +2752,19 @@ code {
   align-items: center;
 }
 
+.connection-test {
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.connection-test.ok {
+  color: var(--green);
+}
+
+.connection-test.err {
+  color: var(--red);
+}
+
 .models-search {
   width: 100%;
   margin-bottom: 4px;

@@ -111,6 +111,36 @@ def _validated_connection(body: ConnectionCreate) -> dict[str, Any]:
     return data
 
 
+def _test_connection_profile(conn: dict[str, Any]) -> dict[str, Any]:
+    kind = normalize_db_kind(conn.get("kind") or "sqlite")
+    database = str(conn.get("database") or "").strip()
+    if not database:
+        return {"ok": False, "message": "Не указана база или путь к файлу БД"}
+    if kind not in ("sqlite", "duckdb"):
+        return {"ok": False, "message": "Локальная проверка доступна только для SQLite и DuckDB"}
+    path = Path(database)
+    if not path.is_file():
+        return {"ok": False, "message": f"Файл {kind} не найден: {database}"}
+    try:
+        if kind == "sqlite":
+            import sqlite3
+
+            con = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=5)
+            try:
+                con.execute("SELECT 1").fetchone()
+            finally:
+                con.close()
+            return {"ok": True, "message": "SQLite доступна для чтения"}
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            con.execute("SELECT 1").fetchone()
+        finally:
+            con.close()
+        return {"ok": True, "message": "DuckDB доступна для чтения"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Не удалось открыть {kind}: {exc}"}
+
+
 def _jsonable(value: Any) -> Any:
     if value is None:
         return None
@@ -409,6 +439,13 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.post("/api/connections", tags=["connections"], summary="Добавить подключение")
     def add_connection(body: ConnectionCreate) -> dict[str, Any]:
         return store.add_connection(_validated_connection(body))
+
+    @app.post("/api/connections/{connection_id}/test", tags=["connections"], summary="Проверить подключение")
+    def test_connection(connection_id: str) -> dict[str, Any]:
+        conn = store.get_connection(connection_id)
+        if not conn:
+            raise HTTPException(404, "Подключение не найдено")
+        return _test_connection_profile(conn)
 
     @app.put("/api/connections/{connection_id}", tags=["connections"], summary="Обновить подключение")
     def update_connection(connection_id: str, body: ConnectionCreate) -> dict[str, Any]:
