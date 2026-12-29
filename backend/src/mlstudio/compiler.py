@@ -315,17 +315,19 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             p = params_map.get(node.id, {})
             mid = p.get("model_id") or ""
             rec = store.get_model(mid) if mid else None
-            if rec and Path(rec["path"]).is_file():
-                meta_text = ""
-                meta_path = Path(str(rec["path"]) + ".meta.json")
-                if meta_path.is_file():
-                    meta_text = meta_path.read_text(encoding="utf-8")
-                model_artifacts[mid] = {
-                    "artifact_b64": base64.b64encode(Path(rec["path"]).read_bytes()).decode("ascii"),
-                    "meta_text": meta_text,
-                }
-            else:
-                model_artifacts[mid] = {"artifact_b64": "", "meta_text": "{}"}
+            if not rec:
+                raise ValueError(f"Сохранённая модель не найдена: {mid}")
+            artifact_path = Path(str(rec.get("path") or ""))
+            if not artifact_path.is_file():
+                raise ValueError(f"Файл сохранённой модели не найден: {mid}")
+            meta_text = ""
+            meta_path = Path(str(artifact_path) + ".meta.json")
+            if meta_path.is_file():
+                meta_text = meta_path.read_text(encoding="utf-8")
+            model_artifacts[mid] = {
+                "artifact_b64": base64.b64encode(artifact_path.read_bytes()).decode("ascii"),
+                "meta_text": meta_text,
+            }
 
     model_imports: dict[str, list[str]] = {}
     for info in MODEL_TYPES.values():
@@ -508,6 +510,7 @@ def _make_engine(profile):
                 username=profile.get("username") or None,
                 password=password or None,
                 host=profile.get("host") or None,
+                port=port,
                 database=str(database),
                 query={str(k): str(v) for k, v in options.items()},
             )

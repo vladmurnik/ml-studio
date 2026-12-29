@@ -200,7 +200,46 @@ def test_import_rejects_bad_format_version_and_broken_graph(tmp_path: Path):
     response = client.post("/api/projects/import", json=missing_id_graph)
     assert response.status_code == 400
 
+    # Invalid edge row selection is rejected at import time.
+    bad_rows_graph = {
+        "format": "mlstudio.project",
+        "version": 1,
+        "project": {
+            "name": "Bad rows",
+            "graph": {
+                "nodes": [
+                    {"id": "src", "type": "sql_source", "params": {"connection_id": "c", "query": "SELECT 1 AS x"}, "position": {"x": 0, "y": 0}},
+                    {"id": "cp", "type": "checkpoint", "params": {}, "position": {"x": 0, "y": 0}},
+                ],
+                "edges": [
+                    {
+                        "id": "e",
+                        "source": "src",
+                        "sourceHandle": "out",
+                        "target": "cp",
+                        "targetHandle": "in",
+                        "rows_mode": "all",
+                        "row_limit": 3,
+                    }
+                ],
+            },
+        },
+        "connections": [],
+    }
+    response = client.post("/api/projects/import", json=bad_rows_graph)
+    assert response.status_code == 400
     assert len(target.list_projects()) == before
+
+    # JSON export refuses structurally invalid graphs.
+    bad_project = target.create_project(
+        "Broken",
+        {
+            "nodes": [{"id": "n", "type": "no_such_block", "params": {}, "position": {"x": 0, "y": 0}}],
+            "edges": [],
+        },
+    )
+    export_bad = client.get(f"/api/projects/{bad_project['id']}/export/json")
+    assert export_bad.status_code == 400
 
 
 def test_import_does_not_overwrite_existing_connection(tmp_path: Path):

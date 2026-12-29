@@ -536,6 +536,24 @@ def test_run_order_and_cancelled_worker_guard(tmp_path: Path):
     assert run["status"] == "cancelled"
     assert all(n["status"] == "cancelled" for n in run["nodes"].values())
 
+    # Cancel racing between worker's initial read and claim must not overwrite cancelled.
+    r4 = store.create_run("demo", project["graph"])
+    original_get_run = store.get_run
+
+    def racing_get_run(run_id):
+        result = original_get_run(run_id)
+        if run_id == r4["id"]:
+            store.update_run(run_id, status="cancelled", finished_at="2026-01-01T00:00:00+00:00")
+        return result
+
+    store.get_run = racing_get_run  # type: ignore[method-assign]
+    try:
+        assert execute_run(r4["id"], store) == 0
+    finally:
+        store.get_run = original_get_run  # type: ignore[method-assign]
+    assert store.get_run(r4["id"])["status"] == "cancelled"
+    assert not (store.runs_root / r4["id"]).exists()
+
 
 def test_preview_project_scope_and_project_delete_cleanup(tmp_path: Path):
     import sqlite3
@@ -940,6 +958,40 @@ def test_empty_sql_schema_union_types_right_join_and_validation_guards(tmp_path:
     )
     assert eng.url.database == "ORCL"
     eng.dispose()
+    # Snowflake honors configured port.
+    sf = db_engine_from_profile(
+        {"kind": "snowflake", "host": "acct", "port": 443, "database": "db", "username": "u"}
+    )
+    assert sf.url.port == 443
+    sf.dispose()
+    # Array and interval types are not numeric features.
+    from mlstudio.blocks import is_numeric_type
+
+    for non_numeric in ("INTEGER[]", "BOOLEAN[]", "INTERVAL", "VARCHAR"):
+        assert not is_numeric_type(non_numeric), non_numeric
+    for numeric in ("BIGINT", "DOUBLE", "DECIMAL(10,2)", "BOOLEAN"):
+        assert is_numeric_type(numeric), numeric
+
+    # JOIN with differently named keys keeps both key columns and their values.
+    diff_join = {
+        "nodes": [
+            src("left", "SELECT id, lv FROM l"),
+            src("right", "SELECT id AS rid, rv FROM r"),
+            {"id": "j", "type": "join", "params": {"how": "right", "left_on": "id", "right_on": "rid"}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "left", "sourceHandle": "out", "target": "j", "targetHandle": "left"},
+            {"id": "e2", "source": "right", "sourceHandle": "out", "target": "j", "targetHandle": "right"},
+        ],
+    }
+    djv = validate_graph(Graph.model_validate(diff_join), store)
+    assert djv["ok"], djv["errors"]
+    assert [c["name"] for c in djv["schemas"]["j"]["out"]] == ["id", "lv", "rid", "rv"]
+    djr = store.create_run(store.create_project("JD", diff_join)["id"], diff_join)
+    assert execute_run(djr["id"], store) == 0
+    djd = pd.read_parquet(store.get_run(djr["id"])["nodes"]["j"]["outputs"]["out"])
+    assert djd["rid"].tolist() == [2.0] and djd["rv"].tolist() == ["R"]
+    assert pd.isna(djd["id"].iloc[0])
 
 
 def test_positive_proba_and_conditional_estimators(tmp_path: Path):

@@ -9,6 +9,8 @@ from .blocks import (
     BlockError,
     connection_options_json,
     db_kinds_for_api,
+    edge_rows_error,
+    edge_rows_spec,
     normalize_db_kind,
     safe_connection_options_json,
     safe_password_env,
@@ -169,6 +171,20 @@ def _structural_errors(graph: Graph) -> list[str]:
             continue
         if out_port["type"] != in_port["type"]:
             errors.append(f"Ребро {edge.id}: несовместимые типы портов: {out_port['type']} и {in_port['type']}")
+            continue
+        rows = edge_rows_spec(edge)
+        row_err = edge_rows_error(rows)
+        if row_err:
+            errors.append(f"Ребро {edge.id}: {row_err}")
+            continue
+        if in_port["type"] != "table" and (
+            edge.columns
+            or rows["mode"] != "all"
+            or rows["limit"] is not None
+            or rows["offset"] != 0
+            or rows["filter"]
+        ):
+            errors.append(f"Ребро {edge.id}: выбор колонок и строк недоступен для порта модели")
             continue
         key = (edge.target, edge.targetHandle)
         if key in incoming:

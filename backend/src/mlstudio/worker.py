@@ -80,7 +80,8 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
     graph_dict = store.get_run_graph(run_id) or {"nodes": [], "edges": []}
     graph = Graph.model_validate(graph_dict)
     nodes = {n.id: n for n in graph.nodes}
-    store.update_run(run_id, status="running", started_at=now_iso(), pid=os.getpid())
+    if not store.mark_run_running(run_id, now_iso(), os.getpid()):
+        return 0 if store.get_run(run_id) is not None else 1
 
     try:
         validation = validate_graph(graph, store)

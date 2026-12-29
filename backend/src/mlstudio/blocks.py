@@ -623,9 +623,14 @@ def parse_hyperparams(raw: str) -> dict[str, Any]:
 
 
 def is_numeric_type(t: str) -> bool:
-    u = (t or "").upper()
+    u = (t or "").strip().upper()
+    if "[" in u or "]" in u:
+        return False
+    base = u.split("(", 1)[0].strip()
+    if base.startswith("INTERVAL"):
+        return False
     return any(
-        u.startswith(p)
+        base.startswith(p)
         for p in (
             "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
             "UINTEGER", "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC",
@@ -799,10 +804,11 @@ def db_engine_from_profile(profile: dict[str, Any]):
     database = profile.get("database")
     if not database:
         raise BlockError("Не указана база данных или путь к файлу")
-    if kind == "sqlite":
-        return create_engine("sqlite:///" + str(database))
-    if kind == "duckdb":
-        return create_engine("duckdb:///" + str(database))
+    if kind in ("sqlite", "duckdb"):
+        if not os.path.isfile(str(database)):
+            raise BlockError(f"Файл базы данных не найден: {database}")
+        scheme = "sqlite" if kind == "sqlite" else "duckdb"
+        return create_engine(f"{scheme}:///" + str(database))
     options = safe_connection_options_dict(profile.get("options"))
     password_env = safe_password_env(profile.get("password_env"))
     password = os.environ.get(password_env or "", "")
@@ -832,6 +838,7 @@ def db_engine_from_profile(profile: dict[str, Any]):
             username=profile.get("username") or None,
             password=password or None,
             host=profile.get("host") or None,
+            port=port,
             database=str(database),
             query=query,
         )
@@ -868,6 +875,8 @@ def _type_from_scalar(value: Any) -> str:
 
 def _normalize_db_type(raw: str) -> str:
     t = (raw or "").strip().upper()
+    if "[" in t or "]" in t:
+        return t
     if t.startswith("BOOL") or t == "BIT":
         return "BOOLEAN"
     if any(
@@ -1539,14 +1548,14 @@ def build_sql(
         if input_schemas and "left" in input_schemas and "right" in input_schemas:
             left_names = [c["name"] for c in input_schemas["left"]]
             right_names = [c["name"] for c in input_schemas["right"]]
-            duplicate_keys = set(left_names) & set(right_names) & set(right_on)
+            same_name_keys = set(left_on) & set(right_on) & set(left_names) & set(right_names)
             left_parts = []
             for name in left_names:
-                if name in duplicate_keys:
+                if name in same_name_keys:
                     left_parts.append(f"COALESCE(l.{q(name)}, r.{q(name)}) AS {q(name)}")
                 else:
                     left_parts.append(f"l.{q(name)}")
-            right_parts = [f"r.{q(name)}" for name in right_names if name not in right_on]
+            right_parts = [f"r.{q(name)}" for name in right_names if name not in same_name_keys]
             return {
                 "out": f"SELECT {', '.join(left_parts + right_parts)} FROM {rel['left']} AS l {join_kw} {rel['right']} AS r ON {cond}"
             }
@@ -1771,16 +1780,20 @@ def infer_schemas(
         if not isinstance(left, list) or not isinstance(right, list):
             raise BlockError("Нужны обе входные таблицы")
         if block_type == "join":
-            right_on = set(split_csv(params.get("right_on") or ""))
+            left_on_list = split_csv(params.get("left_on") or "")
+            right_on_list = split_csv(params.get("right_on") or "")
+            left_on = set(left_on_list)
+            right_on = set(right_on_list)
+            same_name_keys = left_on & right_on
             left_names = {c["name"] for c in left}
             right_names = {c["name"] for c in right}
             for c in right:
-                if c["name"] not in right_on and c["name"] in left_names:
+                if c["name"] in left_names and c["name"] not in same_name_keys:
                     raise BlockError(f"Конфликт имён колонок в JOIN: {c['name']}. Переименуйте колонку до JOIN")
-            for key in split_csv(params.get("left_on") or ""):
+            for key in left_on_list:
                 if key not in left_names:
                     raise BlockError(f"Ключ слева не найден: {key}")
-            for key in right_on:
+            for key in right_on_list:
                 if key not in right_names:
                     raise BlockError(f"Ключ справа не найден: {key}")
             return {"out": _describe_with_duckdb(block_type, params, {"left": left, "right": right})}
@@ -1823,6 +1836,8 @@ def infer_schemas(
             raise BlockError(f"Для регрессии target должен быть числовым, а не {target_type}")
         features = split_csv(params.get("features") or "")
         if features:
+            if target in features:
+                raise BlockError(f"Признак не может совпадать с целевой колонкой: {target}")
             for f in features:
                 ft = _col_type(schema, f)
                 if ft is None:
@@ -1897,6 +1912,8 @@ def infer_schemas(
         record = store.get_model(model_id)
         if not record:
             raise BlockError("Сохранённая модель не найдена")
+        if not os.path.isfile(str(record.get("path") or "")):
+            raise BlockError(f"Файл сохранённой модели не найден: {model_id}")
         return {"model": _model_info_from_record(record)}
 
     if block_type == "checkpoint":

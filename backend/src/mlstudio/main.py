@@ -34,7 +34,12 @@ from .blocks import (
 )
 from .compiler import compile_graph
 from .graph import Graph, graph_to_payload, validate_graph
-from .project_io import ProjectImportError, export_project_document, import_project_document
+from .project_io import (
+    ProjectImportError,
+    _structural_errors,
+    export_project_document,
+    import_project_document,
+)
 from .storage import Store, now_iso
 
 
@@ -397,6 +402,10 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.get("/api/projects/{project_id}/export/json")
     def export_project_json(project_id: str) -> Response:
         project = project_or_404(project_id)
+        graph = Graph.model_validate(project["graph"])
+        structural = _structural_errors(graph)
+        if structural:
+            raise HTTPException(400, {"message": "Граф структурно невалиден", "errors": structural})
         document = export_project_document(store, project)
         filename = f"mlstudio_project_{project_id}.json"
         return JSONResponse(

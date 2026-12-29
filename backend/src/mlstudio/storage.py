@@ -335,6 +335,14 @@ class Store:
         with self.connect() as conn:
             conn.execute(f"UPDATE runs SET {cols} WHERE id = ?", values)
 
+    def mark_run_running(self, run_id: str, started_at: str, pid: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE runs SET status = 'running', started_at = ?, pid = ? WHERE id = ? AND status = 'queued'",
+                (started_at, pid, run_id),
+            )
+            return cur.rowcount > 0
+
     def update_run_node(self, run_id: str, node_id: str, **fields: Any) -> None:
         if "outputs" in fields:
             fields["outputs_json"] = json.dumps(fields.pop("outputs"), ensure_ascii=False)
