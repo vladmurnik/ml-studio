@@ -1874,6 +1874,17 @@ code {
   min-height: 0;
 }
 
+.preview-summary {
+  margin-top: 10px;
+}
+
+.preview-summary summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
 .preview-meta {
   display: flex;
   flex-wrap: wrap;

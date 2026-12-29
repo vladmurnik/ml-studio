@@ -873,6 +873,12 @@ def create_app(store: Store | None = None) -> FastAPI:
             total = con.sql(f"SELECT COUNT(*) FROM read_parquet({p})").fetchall()[0][0]
             rows = con.sql(f"SELECT * FROM read_parquet({p}) LIMIT {int(limit)}").fetchall()
             rows = [[_jsonable(v) for v in row] for row in rows]
+            summary_rel = con.sql(f"SUMMARIZE SELECT * FROM read_parquet({p})")
+            summary_rows = summary_rel.fetchall()
+            summary = [
+                {key: _jsonable(value) for key, value in zip(summary_rel.columns, row)}
+                for row in summary_rows
+            ]
         finally:
             con.close()
         return {
@@ -883,6 +889,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "rows": rows,
             "total_rows": int(total),
             "limit": limit,
+            "summary": summary,
             "metrics": node_run.get("metrics"),
             "stale": node_run.get("stale", False),
         }

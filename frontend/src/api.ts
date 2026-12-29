@@ -153,6 +153,7 @@ export type Preview = {
   rows?: any[][];
   total_rows?: number;
   limit?: number;
+  summary?: Record<string, unknown>[];
   metrics?: Record<string, number> | null;
   stale?: boolean;
   meta?: any;

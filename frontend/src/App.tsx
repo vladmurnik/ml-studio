@@ -2513,6 +2513,39 @@ function ResultPanel({
                   </tbody>
                 </table>
               </div>
+              {(preview.summary || []).length > 0 && (
+                <details className="preview-summary">
+                  <summary>Профиль колонок</summary>
+                  <div className="table-scroll">
+                    <table className="preview-table">
+                      <thead>
+                        <tr>
+                          <th>Колонка</th>
+                          <th>Тип</th>
+                          <th>Уникальных</th>
+                          <th>Пропуски</th>
+                          <th>Мин</th>
+                          <th>Макс</th>
+                          <th>Среднее</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(preview.summary || []).map((s, i) => (
+                          <tr key={String(s.column_name ?? i)}>
+                            <td>{formatCell(s.column_name)}</td>
+                            <td>{formatCell(s.column_type)}</td>
+                            <td>{formatCell(s.approx_unique)}</td>
+                            <td>{s.null_percentage === null || s.null_percentage === undefined ? "—" : `${Number(s.null_percentage).toFixed(1)}%`}</td>
+                            <td>{formatCell(s.min)}</td>
+                            <td>{formatCell(s.max)}</td>
+                            <td>{s.avg === null || s.avg === undefined ? "—" : formatCell(Number(s.avg))}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              )}
             </div>
           )}
           {preview.kind === "model" && (

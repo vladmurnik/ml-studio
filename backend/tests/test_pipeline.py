@@ -400,6 +400,9 @@ def test_api_flow(tmp_path: Path):
     assert preview["total_rows"] == 260
     assert len(preview["rows"]) == 5
     assert preview["columns"][0]["name"] == "customer_id"
+    summary = {item["column_name"]: item for item in preview["summary"]}
+    assert summary["customer_id"]["approx_unique"] >= 250
+    assert summary["customer_id"]["count"] == 260
     csv_export = client.get(f"/api/projects/demo/nodes/fill_age/preview.csv?run_id={run_id}")
     assert csv_export.status_code == 200
     csv_lines = csv_export.text.strip().splitlines()
