@@ -758,6 +758,16 @@ def create_app(store: Store | None = None) -> FastAPI:
                 store.update_run_node(run_id, nid, status="cancelled")
         return {"ok": True, "status": "cancelled"}
 
+    @app.delete("/api/runs/{run_id}", tags=["runs"], summary="Удалить запуск из истории")
+    def delete_run(run_id: str) -> dict[str, Any]:
+        try:
+            deleted = store.delete_run(run_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not deleted:
+            raise HTTPException(404, "Запуск не найден")
+        return {"ok": True}
+
     @app.get("/api/projects/{project_id}/runs", tags=["runs"], summary="История запусков")
     def list_runs(project_id: str, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
         project_or_404(project_id)

@@ -453,6 +453,19 @@ class Store:
             )
         return result
 
+    def delete_run(self, run_id: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute("SELECT id, status FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                return False
+            if row["status"] in ("queued", "running"):
+                raise ValueError("Нельзя удалить активный запуск")
+            conn.execute("DELETE FROM run_nodes WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM run_metrics WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+        shutil.rmtree(self.runs_root / safe_path_component(run_id), ignore_errors=True)
+        return True
+
     def latest_run_success(self, project_id: str) -> str | None:
         with self.connect() as conn:
             row = conn.execute(

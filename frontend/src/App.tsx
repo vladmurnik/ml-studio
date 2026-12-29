@@ -1865,6 +1865,20 @@ function ProjectEditor({
               activeRunId={activeRunId}
               busy={running}
               onReload={loadHistory}
+              onDelete={async (id) => {
+                if (!window.confirm("Удалить запуск из истории? Сохранённые модели и кэш останутся.")) return;
+                try {
+                  await api(`/api/runs/${id}`, { method: "DELETE" });
+                  if (activeRunId === id) {
+                    setActiveRunId(null);
+                    setRun(null);
+                    setPreview(null);
+                  }
+                  await loadHistory();
+                } catch (e) {
+                  setError(errorMessage(e));
+                }
+              }}
               onSelect={async (id) => {
                 if (running) return;
                 try {
@@ -2532,12 +2546,14 @@ function HistoryTable({
   busy,
   onReload,
   onSelect,
+  onDelete,
 }: {
   history: RunSummary[];
   activeRunId: string | null;
   busy: boolean;
   onReload: () => Promise<any>;
   onSelect: (id: string) => void;
+  onDelete: (id: string) => void;
 }) {
   const getters = useMemo(() => UnionMetrics(history), [history]);
   const metricKeys = Object.keys(getters);
@@ -2563,6 +2579,7 @@ function HistoryTable({
                 {metricKeys.map((k) => (
                   <th key={k}>{k}</th>
                 ))}
+                <th />
               </tr>
             </thead>
             <tbody>
@@ -2583,6 +2600,21 @@ function HistoryTable({
                     const v = getters[k](h);
                     return <td key={k}>{v === undefined ? "—" : metricValue(v)}</td>;
                   })}
+                  <td>
+                    <button
+                      type="button"
+                      className="ghost danger-text small"
+                      disabled={busy}
+                      title="Удалить запуск из истории"
+                      aria-label="Удалить запуск из истории"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDelete(h.id);
+                      }}
+                    >
+                      Удалить
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>

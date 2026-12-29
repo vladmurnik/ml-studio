@@ -397,6 +397,17 @@ def test_api_flow(tmp_path: Path):
     runs = client.get("/api/projects/demo/runs").json()
     assert len(runs) >= 2
     assert any(r["metrics"] for r in runs)
+    # Completed run can be deleted from history; queued/running runs are protected.
+    removable = runs[-1]["id"]
+    assert client.delete(f"/api/runs/{removable}").json()["ok"] is True
+    assert client.get(f"/api/runs/{removable}").status_code == 404
+    assert len(client.get("/api/projects/demo/runs").json()) == len(runs) - 1
+    active = store.create_run("demo", detail["project"]["graph"])
+    rejected = client.delete(f"/api/runs/{active['id']}")
+    assert rejected.status_code == 409
+    store.update_run(active["id"], status="cancelled")
+    assert client.delete(f"/api/runs/{active['id']}").json()["ok"] is True
+    assert client.delete("/api/runs/missing").status_code == 404
 
     export = client.get("/api/projects/demo/export")
     assert export.status_code == 200
