@@ -2816,3 +2816,15 @@ code {
   font-variant-numeric: tabular-nums;
   color: #9db2d7;
 }
+
+.code-example {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.code-example .code-block {
+  width: 100%;
+  margin: 0;
+}

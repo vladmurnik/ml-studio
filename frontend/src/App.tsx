@@ -2682,6 +2682,23 @@ function ModelsModal({
   const curl = selected
     ? `curl -X POST '${endpoint}' \\\n  -H 'Content-Type: application/json' \\\n  -d '${bodyText.replace(/\n/g, " ")}'`
     : "";
+  const pythonCode = selected
+    ? `import json
+import requests
+
+payload = json.loads(${JSON.stringify(bodyText)})
+response = requests.post(${JSON.stringify(endpoint)}, json=payload, timeout=30)
+response.raise_for_status()
+print(response.json())`
+    : "";
+  const jsCode = selected
+    ? `const res = await fetch(${JSON.stringify(endpoint)}, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(${bodyText.trim()}),
+});
+console.log(await res.json());`
+    : "";
 
   async function copyText(text: string, label: string) {
     try {
@@ -2868,7 +2885,30 @@ function ModelsModal({
                 {result && <pre className="code-block model-api-result">{result}</pre>}
                 <details className="model-curl">
                   <summary>Пример curl</summary>
-                  <pre className="code-block">{curl}</pre>
+                  <div className="code-example">
+                    <button type="button" className="ghost small" onClick={() => copyText(curl, "curl")}>
+                      Копировать
+                    </button>
+                    <pre className="code-block">{curl}</pre>
+                  </div>
+                </details>
+                <details className="model-curl">
+                  <summary>Пример Python (requests)</summary>
+                  <div className="code-example">
+                    <button type="button" className="ghost small" onClick={() => copyText(pythonCode, "Python-пример")}>
+                      Копировать
+                    </button>
+                    <pre className="code-block">{pythonCode}</pre>
+                  </div>
+                </details>
+                <details className="model-curl">
+                  <summary>Пример JavaScript (fetch)</summary>
+                  <div className="code-example">
+                    <button type="button" className="ghost small" onClick={() => copyText(jsCode, "JS-пример")}>
+                      Копировать
+                    </button>
+                    <pre className="code-block">{jsCode}</pre>
+                  </div>
                 </details>
               </div>
             )}
