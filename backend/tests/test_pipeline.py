@@ -414,6 +414,15 @@ def test_api_flow(tmp_path: Path):
     eval_preview = client.get(f"/api/projects/demo/nodes/evaluate_model/preview?run_id={run_id}").json()
     assert eval_preview["metrics"]["accuracy"] > 0.5
     assert "prediction" in [c["name"] for c in eval_preview["columns"]]
+    script = client.get(f"/api/runs/{run_id}/script")
+    assert script.status_code == 200
+    assert "def main(output_dir=" in script.text
+    assert "_pipeline.py" in script.headers.get("content-disposition", "")
+    log_resp = client.get(f"/api/runs/{run_id}/log")
+    assert log_resp.status_code == 200
+    assert log_resp.headers["content-type"].startswith("text/plain")
+    assert client.get("/api/runs/missing/script").status_code == 404
+    assert client.get("/api/runs/missing/log").status_code == 404
 
     runs = client.get("/api/projects/demo/runs").json()
     assert len(runs) >= 2
@@ -422,6 +431,7 @@ def test_api_flow(tmp_path: Path):
     removable = runs[-1]["id"]
     assert client.delete(f"/api/runs/{removable}").json()["ok"] is True
     assert client.get(f"/api/runs/{removable}").status_code == 404
+    assert client.get(f"/api/runs/{removable}/script").status_code == 404
     assert len(client.get("/api/projects/demo/runs").json()) == len(runs) - 1
     active = store.create_run("demo", detail["project"]["graph"])
     rejected = client.delete(f"/api/runs/{active['id']}")

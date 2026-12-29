@@ -2776,6 +2776,12 @@ code {
   color: var(--red);
 }
 
+.history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .models-search {
   width: 100%;
   margin-bottom: 4px;

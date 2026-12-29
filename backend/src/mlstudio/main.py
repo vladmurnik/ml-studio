@@ -809,6 +809,32 @@ def create_app(store: Store | None = None) -> FastAPI:
                 store.update_run_node(run_id, nid, status="cancelled")
         return {"ok": True, "status": "cancelled"}
 
+    @app.get("/api/runs/{run_id}/script", tags=["runs"], summary="Скачать Python-скрипт запуска")
+    def run_script(run_id: str) -> FileResponse:
+        if not store.get_run(run_id):
+            raise HTTPException(404, "Запуск не найден")
+        path = store.run_dir(run_id) / "pipeline.py"
+        if not path.is_file():
+            raise HTTPException(404, "У запуска нет сохранённого скрипта")
+        safe_run = re.sub(r"[^A-Za-z0-9_-]+", "_", run_id) or "run"
+        return FileResponse(
+            path,
+            media_type="text/x-python; charset=utf-8",
+            filename=f"{safe_run}_pipeline.py",
+        )
+
+    @app.get("/api/runs/{run_id}/log", tags=["runs"], summary="Лог worker-процесса запуска")
+    def run_log(run_id: str) -> Response:
+        if not store.get_run(run_id):
+            raise HTTPException(404, "Запуск не найден")
+        path = store.run_dir(run_id) / "worker.log"
+        if not path.is_file():
+            raise HTTPException(404, "Лог запуска не найден")
+        return Response(
+            content=path.read_text(encoding="utf-8", errors="replace"),
+            media_type="text/plain; charset=utf-8",
+        )
+
     @app.delete("/api/runs/{run_id}", tags=["runs"], summary="Удалить запуск из истории")
     def delete_run(run_id: str) -> dict[str, Any]:
         try:

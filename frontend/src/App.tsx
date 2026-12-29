@@ -2646,19 +2646,40 @@ function HistoryTable({
                     return <td key={k}>{v === undefined ? "—" : metricValue(v)}</td>;
                   })}
                   <td>
-                    <button
-                      type="button"
-                      className="ghost danger-text small"
-                      disabled={busy}
-                      title="Удалить запуск из истории"
-                      aria-label="Удалить запуск из истории"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDelete(h.id);
-                      }}
-                    >
-                      Удалить
-                    </button>
+                    <div className="history-actions">
+                      <a
+                        className="ghost-link small"
+                        href={`/api/runs/${h.id}/script`}
+                        download
+                        title="Скачать Python-скрипт запуска"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        Скрипт
+                      </a>
+                      <a
+                        className="ghost-link small"
+                        href={`/api/runs/${h.id}/log`}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Открыть лог worker-процесса"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        Лог
+                      </a>
+                      <button
+                        type="button"
+                        className="ghost danger-text small"
+                        disabled={busy}
+                        title="Удалить запуск из истории"
+                        aria-label="Удалить запуск из истории"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDelete(h.id);
+                        }}
+                      >
+                        Удалить
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
