@@ -349,6 +349,13 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                     "            else:",
                     "                model.partial_fit(X_part, y_part)",
                 ]
+            elif mode == "warm_start":
+                lines += [
+                    "    batch_size = 0",
+                    "    epochs = 1",
+                    '    model.set_params(warm_start=True)',
+                    "    model.fit(X, y)",
+                ]
             else:
                 lines += [
                     "    batch_size = 0",

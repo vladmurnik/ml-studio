@@ -271,6 +271,55 @@ def test_finetune_partial_fit_refit_validation_and_export(tmp_path: Path):
     assert batched_model["meta"]["finetune_epochs"] == 2
     assert batched_model["meta"]["version"] == 2
 
+    # Warm start continues training for estimators exposing warm_start.
+    warm_graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train_w",
+                "type": "train",
+                "params": {
+                    "model_type": "mlp_classifier",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 20, "random_state": 3}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "ft_w",
+                "type": "finetune",
+                "params": {"mode": "warm_start"},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "we1", "source": "src", "sourceHandle": "out", "target": "train_w", "targetHandle": "train"},
+            {"id": "we2", "source": "train_w", "sourceHandle": "model", "target": "ft_w", "targetHandle": "model"},
+            {"id": "we3", "source": "src", "sourceHandle": "out", "target": "ft_w", "targetHandle": "train"},
+        ],
+    }
+    wg = Graph.model_validate(warm_graph)
+    wv = validate_graph(wg, store)
+    assert wv["ok"], wv["errors"]
+    wp = store.create_project("Warm", warm_graph)
+    wr = store.create_run(wp["id"], warm_graph)
+    assert execute_run(wr["id"], store) == 0
+    assert store.get_run(wr["id"])["status"] == "success"
+    warm_model = next(m for m in store.list_models() if m["node_id"] == "ft_w")
+    assert warm_model["meta"]["finetune_mode"] == "warm_start"
+    assert warm_model["meta"]["version"] == 2
+
+    bad_warm_graph = json.loads(json.dumps(warm_graph))
+    for node in bad_warm_graph["nodes"]:
+        if node["id"] == "train_w":
+            node["params"]["model_type"] = "decision_tree_classifier"
+            node["params"]["hyperparams"] = "{}"
+    bw = validate_graph(Graph.model_validate(bad_warm_graph), store)
+    assert not bw["ok"]
+    assert any("warm_start" in e.get("message", "") for e in bw["errors"])
+
     # Invalid batching parameters are rejected by block validation.
     import pytest as _pytest
 

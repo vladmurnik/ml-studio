@@ -527,7 +527,7 @@ BLOCKS: dict[str, BlockDef] = {
         type="finetune",
         label="Дообучение модели",
         category="Модели и оценка",
-        description="Дообучает модель на новых данных: partial_fit (SGD, MLP, Naive Bayes) или переобучение с теми же параметрами. Признаки и target берутся из модели.",
+        description="Дообучает модель на новых данных: partial_fit (SGD, MLP, Naive Bayes), warm_start (модели с warm_start) или переобучение с теми же параметрами. Признаки и target берутся из модели.",
         inputs=[_port("model", "Модель", "model"), _port("train", "Новые данные", "table")],
         outputs=[_port("model", "Модель", "model")],
         fields=[
@@ -538,6 +538,7 @@ BLOCKS: dict[str, BlockDef] = {
                 "partial_fit",
                 options=[
                     {"value": "partial_fit", "label": "Продолжить обучение (partial_fit)"},
+                    {"value": "warm_start", "label": "Продолжить обучение (warm_start)"},
                     {"value": "refit", "label": "Переобучить с теми же параметрами"},
                 ],
             ),
@@ -1517,6 +1518,18 @@ def model_supports_partial_fit(model_type: str) -> bool:
     return callable(getattr(cls, "partial_fit", None))
 
 
+def model_supports_warm_start(model_type: str) -> bool:
+    info = MODEL_TYPES.get(model_type or "")
+    if not info:
+        return False
+    module = importlib.import_module("sklearn." + info["module"])
+    cls = getattr(module, info["cls"])
+    try:
+        return "warm_start" in cls().get_params(deep=False)
+    except Exception:
+        return False
+
+
 def _validated_model_hyperparams(model_type: str, raw: str) -> tuple[dict[str, Any], dict[str, Any]]:
     info = MODEL_TYPES.get(model_type)
     if not info:
@@ -2081,12 +2094,16 @@ def infer_schemas(
         if not isinstance(schema, list):
             raise BlockError("Нет схемы train")
         mode = str(params.get("mode") or "partial_fit").strip().lower()
-        if mode not in ("partial_fit", "refit"):
+        if mode not in ("partial_fit", "warm_start", "refit"):
             raise BlockError(f"Неизвестный режим дообучения: {mode}")
         if mode == "partial_fit" and not model_supports_partial_fit(str(model.get("model_type") or "")):
             raise BlockError(
                 "Модель не поддерживает partial_fit. Выберите режим «Переобучить» "
                 "или используйте SGD/MLP/Naive Bayes"
+            )
+        if mode == "warm_start" and not model_supports_warm_start(str(model.get("model_type") or "")):
+            raise BlockError(
+                "Модель не поддерживает warm_start. Выберите partial_fit или «Переобучить»"
             )
         model_features = list(model.get("features") or [])
         if not model_features:
