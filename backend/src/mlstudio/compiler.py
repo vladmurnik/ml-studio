@@ -85,6 +85,16 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             return [by_name[c] for c in edge.columns if c in by_name]
         return src
 
+    def estimator_expr(model_type: str, seed: int, hyperparams_raw: str = "{}") -> str:
+        info = MODEL_TYPES[model_type]
+        hp = parse_hyperparams(hyperparams_raw or "{}")
+        merged = dict(info.get("defaults", {}))
+        merged.update(hp)
+        if info.get("random_state"):
+            merged["random_state"] = int(seed)
+        kwargs = ", ".join(f"{k}={v!r}" for k, v in merged.items())
+        return f"{info['cls']}({kwargs})"
+
     def rel_for(nid: str, port: str) -> str:
         from .blocks import edge_sql
 
@@ -218,6 +228,111 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             functions_code.append("\n".join(lines))
             continue
 
+        if block_type == "metamodel":
+            cols = input_projection(nid, "train")
+            rows = row_selection(nid, "train")
+            model_info = schemas[nid]["model"]
+            task = model_info["task"]
+            features = model_info["features"]
+            target = model_info["target"]
+            ensemble = str(params.get("ensemble") or "stacking").lower()
+            base_ids = split_csv(params.get("base_models") or "")
+            seed = int(params.get("seed") or 0)
+            meta = {
+                "model_type": "metamodel",
+                "operation": "metamodel",
+                "ensemble": ensemble,
+                "base_models": base_ids,
+                "meta_model": params.get("meta_model") if ensemble == "stacking" else None,
+                "cv": int(params.get("cv") or 3) if ensemble == "stacking" else None,
+                "task": task,
+                "target": target,
+                "features": features,
+                "target_type": model_info.get("target_type", "DOUBLE"),
+                "has_proba": bool(model_info.get("has_proba", False)),
+                "seed": seed,
+                "hyperparams": parse_hyperparams(params.get("meta_hyperparams") or "{}") if ensemble == "stacking" else {},
+            }
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["train"], {cols!r}, {rows!r})',
+                f"    features = {features!r}",
+                f"    target = {target!r}",
+                "    base_estimators = [",
+            ]
+            for idx, base_id in enumerate(base_ids):
+                ctor = estimator_expr(base_id, seed)
+                lines.append(f'        ("base_{idx}_{_sanitize(base_id)}", {ctor}),')
+            lines.append("    ]")
+            if ensemble == "stacking":
+                meta_ctor = estimator_expr(
+                    params["meta_model"], seed, params.get("meta_hyperparams") or "{}"
+                )
+                cv = int(params.get("cv") or 3)
+                cls_name = "StackingClassifier" if task == "classification" else "StackingRegressor"
+                lines.append(
+                    f"    model = {cls_name}(estimators=base_estimators, final_estimator={meta_ctor}, cv={cv})"
+                )
+            elif task == "classification":
+                voting = "soft" if meta["has_proba"] else "hard"
+                lines.append(
+                    f'    model = VotingClassifier(estimators=base_estimators, voting="{voting}")'
+                )
+            else:
+                lines.append("    model = VotingRegressor(estimators=base_estimators)")
+            lines += [
+                "    model.fit(df[features], df[target])",
+                '    joblib.dump(model, outputs["model"])',
+                "    meta = " + pprint.pformat(meta, sort_dicts=False, width=110).replace("\n", "\n    "),
+                '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
+                "        json.dump(meta, f, ensure_ascii=False, indent=2)",
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "finetune":
+            cols = input_projection(nid, "train")
+            rows = row_selection(nid, "train")
+            mode = str(params.get("mode") or "partial_fit")
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                '    model = joblib.load(inputs["model"])',
+                '    with open(inputs["model"] + ".meta.json", encoding="utf-8") as f:',
+                "        meta = json.load(f)",
+                f'    df = _read_projected(inputs["train"], {cols!r}, {rows!r})',
+                '    X = df[meta["features"]]',
+                '    y = df[meta["target"]]',
+            ]
+            if mode == "partial_fit":
+                lines += [
+                    '    if meta["task"] == "classification":',
+                    '        classes_raw = getattr(model, "classes_", None)',
+                    "        classes = list(classes_raw) if classes_raw is not None else list(pd.unique(y))",
+                    "        known = set(classes)",
+                    "        unknown = [v for v in list(pd.unique(y)) if v not in known]",
+                    "        if unknown:",
+                    '            raise RuntimeError("Дообучение: в данных новые классы: " + ", ".join(map(str, unknown)))',
+                    "        model.partial_fit(X, y, classes=classes)",
+                    "    else:",
+                    "        model.partial_fit(X, y)",
+                ]
+            else:
+                lines += [
+                    "    model = clone(model)",
+                    "    model.fit(X, y)",
+                ]
+            lines += [
+                '    joblib.dump(model, outputs["model"])',
+                "    meta = dict(meta)",
+                '    meta["operation"] = "finetune"',
+                f'    meta["finetune_mode"] = {mode!r}',
+                '    meta["finetune_rows"] = int(len(df))',
+                '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
+                "        json.dump(meta, f, ensure_ascii=False, indent=2)",
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
         if block_type == "model_input":
             model_id = params.get("model_id") or ""
             lines = [
@@ -334,6 +449,13 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
         bucket = model_imports.setdefault("sklearn." + info["module"], [])
         if info["cls"] not in bucket:
             bucket.append(info["cls"])
+    extra_imports = {
+        "sklearn.base": ["clone"],
+        "sklearn.ensemble": ["StackingClassifier", "StackingRegressor", "VotingClassifier", "VotingRegressor"],
+    }
+    for module, names in extra_imports.items():
+        bucket = set(model_imports.get(module, [])) | set(names)
+        model_imports[module] = sorted(bucket)
     model_import_lines = "\n".join(
         f"from {module} import {', '.join(sorted(classes))}"
         for module, classes in sorted(model_imports.items())

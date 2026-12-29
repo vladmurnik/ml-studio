@@ -907,6 +907,7 @@ function ProjectEditor({
   const [exportOpen, setExportOpen] = useState(false);
   const [exportCode, setExportCode] = useState("");
   const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [paletteSearch, setPaletteSearch] = useState("");
   const [renaming, setRenaming] = useState(false);
@@ -1469,6 +1470,7 @@ function ProjectEditor({
     setHistoryOpen(false);
     setExportOpen(false);
     setConnectionsOpen(false);
+    setModelsOpen(false);
   };
 
   const paletteQuery = paletteSearch.trim().toLowerCase();
@@ -1590,6 +1592,15 @@ function ProjectEditor({
           <button onClick={exportJson} disabled={exportJsonBusy}>
             <Icon name="braces" size={14} />
             {exportJsonBusy ? "Экспорт…" : "Экспорт JSON"}
+          </button>
+          <button
+            onClick={() => {
+              setModelsOpen(true);
+              onRefreshData().catch(() => {});
+            }}
+          >
+            <Icon name="cpu" size={14} />
+            Модели и API
           </button>
           <button onClick={() => setConnectionsOpen(true)}>
             <Icon name="database" size={14} />
@@ -1906,6 +1917,8 @@ function ProjectEditor({
           }}
         />
       )}
+
+      {modelsOpen && <ModelsModal models={models} onClose={closeModal} />}
     </div>
   );
 }
@@ -2050,6 +2063,31 @@ function FieldInput({
             </option>
           ))}
         </select>
+      ) : field.type === "model_types" ? (
+        <div className="multi-options">
+          {(field.options || []).map((o) => {
+            const selected = String(value ?? "")
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean);
+            const active = selected.includes(o.value);
+            return (
+              <button
+                key={o.value}
+                type="button"
+                className={`multi-option${active ? " active" : ""}`}
+                onClick={() => {
+                  const next = active
+                    ? selected.filter((x) => x !== o.value)
+                    : [...selected, o.value];
+                  onChange(next.join(","));
+                }}
+              >
+                {o.label}
+              </button>
+            );
+          })}
+        </div>
       ) : field.type === "number" ? (
         <NumberField value={value} placeholder={field.placeholder} onChange={onChange} />
       ) : (
@@ -2528,6 +2566,174 @@ function HistoryTable({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function ModelsModal({ models, onClose }: { models: SavedModel[]; onClose: () => void }) {
+  const [selectedId, setSelectedId] = useState<string>(models[0]?.id || "");
+  const [bodyText, setBodyText] = useState("");
+  const [result, setResult] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
+
+  const selected = models.find((m) => m.id === selectedId) || models[0];
+
+  useEffect(() => {
+    if (models.length && !models.some((m) => m.id === selectedId)) {
+      setSelectedId(models[0].id);
+    }
+  }, [models, selectedId]);
+
+  useEffect(() => {
+    if (!selected) {
+      setBodyText("");
+      return;
+    }
+    const record: Record<string, number> = {};
+    for (const feature of selected.features || []) record[feature] = 0;
+    setBodyText(JSON.stringify({ records: [record] }, null, 2));
+    setResult("");
+    setErr("");
+    setCopyStatus("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id]);
+
+  const endpoint = selected
+    ? `${window.location.origin}/api/models/${selected.id}/predict`
+    : "";
+  const curl = selected
+    ? `curl -X POST '${endpoint}' \\\n  -H 'Content-Type: application/json' \\\n  -d '${bodyText.replace(/\n/g, " ")}'`
+    : "";
+
+  async function copyText(text: string, label: string) {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("буфер обмена недоступен");
+      await navigator.clipboard.writeText(text);
+      setCopyStatus(label + " скопирован");
+    } catch (e) {
+      setCopyStatus("Не удалось скопировать: " + errorMessage(e));
+    }
+  }
+
+  async function testApi() {
+    if (!selected) return;
+    setBusy(true);
+    setErr("");
+    setResult("");
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: bodyText,
+      });
+      if (!res.ok) throw new Error(await readError(res));
+      setResult(JSON.stringify(await res.json(), null, 2));
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal wide" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <div>
+            <h3>Модели и API</h3>
+            <p className="modal-subtitle">
+              Сохранённые модели из истории запусков и готовый REST-эндпоинт для инференса.
+            </p>
+          </div>
+          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+        {!models.length ? (
+          <div className="muted">
+            Моделей пока нет. Запустите граф с блоком «Обучение модели», «Метамодель» или «Дообучение модели».
+          </div>
+        ) : (
+          <div className="models-layout">
+            <div className="models-list">
+              {models.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`model-row${selected?.id === m.id ? " active" : ""}`}
+                  onClick={() => setSelectedId(m.id)}
+                >
+                  <strong>{m.name}</strong>
+                  <span className="muted small">{m.id}</span>
+                  <span className="model-row-meta">
+                    {m.task === "classification" ? "классификация" : "регрессия"} · {m.created_at?.slice(0, 16).replace("T", " ")}
+                  </span>
+                </button>
+              ))}
+            </div>
+            {selected && (
+              <div className="model-detail">
+                <div className="model-detail-head">
+                  <div>
+                    <strong>{selected.name}</strong>
+                    <div className="muted small">
+                      {selected.id} · {selected.model_type} · {selected.task}
+                    </div>
+                  </div>
+                  <span className="meta-chip">→ {selected.target}</span>
+                </div>
+                <div className="model-features">
+                  <span className="muted small">Признаки:</span>
+                  {(selected.features || []).map((f) => (
+                    <span className="feature-chip" key={f}>{f}</span>
+                  ))}
+                </div>
+                <div className="api-endpoint">
+                  <code>POST {endpoint}</code>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => copyText(endpoint, "Endpoint")}
+                  >
+                    Копировать URL
+                  </button>
+                </div>
+                <div className="muted small">
+                  Тело запроса: один объект-признак, список объектов или{' '}
+                  <code>{'{"records": [...]}'}</code>. Ответ содержит <code>predictions</code>
+                  {selected.task === "classification" ? ', probabilities и classes' : ''}.
+                </div>
+                <label className="field">
+                  <span className="field-label">Тело запроса (JSON)</span>
+                  <textarea
+                    className="mono"
+                    rows={5}
+                    value={bodyText}
+                    onChange={(e) => setBodyText(e.target.value)}
+                  />
+                </label>
+                <div className="modal-actions model-actions-row">
+                  {copyStatus && <span className="muted small">{copyStatus}</span>}
+                  <button type="button" className="small" onClick={() => copyText(curl, "curl")}>
+                    Копировать curl
+                  </button>
+                  <button type="button" className="primary small" onClick={testApi} disabled={busy}>
+                    {busy ? "Проверка…" : "Проверить API"}
+                  </button>
+                </div>
+                {err && <div className="box error">{err}</div>}
+                {result && <pre className="code-block model-api-result">{result}</pre>}
+                <details className="model-curl">
+                  <summary>Пример curl</summary>
+                  <pre className="code-block">{curl}</pre>
+                </details>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

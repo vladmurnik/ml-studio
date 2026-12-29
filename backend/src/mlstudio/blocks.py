@@ -119,6 +119,23 @@ class TrainParams(BaseModel):
     seed: int = 42
 
 
+class MetaModelParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    ensemble: str = "stacking"
+    base_models: str = ""
+    meta_model: str = "logistic_regression"
+    target: str = ""
+    features: str = ""
+    meta_hyperparams: str = "{}"
+    cv: int = 3
+    seed: int = 42
+
+
+class FinetuneParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    mode: str = "partial_fit"
+
+
 class EvaluateParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     prediction_column: str = "prediction"
@@ -461,6 +478,55 @@ BLOCKS: dict[str, BlockDef] = {
             _field("seed", "Seed", "number", 42),
         ],
         params_model=TrainParams,
+    ),
+    "metamodel": BlockDef(
+        type="metamodel",
+        label="Метамодель (ансамбль)",
+        category="Модели и оценка",
+        description="Обучает ансамбль из нескольких моделей: stacking (метамодель поверх предсказаний базовых моделей) или voting (голосование/усреднение). Базовые модели используют параметры по умолчанию.",
+        inputs=[_port("train", "Train", "table")],
+        outputs=[_port("model", "Модель", "model")],
+        fields=[
+            _field(
+                "ensemble",
+                "Тип ансамбля",
+                "select",
+                "stacking",
+                options=[
+                    {"value": "stacking", "label": "Stacking (метамодель)"},
+                    {"value": "voting", "label": "Voting (голосование/усреднение)"},
+                ],
+            ),
+            _field("base_models", "Базовые модели (минимум 2)", "model_types", "", options=MODEL_OPTIONS),
+            _field("meta_model", "Метамодель (для stacking)", "select", "logistic_regression", options=MODEL_OPTIONS),
+            _field("target", "Целевая колонка", "text", "", placeholder="churn"),
+            _field("features", "Признаки (через запятую; пусто = все числовые)", "text", "", placeholder="age, total_amount"),
+            _field("meta_hyperparams", "Гиперпараметры метамодели (JSON)", "json", "{}", placeholder='{"C": 1.0}'),
+            _field("cv", "CV-фолды для stacking (2–20)", "number", 3),
+            _field("seed", "Seed", "number", 42),
+        ],
+        params_model=MetaModelParams,
+    ),
+    "finetune": BlockDef(
+        type="finetune",
+        label="Дообучение модели",
+        category="Модели и оценка",
+        description="Дообучает модель на новых данных: partial_fit (SGD, MLP, Naive Bayes) или переобучение с теми же параметрами. Признаки и target берутся из модели.",
+        inputs=[_port("model", "Модель", "model"), _port("train", "Новые данные", "table")],
+        outputs=[_port("model", "Модель", "model")],
+        fields=[
+            _field(
+                "mode",
+                "Режим",
+                "select",
+                "partial_fit",
+                options=[
+                    {"value": "partial_fit", "label": "Продолжить обучение (partial_fit)"},
+                    {"value": "refit", "label": "Переобучить с теми же параметрами"},
+                ],
+            ),
+        ],
+        params_model=FinetuneParams,
     ),
     "evaluate": BlockDef(
         type="evaluate",
@@ -1420,6 +1486,63 @@ def model_supports_proba(model_type: str, hyperparams: dict[str, Any] | None = N
     return callable(getattr(estimator_cls, "predict_proba", None))
 
 
+def model_supports_partial_fit(model_type: str) -> bool:
+    info = MODEL_TYPES.get(model_type or "")
+    if not info:
+        return False
+    module = importlib.import_module("sklearn." + info["module"])
+    cls = getattr(module, info["cls"])
+    return callable(getattr(cls, "partial_fit", None))
+
+
+def _validated_model_hyperparams(model_type: str, raw: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    info = MODEL_TYPES.get(model_type)
+    if not info:
+        raise BlockError(f"Неизвестная модель: {model_type}")
+    hyperparams = parse_hyperparams(raw or "{}")
+    merged = dict(info.get("defaults", {}))
+    merged.update(hyperparams)
+    if hyperparams:
+        module = importlib.import_module("sklearn." + info["module"])
+        estimator_cls = getattr(module, info["cls"])
+        allowed = set(estimator_cls().get_params(deep=False))
+        unknown = [key for key in hyperparams if key not in allowed]
+        if unknown:
+            raise BlockError(f"Неизвестные гиперпараметры для {info['label']}: " + ", ".join(unknown))
+    return hyperparams, merged
+
+
+def _training_column_spec(
+    schema: list[dict[str, str]],
+    target_raw: str | None,
+    features_raw: str | None,
+    task: str,
+) -> tuple[str, str, list[str]]:
+    target = (target_raw or "").strip()
+    if not target:
+        raise BlockError("Укажите целевую колонку")
+    target_type = _col_type(schema, target)
+    if target_type is None:
+        raise BlockError(f"Целевая колонка не найдена: {target}")
+    if task == "regression" and not is_numeric_type(target_type):
+        raise BlockError(f"Для регрессии target должен быть числовым, а не {target_type}")
+    features = split_csv(features_raw or "")
+    if features:
+        if target in features:
+            raise BlockError(f"Признак не может совпадать с целевой колонкой: {target}")
+        for f in features:
+            ft = _col_type(schema, f)
+            if ft is None:
+                raise BlockError(f"Признак не найден: {f}")
+            if not is_numeric_type(ft):
+                raise BlockError(f"Признак {f} имеет нечисловой тип {ft}. Нужна числовая обработка")
+    else:
+        features = [c["name"] for c in schema if c["name"] != target and is_numeric_type(c["type"])]
+        if not features:
+            raise BlockError("Нет числовых колонок для признаков")
+    return target, target_type, features
+
+
 def edge_sql(base_sql: str, columns: list[str] | None, rows: dict[str, Any]) -> str:
     """Apply edge row selection and column projection. Filters run before projection."""
     inner = base_sql
@@ -1826,40 +1949,12 @@ def infer_schemas(
         if model_type not in MODEL_TYPES:
             raise BlockError(f"Неизвестная модель: {model_type}")
         info = MODEL_TYPES[model_type]
-        target = (params.get("target") or "").strip()
-        if not target:
-            raise BlockError("Укажите целевую колонку")
-        target_type = _col_type(schema, target)
-        if target_type is None:
-            raise BlockError(f"Целевая колонка не найдена: {target}")
-        if info["task"] == "regression" and not is_numeric_type(target_type):
-            raise BlockError(f"Для регрессии target должен быть числовым, а не {target_type}")
-        features = split_csv(params.get("features") or "")
-        if features:
-            if target in features:
-                raise BlockError(f"Признак не может совпадать с целевой колонкой: {target}")
-            for f in features:
-                ft = _col_type(schema, f)
-                if ft is None:
-                    raise BlockError(f"Признак не найден: {f}")
-                if not is_numeric_type(ft):
-                    raise BlockError(f"Признак {f} имеет нечисловой тип {ft}. Нужна числовая обработка")
-        else:
-            features = [c["name"] for c in schema if c["name"] != target and is_numeric_type(c["type"])]
-            if not features:
-                raise BlockError("Нет числовых колонок для признаков")
-        hyperparams = parse_hyperparams(params.get("hyperparams") or "{}")
-        merged_params = dict(info.get("defaults", {}))
-        merged_params.update(hyperparams)
-        if hyperparams:
-            module = importlib.import_module("sklearn." + info["module"])
-            estimator_cls = getattr(module, info["cls"])
-            allowed = set(estimator_cls().get_params(deep=False))
-            unknown = [key for key in hyperparams if key not in allowed]
-            if unknown:
-                raise BlockError(
-                    f"Неизвестные гиперпараметры для {info['label']}: " + ", ".join(unknown)
-                )
+        target, target_type, features = _training_column_spec(
+            schema, params.get("target"), params.get("features"), info["task"]
+        )
+        _hyperparams, merged_params = _validated_model_hyperparams(
+            model_type, params.get("hyperparams") or "{}"
+        )
         return {
             "model": {
                 "kind": "model",
@@ -1871,6 +1966,101 @@ def infer_schemas(
                 "has_proba": model_supports_proba(model_type, merged_params),
             }
         }
+
+    if block_type == "metamodel":
+        schema = inputs.get("train")
+        if not isinstance(schema, list):
+            raise BlockError("Нет схемы train")
+        ensemble = str(params.get("ensemble") or "stacking").strip().lower()
+        if ensemble not in ("stacking", "voting"):
+            raise BlockError(f"Неизвестный тип ансамбля: {ensemble}")
+        base_ids = split_csv(params.get("base_models") or "")
+        if len(base_ids) < 2:
+            raise BlockError("Выберите минимум две базовые модели")
+        if len(set(base_ids)) != len(base_ids):
+            raise BlockError("Базовые модели указаны повторно")
+        for base_id in base_ids:
+            if base_id not in MODEL_TYPES:
+                raise BlockError(f"Неизвестная базовая модель: {base_id}")
+        tasks = {MODEL_TYPES[base_id]["task"] for base_id in base_ids}
+        if len(tasks) != 1:
+            raise BlockError("Базовые модели должны решать одну задачу: классификация или регрессия")
+        task = next(iter(tasks))
+        meta_type = str(params.get("meta_model") or "").strip()
+        meta_hp: dict[str, Any] = {}
+        meta_merged: dict[str, Any] = {}
+        if ensemble == "stacking":
+            if meta_type not in MODEL_TYPES:
+                raise BlockError(f"Неизвестная метамодель: {meta_type}")
+            if MODEL_TYPES[meta_type]["task"] != task:
+                raise BlockError("Метамодель должна решать ту же задачу, что и базовые модели")
+            meta_hp, meta_merged = _validated_model_hyperparams(
+                meta_type, params.get("meta_hyperparams") or "{}"
+            )
+        cv = int(params.get("cv") or 3)
+        if ensemble == "stacking" and not (2 <= cv <= 20):
+            raise BlockError("cv должен быть от 2 до 20")
+        target, target_type, features = _training_column_spec(
+            schema, params.get("target"), params.get("features"), task
+        )
+        if task == "classification":
+            if ensemble == "stacking":
+                has_proba = model_supports_proba(meta_type, meta_merged)
+            else:
+                has_proba = all(
+                    model_supports_proba(base_id, dict(MODEL_TYPES[base_id].get("defaults", {})))
+                    for base_id in base_ids
+                )
+        else:
+            has_proba = False
+        return {
+            "model": {
+                "kind": "model",
+                "task": task,
+                "target": target,
+                "features": features,
+                "model_type": "metamodel",
+                "target_type": target_type,
+                "has_proba": has_proba,
+                "ensemble": ensemble,
+                "base_models": base_ids,
+                "meta_model": meta_type if ensemble == "stacking" else None,
+                "cv": cv if ensemble == "stacking" else None,
+                "meta_hyperparams": meta_hp,
+            }
+        }
+
+    if block_type == "finetune":
+        model = inputs.get("model")
+        schema = inputs.get("train")
+        if not isinstance(model, dict) or model.get("kind") != "model":
+            raise BlockError("Нет входной модели")
+        if not isinstance(schema, list):
+            raise BlockError("Нет схемы train")
+        mode = str(params.get("mode") or "partial_fit").strip().lower()
+        if mode not in ("partial_fit", "refit"):
+            raise BlockError(f"Неизвестный режим дообучения: {mode}")
+        if mode == "partial_fit" and not model_supports_partial_fit(str(model.get("model_type") or "")):
+            raise BlockError(
+                "Модель не поддерживает partial_fit. Выберите режим «Переобучить» "
+                "или используйте SGD/MLP/Naive Bayes"
+            )
+        model_features = list(model.get("features") or [])
+        if not model_features:
+            raise BlockError("У модели не указаны признаки")
+        for feature in model_features:
+            feature_type = _col_type(schema, feature)
+            if feature_type is None:
+                raise BlockError(f"Признак не найден: {feature}")
+            if not is_numeric_type(feature_type):
+                raise BlockError(f"Признак {feature} имеет нечисловой тип {feature_type}")
+        target = str(model.get("target") or "")
+        target_type = _col_type(schema, target)
+        if target_type is None:
+            raise BlockError(f"Целевая колонка не найдена: {target}")
+        if model.get("task") == "regression" and not is_numeric_type(target_type):
+            raise BlockError(f"Для регрессии target должен быть числовым, а не {target_type}")
+        return {"model": dict(model)}
 
     if block_type in ("evaluate", "predict"):
         model = inputs.get("model")

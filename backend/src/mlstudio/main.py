@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import joblib
+import pandas as pd
 from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -234,6 +236,110 @@ def create_app(store: Store | None = None) -> FastAPI:
             }
             for m in models
         ]
+
+    @app.get("/api/models/{model_id}")
+    def get_model(model_id: str) -> dict[str, Any]:
+        record = store.get_model(model_id)
+        if not record:
+            raise HTTPException(404, "Модель не найдена")
+        meta = record.get("meta") or {}
+        result = {
+            "id": record["id"],
+            "name": record["name"],
+            "project_id": record["project_id"],
+            "node_id": record["node_id"],
+            "run_id": record["run_id"],
+            "model_type": record["model_type"],
+            "task": record["task"],
+            "target": record["target"],
+            "features": record["features"],
+            "created_at": record["created_at"],
+            "target_type": meta.get("target_type"),
+            "has_proba": bool(meta.get("has_proba", record["task"] == "classification")),
+            "operation": meta.get("operation"),
+            "endpoint": f"/api/models/{model_id}/predict",
+        }
+        path = Path(str(record.get("path") or ""))
+        if path.is_file():
+            try:
+                artifact = joblib.load(path)
+                classes = getattr(artifact, "classes_", None)
+                if classes is not None:
+                    result["classes"] = _jsonable(list(classes))
+            except Exception:
+                pass
+        return _jsonable(result)
+
+    @app.post("/api/models/{model_id}/predict")
+    def predict_model(model_id: str, body: Any = Body(...)) -> dict[str, Any]:
+        record = store.get_model(model_id)
+        if not record:
+            raise HTTPException(404, "Модель не найдена")
+        if isinstance(body, dict) and "records" in body:
+            records = body["records"]
+        elif isinstance(body, list):
+            records = body
+        elif isinstance(body, dict):
+            records = [body]
+        else:
+            raise HTTPException(400, "Передайте JSON-объект или список записей")
+        if not isinstance(records, list) or not records:
+            raise HTTPException(400, "Передайте непустой список records")
+        if len(records) > 10000:
+            raise HTTPException(400, "Слишком много записей (максимум 10000)")
+        if any(not isinstance(item, dict) for item in records):
+            raise HTTPException(400, "Каждая запись должна быть JSON-объектом")
+        path = Path(str(record.get("path") or ""))
+        if not path.is_file():
+            raise HTTPException(404, "Файл модели не найден")
+        features = list(record.get("features") or [])
+        try:
+            model = joblib.load(path)
+        except Exception:
+            raise HTTPException(500, "Не удалось загрузить модель")
+        df = pd.DataFrame(records)
+        missing = [feature for feature in features if feature not in df.columns]
+        if missing:
+            raise HTTPException(400, "В запросе нет признаков: " + ", ".join(missing))
+        X = df[features].copy()
+        for feature in features:
+            if not pd.api.types.is_numeric_dtype(X[feature]):
+                original = X[feature]
+                numeric = pd.to_numeric(original, errors="coerce")
+                bad = numeric.isna() & original.notna()
+                if bool(bad.any()):
+                    raise HTTPException(400, f"Признак {feature} должен быть числовым")
+                X[feature] = numeric
+        try:
+            raw_predictions = model.predict(X)
+            predictions = (
+                raw_predictions.tolist() if hasattr(raw_predictions, "tolist") else list(raw_predictions)
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"Ошибка предсказания: {str(exc).splitlines()[0][:300]}")
+        classes = None
+        probabilities = None
+        if record["task"] == "classification":
+            raw_classes = getattr(model, "classes_", None)
+            if raw_classes is not None:
+                classes = _jsonable(list(raw_classes))
+            meta = record.get("meta") or {}
+            has_proba = meta.get("has_proba", hasattr(model, "predict_proba"))
+            if has_proba and callable(getattr(model, "predict_proba", None)):
+                try:
+                    raw_proba = model.predict_proba(X)
+                    probabilities = raw_proba.tolist() if hasattr(raw_proba, "tolist") else list(raw_proba)
+                except Exception as exc:  # noqa: BLE001
+                    raise HTTPException(400, f"Ошибка вероятностей: {str(exc).splitlines()[0][:300]}")
+        return _jsonable(
+            {
+                "model_id": model_id,
+                "task": record["task"],
+                "predictions": predictions,
+                "probabilities": probabilities,
+                "classes": classes,
+            }
+        )
 
     # ---------- runs ----------
     @app.post("/api/projects/{project_id}/run")

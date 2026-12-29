@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from mlstudio.compiler import compile_graph
+from mlstudio.graph import Graph, validate_graph
+from mlstudio.main import create_app
+from mlstudio.storage import Store
+from mlstudio.worker import execute_run
+
+
+def _classification_store(tmp_path: Path) -> tuple[Store, str]:
+    store = Store(tmp_path / "data")
+    db = tmp_path / "clf.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x1 DOUBLE, x2 DOUBLE, target INTEGER)")
+    rows = []
+    for i in range(60):
+        x1 = i / 10.0
+        x2 = (i % 7) - 3.0
+        rows.append((x1, x2, 1 if x1 + x2 > 3.0 else 0))
+    con.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
+    con.commit()
+    con.close()
+    cid = store.add_connection({"name": "C", "kind": "sqlite", "database": str(db)})["id"]
+    return store, cid
+
+
+def _source(cid: str) -> dict:
+    return {
+        "id": "src",
+        "type": "sql_source",
+        "params": {"connection_id": cid, "query": "SELECT x1, x2, target FROM t"},
+        "position": {"x": 0, "y": 0},
+    }
+
+
+def test_stacking_metamodel_runs_saves_serves_api_and_exports(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "meta",
+                "type": "metamodel",
+                "params": {
+                    "ensemble": "stacking",
+                    "base_models": "decision_tree_classifier,logistic_regression",
+                    "meta_model": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "meta_hyperparams": '{"max_iter": 500}',
+                    "cv": 2,
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "eval",
+                "type": "evaluate",
+                "params": {"prediction_column": "prediction"},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "meta", "targetHandle": "train"},
+            {"id": "e2", "source": "meta", "sourceHandle": "model", "target": "eval", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "eval", "targetHandle": "data"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    model_info = validation["schemas"]["meta"]["model"]
+    assert model_info["model_type"] == "metamodel"
+    assert model_info["has_proba"] is True
+
+    project = store.create_project("Meta", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    assert result["nodes"]["meta"]["status"] == "success"
+    assert result["nodes"]["eval"]["metrics"]["accuracy"] >= 0.5
+    assert "prediction_proba" in pd.read_parquet(result["nodes"]["eval"]["outputs"]["out"]).columns
+
+    saved = [m for m in store.list_models() if m["node_id"] == "meta"]
+    assert len(saved) == 1
+    model = saved[0]
+    assert model["model_type"] == "metamodel"
+    assert model["meta"]["operation"] == "metamodel"
+    assert model["meta"]["ensemble"] == "stacking"
+    assert model["features"] == ["x1", "x2"]
+
+    client = TestClient(create_app(store))
+    info = client.get(f"/api/models/{model['id']}")
+    assert info.status_code == 200
+    assert info.json()["features"] == ["x1", "x2"]
+    assert info.json()["classes"] == [0, 1]
+
+    single = client.post(f"/api/models/{model['id']}/predict", json={"x1": 5.0, "x2": 2.0})
+    assert single.status_code == 200, single.text
+    body = single.json()
+    assert body["predictions"] == [1]
+    assert isinstance(body["probabilities"][0], list) and len(body["probabilities"][0]) == 2
+    assert body["classes"] == [0, 1]
+
+    batch = client.post(
+        f"/api/models/{model['id']}/predict",
+        json={"records": [{"x1": 5.0, "x2": 2.0}, {"x1": 0.0, "x2": -2.0}]},
+    )
+    assert batch.status_code == 200, batch.text
+    assert len(batch.json()["predictions"]) == 2
+
+    missing = client.post(f"/api/models/{model['id']}/predict", json={"x1": 1.0})
+    assert missing.status_code == 400 and "x2" in missing.text
+    bad_type = client.post(f"/api/models/{model['id']}/predict", json={"x1": "abc", "x2": 1.0})
+    assert bad_type.status_code == 400
+    assert client.post("/api/models/nope/predict", json={"x1": 1.0}).status_code == 404
+
+    # Exported script is standalone and reproduces stacked evaluation.
+    code = compile_graph(graph_model, validation, store)["code"]
+    script = tmp_path / "meta_pipeline.py"
+    script.write_text(code, encoding="utf-8")
+    workdir = tmp_path / "meta_out"
+    workdir.mkdir()
+    proc = subprocess.run([sys.executable, str(script)], cwd=workdir, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    exported_metrics = list((workdir / "out").glob("*eval_out.parquet.metrics.json"))
+    assert exported_metrics
+    exported = json.loads(exported_metrics[0].read_text())
+    assert abs(exported["accuracy"] - result["nodes"]["eval"]["metrics"]["accuracy"]) < 1e-9
+
+
+def test_finetune_partial_fit_refit_validation_and_export(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    base_nodes = [
+        _source(cid),
+        {
+            "id": "train",
+            "type": "train",
+            "params": {
+                "model_type": "sgd_classifier",
+                "target": "target",
+                "features": "x1,x2",
+                "hyperparams": '{"max_iter": 1000, "random_state": 3}',
+                "seed": 1,
+            },
+            "position": {"x": 0, "y": 0},
+        },
+        {
+            "id": "ft",
+            "type": "finetune",
+            "params": {"mode": "partial_fit"},
+            "position": {"x": 0, "y": 0},
+        },
+        {
+            "id": "eval",
+            "type": "evaluate",
+            "params": {"prediction_column": "prediction"},
+            "position": {"x": 0, "y": 0},
+        },
+    ]
+    edges = [
+        {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        {"id": "e2", "source": "train", "sourceHandle": "model", "target": "ft", "targetHandle": "model"},
+        {"id": "e3", "source": "src", "sourceHandle": "out", "target": "ft", "targetHandle": "train"},
+        {"id": "e4", "source": "ft", "sourceHandle": "model", "target": "eval", "targetHandle": "model"},
+        {"id": "e5", "source": "src", "sourceHandle": "out", "target": "eval", "targetHandle": "data"},
+    ]
+    graph = {"nodes": base_nodes, "edges": edges}
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    assert validation["schemas"]["ft"]["model"]["model_type"] == "sgd_classifier"
+
+    project = store.create_project("Finetune", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    assert result["nodes"]["ft"]["status"] == "success"
+    assert "accuracy" in result["nodes"]["eval"]["metrics"]
+
+    saved = sorted(store.list_models(), key=lambda m: m["created_at"])
+    finetuned = [m for m in saved if m["node_id"] == "ft"]
+    assert len(finetuned) == 1
+    assert finetuned[0]["meta"]["operation"] == "finetune"
+    assert finetuned[0]["meta"]["finetune_mode"] == "partial_fit"
+
+    # Refit mode works for estimators without partial_fit.
+    refit_graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 500}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {"id": "ft", "type": "finetune", "params": {"mode": "refit"}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "ft", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "ft", "targetHandle": "train"},
+        ],
+    }
+    rg = Graph.model_validate(refit_graph)
+    rv = validate_graph(rg, store)
+    assert rv["ok"], rv["errors"]
+    rp = store.create_project("Refit", refit_graph)
+    rr = store.create_run(rp["id"], refit_graph)
+    assert execute_run(rr["id"], store) == 0
+    assert store.get_run(rr["id"])["status"] == "success"
+
+    # partial_fit is rejected early for models that do not support it.
+    bad_graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "random_forest_classifier",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"n_estimators": 5}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {"id": "ft", "type": "finetune", "params": {"mode": "partial_fit"}, "position": {"x": 0, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "ft", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "ft", "targetHandle": "train"},
+        ],
+    }
+    bad_val = validate_graph(Graph.model_validate(bad_graph), store)
+    assert not bad_val["ok"]
+    assert any("partial_fit" in e["message"] for e in bad_val["errors"])
+
+    # Standalone export includes finetune logic and runs.
+    code = compile_graph(graph_model, validation, store)["code"]
+    script = tmp_path / "ft_pipeline.py"
+    script.write_text(code, encoding="utf-8")
+    workdir = tmp_path / "ft_out"
+    workdir.mkdir()
+    proc = subprocess.run([sys.executable, str(script)], cwd=workdir, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    exported_metrics = list((workdir / "out").glob("*eval_out.parquet.metrics.json"))
+    assert exported_metrics
+
+
+def test_voting_metamodel_regression_runs(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "meta",
+                "type": "metamodel",
+                "params": {
+                    "ensemble": "voting",
+                    "base_models": "linear_regression,decision_tree_regressor",
+                    "meta_model": "ridge",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "seed": 2,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "eval",
+                "type": "evaluate",
+                "params": {"prediction_column": "prediction"},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "meta", "targetHandle": "train"},
+            {"id": "e2", "source": "meta", "sourceHandle": "model", "target": "eval", "targetHandle": "model"},
+            {"id": "e3", "source": "src", "sourceHandle": "out", "target": "eval", "targetHandle": "data"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    info = validation["schemas"]["meta"]["model"]
+    assert info["task"] == "regression" and info["has_proba"] is False
+    project = store.create_project("Vote", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    assert "rmse" in result["nodes"]["eval"]["metrics"]
+    assert "prediction_proba" not in pd.read_parquet(result["nodes"]["eval"]["outputs"]["out"]).columns

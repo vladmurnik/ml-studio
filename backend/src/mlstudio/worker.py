@@ -51,13 +51,20 @@ def _register_model(store: Store, project_id: str, node_id: str, run_id: str, mo
     dest = store.artifacts_root / "models" / f"{model_id}.joblib"
     shutil.copy2(model_path, dest)
     shutil.copy2(meta_path, str(dest) + ".meta.json")
+    model_type = meta.get("model_type", "model")
+    if meta.get("operation") == "metamodel":
+        display = f"{meta.get('ensemble', 'metamodel')}"
+    elif meta.get("operation") == "finetune":
+        display = f"finetune {model_type}"
+    else:
+        display = str(model_type)
     store.add_model(
         {
             "id": model_id,
             "project_id": project_id,
             "node_id": node_id,
             "run_id": run_id,
-            "name": f"{meta.get('model_type', 'model')} -> {meta.get('target', '')}",
+            "name": f"{display} -> {meta.get('target', '')}",
             "model_type": meta["model_type"],
             "task": meta["task"],
             "target": meta["target"],
@@ -162,7 +169,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
 
                     if node.type == "checkpoint":
                         store.save_pin(nid, p["computed_fingerprint"], p["fingerprint"], project_id)
-                    if node.type == "train" and store.get_project(project_id) is not None:
+                    if node.type in ("train", "finetune", "metamodel") and store.get_project(project_id) is not None:
                         _register_model(store, project_id, nid, run_id, str(target_dir / "model.joblib"))
                     outputs = _output_paths(target_dir, block.outputs)
                     metrics = _read_metrics(outputs, node.type)
