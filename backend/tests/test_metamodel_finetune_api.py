@@ -227,6 +227,57 @@ def test_finetune_partial_fit_refit_validation_and_export(tmp_path: Path):
     child_info = TestClient(create_app(store)).get(f"/api/models/{child['id']}").json()
     assert child_info["parent_model_id"] == train_model["id"]
 
+    # Batched/epoch partial_fit writes its settings to metadata.
+    batched_graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train_b",
+                "type": "train",
+                "params": {
+                    "model_type": "sgd_classifier",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 1000, "random_state": 3}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "ft_b",
+                "type": "finetune",
+                "params": {"mode": "partial_fit", "batch_size": 4, "epochs": 2},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "be1", "source": "src", "sourceHandle": "out", "target": "train_b", "targetHandle": "train"},
+            {"id": "be2", "source": "train_b", "sourceHandle": "model", "target": "ft_b", "targetHandle": "model"},
+            {"id": "be3", "source": "src", "sourceHandle": "out", "target": "ft_b", "targetHandle": "train"},
+        ],
+    }
+    bg = Graph.model_validate(batched_graph)
+    bv = validate_graph(bg, store)
+    assert bv["ok"], bv["errors"]
+    bp = store.create_project("Batched", batched_graph)
+    br = store.create_run(bp["id"], batched_graph)
+    assert execute_run(br["id"], store) == 0
+    assert store.get_run(br["id"])["status"] == "success"
+    batched_model = next(m for m in store.list_models() if m["node_id"] == "ft_b")
+    assert batched_model["meta"]["finetune_batch_size"] == 4
+    assert batched_model["meta"]["finetune_epochs"] == 2
+    assert batched_model["meta"]["version"] == 2
+
+    # Invalid batching parameters are rejected by block validation.
+    import pytest as _pytest
+
+    from mlstudio.blocks import BlockError, normalize_params
+
+    with _pytest.raises(BlockError):
+        normalize_params("finetune", {"batch_size": -1})
+    with _pytest.raises(BlockError):
+        normalize_params("finetune", {"epochs": 0})
+
     # Refit mode works for estimators without partial_fit.
     refit_graph = {
         "nodes": [

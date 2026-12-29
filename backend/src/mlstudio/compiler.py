@@ -302,6 +302,11 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             cols = input_projection(nid, "train")
             rows = row_selection(nid, "train")
             mode = str(params.get("mode") or "partial_fit")
+            batch_size = int(params.get("batch_size") or 0)
+            epochs = int(params.get("epochs") or 1)
+            if mode != "partial_fit":
+                batch_size = 0
+                epochs = 1
             lines = [
                 f"def {fn}(inputs, outputs, connections):",
                 '    model = joblib.load(inputs["model"])',
@@ -320,12 +325,22 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                     "        unknown = [v for v in list(pd.unique(y)) if v not in known]",
                     "        if unknown:",
                     '            raise RuntimeError("Дообучение: в данных новые классы: " + ", ".join(map(str, unknown)))',
-                    "        model.partial_fit(X, y, classes=classes)",
-                    "    else:",
-                    "        model.partial_fit(X, y)",
+                    f"    batch_size = {batch_size}",
+                    f"    epochs = {epochs}",
+                    "    starts = range(0, len(X), batch_size) if batch_size > 0 else [0]",
+                    "    for _epoch in range(epochs):",
+                    "        for _start in starts:",
+                    "            X_part = X.iloc[_start:_start + batch_size] if batch_size > 0 else X",
+                    "            y_part = y.iloc[_start:_start + batch_size] if batch_size > 0 else y",
+                    '            if meta["task"] == "classification":',
+                    "                model.partial_fit(X_part, y_part, classes=classes)",
+                    "            else:",
+                    "                model.partial_fit(X_part, y_part)",
                 ]
             else:
                 lines += [
+                    "    batch_size = 0",
+                    "    epochs = 1",
                     "    model = clone(model)",
                     "    model.fit(X, y)",
                 ]
@@ -340,6 +355,8 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 '    meta["operation"] = "finetune"',
                 f'    meta["finetune_mode"] = {mode!r}',
                 '    meta["finetune_rows"] = int(len(df))',
+                '    meta["finetune_batch_size"] = batch_size',
+                '    meta["finetune_epochs"] = epochs',
                 '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
                 "        json.dump(meta, f, ensure_ascii=False, indent=2)",
             ]

@@ -135,6 +135,8 @@ class MetaModelParams(BaseModel):
 class FinetuneParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     mode: str = "partial_fit"
+    batch_size: int = Field(0, ge=0, le=1_000_000)
+    epochs: int = Field(1, ge=1, le=100)
 
 
 class EvaluateParams(BaseModel):
@@ -537,6 +539,8 @@ BLOCKS: dict[str, BlockDef] = {
                     {"value": "refit", "label": "Переобучить с теми же параметрами"},
                 ],
             ),
+            _field("batch_size", "Размер порции для partial_fit (0 = весь набор)", "number", 0),
+            _field("epochs", "Эпох partial_fit (1–100)", "number", 1),
         ],
         params_model=FinetuneParams,
     ),
