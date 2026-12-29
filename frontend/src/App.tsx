@@ -76,6 +76,12 @@ const ICON_PATHS: Record<string, ReactNode> = {
     </>
   ),
   plus: <path d="M12 5v14M5 12h14" />,
+  copy: (
+    <>
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
   upload: (
     <>
       <path d="M12 16V4" />
@@ -703,6 +709,18 @@ function ProjectsPage({
     }
   }
 
+  async function duplicateProject(id: string, title: string) {
+    try {
+      await api(`/api/projects/${id}/duplicate`, {
+        method: "POST",
+        body: JSON.stringify({ name: `${title} (копия)` }),
+      });
+      await onReload();
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
+  }
+
   async function removeProject(id: string, title: string) {
     if (!window.confirm(`Удалить проект «${title}»?`)) return;
     try {
@@ -847,6 +865,14 @@ function ProjectsPage({
                   <button className="primary" onClick={() => onOpen(p.id)}>
                     Открыть
                     <Icon name="arrowRight" size={15} />
+                  </button>
+                  <button
+                    className="ghost icon-button"
+                    title="Дублировать проект"
+                    aria-label={`Дублировать проект ${p.name}`}
+                    onClick={() => duplicateProject(p.id, p.name)}
+                  >
+                    <Icon name="copy" size={16} />
                   </button>
                   <button
                     className="ghost icon-button delete-project"

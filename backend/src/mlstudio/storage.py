@@ -198,6 +198,13 @@ class Store:
             conn.execute("UPDATE projects SET name = ?, updated_at = ? WHERE id = ?", (name, now_iso(), project_id))
         return self.get_project(project_id)
 
+    def duplicate_project(self, project_id: str, name: str | None = None) -> dict[str, Any] | None:
+        source = self.get_project(project_id)
+        if not source:
+            return None
+        title = (name or "").strip() or f"{source['name']} (копия)"
+        return self.create_project(title[:200], json.loads(json.dumps(source["graph"])))
+
     def _stop_run_process(self, pid: int | None) -> None:
         if not pid or int(pid) == os.getpid():
             return

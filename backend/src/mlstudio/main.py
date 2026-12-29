@@ -60,6 +60,10 @@ class RenameBody(BaseModel):
     name: str
 
 
+class DuplicateBody(BaseModel):
+    name: str = ""
+
+
 class RunBody(BaseModel):
     target_node_id: str | None = None
     refresh_sources: bool = False
@@ -347,6 +351,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         project_or_404(project_id)
         project = store.rename_project(project_id, body.name.strip() or "Проект")
         return {"project": project}
+
+    @app.post("/api/projects/{project_id}/duplicate", tags=["projects"], summary="Дублировать проект")
+    def duplicate_project(project_id: str, body: DuplicateBody | None = None) -> dict[str, Any]:
+        project_or_404(project_id)
+        project = store.duplicate_project(project_id, body.name if body else None)
+        return {"project": project, "validation": validate_project(project)}  # type: ignore[arg-type]
 
     @app.delete("/api/projects/{project_id}", tags=["projects"], summary="Удалить проект")
     def delete_project(project_id: str) -> dict[str, Any]:

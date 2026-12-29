@@ -424,6 +424,17 @@ def test_api_flow(tmp_path: Path):
     bad_run = client.post(f"/api/projects/{pid}/run", json={})
     assert bad_run.status_code == 400
 
+    dup = client.post("/api/projects/demo/duplicate", json={})
+    assert dup.status_code == 200, dup.text
+    dup_project = dup.json()["project"]
+    assert dup_project["id"] != "demo"
+    assert dup_project["name"] == detail["project"]["name"] + " (копия)"
+    assert dup_project["graph"] == detail["project"]["graph"]
+    assert dup.json()["validation"]["ok"] is True
+    dup_named = client.post("/api/projects/demo/duplicate", json={"name": "  Ветка  "}).json()
+    assert dup_named["project"]["name"] == "Ветка"
+    assert client.post("/api/projects/nope/duplicate", json={}).status_code == 404
+
 
 def test_sql_validation_comments_leading_nulls_and_types(tmp_path: Path):
     import sqlite3
