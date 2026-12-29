@@ -400,6 +400,13 @@ def test_api_flow(tmp_path: Path):
     assert preview["total_rows"] == 260
     assert len(preview["rows"]) == 5
     assert preview["columns"][0]["name"] == "customer_id"
+    csv_export = client.get(f"/api/projects/demo/nodes/fill_age/preview.csv?run_id={run_id}")
+    assert csv_export.status_code == 200
+    csv_lines = csv_export.text.strip().splitlines()
+    assert csv_lines[0].startswith("customer_id,")
+    assert len(csv_lines) == 261
+    assert "demo_fill_age.csv" in csv_export.headers.get("content-disposition", "")
+    assert client.get("/api/projects/demo/nodes/nope/preview.csv").status_code == 404
 
     eval_preview = client.get(f"/api/projects/demo/nodes/evaluate_model/preview?run_id={run_id}").json()
     assert eval_preview["metrics"]["accuracy"] > 0.5

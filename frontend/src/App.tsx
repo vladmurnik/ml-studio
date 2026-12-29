@@ -1774,6 +1774,7 @@ function ProjectEditor({
             </DeleteBlockContext.Provider>
           </div>
           <ResultPanel
+            projectId={projectId}
             preview={preview}
             previewLoading={previewLoading}
             previewError={previewError}
@@ -2400,6 +2401,7 @@ function EdgeInspector({
 }
 
 function ResultPanel({
+  projectId,
   preview,
   previewLoading,
   previewError,
@@ -2408,6 +2410,7 @@ function ResultPanel({
   run,
   onOpenHistory,
 }: {
+  projectId: string;
   preview: Preview | null;
   previewLoading: boolean;
   previewError: string;
@@ -2476,6 +2479,15 @@ function ResultPanel({
                 <span className="meta-chip"><Icon name="layers" size={12} /> {plural(preview.total_rows, "строка", "строки", "строк")}</span>
                 <span className="meta-chip">показаны первые {preview.rows?.length || 0}</span>
                 <span className="meta-chip">порт {preview.port}</span>
+                <a
+                  className="ghost-link small"
+                  href={`/api/projects/${projectId}/nodes/${selectedNode.id}/preview.csv${
+                    preview.run_id ? `?run_id=${encodeURIComponent(preview.run_id)}` : ""
+                  }`}
+                  download
+                >
+                  Скачать CSV
+                </a>
               </div>
               <div className="table-scroll">
                 <table className="preview-table">

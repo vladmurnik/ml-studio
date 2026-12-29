@@ -887,6 +887,48 @@ def create_app(store: Store | None = None) -> FastAPI:
             "stale": node_run.get("stale", False),
         }
 
+    @app.get("/api/projects/{project_id}/nodes/{node_id}/preview.csv", tags=["runs"], summary="Скачать таблицу узла в CSV")
+    def node_preview_csv(project_id: str, node_id: str, run_id: str | None = None) -> Response:
+        project_or_404(project_id)
+        run = None
+        if run_id:
+            run = store.get_run(run_id)
+            if run is None or run.get("project_id") != project_id:
+                raise HTTPException(404, "Запуск не найден")
+        else:
+            for item in store.list_runs(project_id, limit=100):
+                candidate = store.get_run(item["id"])
+                if candidate and candidate["nodes"].get(node_id, {}).get("outputs"):
+                    run = candidate
+                    break
+        if not run:
+            raise HTTPException(404, "Нет результатов для узла")
+        node_run = run["nodes"].get(node_id)
+        if not node_run or not node_run.get("outputs"):
+            raise HTTPException(404, "У узла нет результата в этом запуске")
+        outputs: dict[str, str] = node_run["outputs"]
+        port, path = None, None
+        for name in ("out", "train", "test", "pred"):
+            if name in outputs and outputs[name].endswith(".parquet"):
+                port, path = name, outputs[name]
+                break
+        if not path:
+            for name, candidate in outputs.items():
+                if candidate.endswith(".parquet"):
+                    port, path = name, candidate
+                    break
+        if not path or not os.path.exists(path):
+            raise HTTPException(404, "У узла нет табличного результата")
+        csv_text = pd.read_parquet(path).to_csv(index=False)
+        safe_project = re.sub(r"[^A-Za-z0-9_-]+", "_", project_id) or "project"
+        safe_node = re.sub(r"[^A-Za-z0-9_-]+", "_", node_id) or "node"
+        filename = f"{safe_project}_{safe_node}.csv"
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     # ---------- export ----------
     @app.get("/api/projects/{project_id}/export", tags=["projects"], summary="Экспорт standalone-скрипта")
     def export_project(project_id: str) -> Response:
