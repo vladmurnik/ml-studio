@@ -587,6 +587,11 @@ def test_model_rename_delete_endpoints(tmp_path: Path):
     assert renamed.status_code == 200, renamed.text
     assert renamed.json()["name"] == "My churn model"
     assert client.get(f"/api/models/{model['id']}").json()["name"] == "My churn model"
+    downloaded = client.get(f"/api/models/{model['id']}/download")
+    assert downloaded.status_code == 200
+    assert downloaded.content == artifact.read_bytes()
+    assert "My_churn_model" in downloaded.headers.get("content-disposition", "")
+    assert client.get("/api/models/missing/download").status_code == 404
     assert client.patch(f"/api/models/{model['id']}", json={"name": "   "}).status_code == 400
     assert client.patch(f"/api/models/{model['id']}", json={"name": "x" * 201}).status_code == 400
     assert client.patch("/api/models/missing", json={"name": "x"}).status_code == 404
@@ -595,6 +600,7 @@ def test_model_rename_delete_endpoints(tmp_path: Path):
     assert deleted.status_code == 200
     assert client.get(f"/api/models/{model['id']}").status_code == 404
     assert client.post(f"/api/models/{model['id']}/predict", json={"x1": 1, "x2": 2}).status_code == 404
+    assert client.get(f"/api/models/{model['id']}/download").status_code == 404
     assert client.delete(f"/api/models/{model['id']}").status_code == 404
     assert not artifact.exists() and not meta_path.exists()
 

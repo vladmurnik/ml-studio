@@ -399,6 +399,21 @@ def create_app(store: Store | None = None) -> FastAPI:
             for m in models
         ]
 
+    @app.get("/api/models/{model_id}/download", tags=["models"], summary="Скачать артефакт модели")
+    def download_model(model_id: str) -> FileResponse:
+        record = store.get_model(model_id)
+        if not record:
+            raise HTTPException(404, "Модель не найдена")
+        path = Path(str(record.get("path") or ""))
+        if not path.is_file():
+            raise HTTPException(404, "Файл модели не найден")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(record.get("name") or "model")).strip("_") or "model"
+        return FileResponse(
+            path,
+            media_type="application/octet-stream",
+            filename=f"{safe_name}-{model_id}.joblib",
+        )
+
     @app.get("/api/models/{model_id}", tags=["models"], summary="Модель, метаданные и важность признаков")
     def get_model(model_id: str) -> dict[str, Any]:
         record = store.get_model(model_id)

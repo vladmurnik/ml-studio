@@ -2602,8 +2602,18 @@ function ModelsModal({
   const [busy, setBusy] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
   const [historyEntries, setHistoryEntries] = useState<PredictionHistoryEntry[]>([]);
+  const [query, setQuery] = useState("");
 
-  const selected = models.find((m) => m.id === selectedId) || models[0];
+  const needle = query.trim().toLowerCase();
+  const visible = needle
+    ? models.filter((m) =>
+        [m.name, m.id, m.model_type, m.task, m.description || "", ...(m.tags || [])]
+          .join(" ")
+          .toLowerCase()
+          .includes(needle)
+      )
+    : models;
+  const selected = visible.find((m) => m.id === selectedId) || visible[0] || null;
 
   useEffect(() => {
     if (models.length && !models.some((m) => m.id === selectedId)) {
@@ -2782,7 +2792,15 @@ console.log(await res.json());`
         ) : (
           <div className="models-layout">
             <div className="models-list">
-              {models.map((m) => (
+              <input
+                className="models-search"
+                type="search"
+                placeholder="Поиск по имени, тегу, типу…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {visible.length === 0 && <div className="muted small">Модели не найдены</div>}
+              {visible.map((m) => (
                 <button
                   key={m.id}
                   type="button"
@@ -2818,6 +2836,14 @@ console.log(await res.json());`
                       v{selected.version ?? 1}
                       {selected.parent_model_id ? ` · от ${selected.parent_model_id}` : ""} · → {selected.target}
                     </span>
+                    <a
+                      className="ghost-link small"
+                      href={`/api/models/${selected.id}/download`}
+                      download
+                      title="Скачать артефакт .joblib"
+                    >
+                      Скачать
+                    </a>
                     <button type="button" className="ghost small" onClick={renameSelected}>
                       Переименовать
                     </button>
