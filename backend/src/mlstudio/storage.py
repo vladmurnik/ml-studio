@@ -374,6 +374,42 @@ class Store:
             )
             return cur.rowcount > 0
 
+    def recover_interrupted_runs(self) -> int:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, pid, status FROM runs WHERE status IN ('queued', 'running')"
+            ).fetchall()
+            recovered = 0
+            for row in rows:
+                pid = row["pid"]
+                alive = False
+                if pid and int(pid) > 1:
+                    try:
+                        os.kill(int(pid), 0)
+                        alive = True
+                    except ProcessLookupError:
+                        alive = False
+                    except PermissionError:
+                        alive = True
+                    except OSError:
+                        alive = False
+                if alive:
+                    continue
+                # A queued run without a worker pid may still be started/cancelled by the current process.
+                if row["status"] == "queued" and not pid:
+                    continue
+                conn.execute(
+                    "UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?",
+                    ("Worker-процесс прерван: сервер был перезапущен", now_iso(), row["id"]),
+                )
+                conn.execute(
+                    "UPDATE run_nodes SET status = 'failed', error = ? "
+                    "WHERE run_id = ? AND status IN ('pending', 'running')",
+                    ("Запуск прерван", row["id"]),
+                )
+                recovered += 1
+        return recovered
+
     def update_run_node(self, run_id: str, node_id: str, **fields: Any) -> None:
         if "outputs" in fields:
             fields["outputs_json"] = json.dumps(fields.pop("outputs"), ensure_ascii=False)

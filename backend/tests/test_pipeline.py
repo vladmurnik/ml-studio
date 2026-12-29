@@ -1213,3 +1213,26 @@ def test_delete_project_stops_active_run_and_aborts_worker_writes(tmp_path: Path
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_app_startup_marks_interrupted_runs_failed(tmp_path: Path):
+    store = Store(tmp_path / "data")
+    project = store.create_project("Recover")
+    graph = {"nodes": [{"id": "n1", "type": "sql_source", "params": {}}], "edges": []}
+    dead = store.create_run(project["id"], graph)
+    store.update_run(dead["id"], status="running", pid=-1)
+    live = store.create_run(project["id"], graph)
+    store.update_run(live["id"], status="running", pid=os.getpid())
+    pending = store.create_run(project["id"], graph)
+
+    create_app(store)
+
+    dead_run = store.get_run(dead["id"])
+    assert dead_run["status"] == "failed"
+    assert "перезапущен" in dead_run["error"]
+    assert dead_run["finished_at"]
+    assert dead_run["nodes"]["n1"]["status"] == "failed"
+    assert dead_run["nodes"]["n1"]["error"] == "Запуск прерван"
+    live_run = store.get_run(live["id"])
+    assert live_run["status"] == "running"
+    assert store.get_run(pending["id"])["status"] == "queued"

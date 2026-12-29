@@ -301,6 +301,7 @@ def _run_prediction(record: dict[str, Any], model: Any, df: pd.DataFrame) -> tup
 
 def create_app(store: Store | None = None) -> FastAPI:
     store = store or Store()
+    store.recover_interrupted_runs()
     app = FastAPI(
         title="ML Studio",
         version=__version__,
