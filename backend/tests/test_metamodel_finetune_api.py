@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import subprocess
@@ -360,3 +361,70 @@ def test_model_rename_delete_endpoints(tmp_path: Path):
     assert client.post(f"/api/models/{model['id']}/predict", json={"x1": 1, "x2": 2}).status_code == 404
     assert client.delete(f"/api/models/{model['id']}").status_code == 404
     assert not artifact.exists() and not meta_path.exists()
+
+
+def test_batch_csv_jsonl_inference_and_validation(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    graph = {
+        "nodes": [
+            _source(cid),
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "logistic_regression",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 300}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("Batch", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) == 0
+    model = next(m for m in store.list_models() if m["node_id"] == "train")
+
+    client = TestClient(create_app(store))
+    endpoint = f"/api/models/{model['id']}/predict/csv"
+
+    csv_body = "x1,x2\n5.0,2.0\n0.0,-2.0\n"
+    res = client.post(endpoint, content=csv_body, headers={"Content-Type": "text/csv"})
+    assert res.status_code == 200, res.text
+    assert res.headers["content-type"].startswith("text/csv")
+    assert "attachment" in res.headers["content-disposition"]
+    out = pd.read_csv(io.StringIO(res.text))
+    assert list(out["prediction"]) == [1, 0]
+    assert "proba_0" in out.columns and "proba_1" in out.columns
+    assert len(out) == 2
+
+    uploaded = client.post(endpoint, files={"file": ("rows.csv", csv_body.encode(), "text/csv")})
+    assert uploaded.status_code == 200, uploaded.text
+    assert len(pd.read_csv(io.StringIO(uploaded.text))) == 2
+
+    jsonl = '{"x1": 5.0, "x2": 2.0}\n{"x1": 0.0, "x2": -2.0}\n'
+    res_jsonl = client.post(endpoint, content=jsonl, headers={"Content-Type": "application/x-ndjson"})
+    assert res_jsonl.status_code == 200, res_jsonl.text
+    assert list(pd.read_csv(io.StringIO(res_jsonl.text))["prediction"]) == [1, 0]
+
+    missing = client.post(endpoint, content="x1\n1.0\n", headers={"Content-Type": "text/csv"})
+    assert missing.status_code == 400 and "x2" in missing.text
+    non_numeric = client.post(endpoint, content="x1,x2\noops,1.0\n", headers={"Content-Type": "text/csv"})
+    assert non_numeric.status_code == 400
+    nan_value = client.post(endpoint, content="x1,x2\n,1.0\n", headers={"Content-Type": "text/csv"})
+    assert nan_value.status_code == 400
+    bad_body = client.post(endpoint, content="", headers={"Content-Type": "text/csv"})
+    assert bad_body.status_code == 400
+    assert client.post("/api/models/nope/predict/csv", content="x1\n1\n").status_code == 404
+
+    # JSON predict rejects NaN/null numeric values too.
+    nulls = client.post(f"/api/models/{model['id']}/predict", json={"x1": None, "x2": 1.0})
+    assert nulls.status_code == 400

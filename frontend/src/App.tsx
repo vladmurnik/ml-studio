@@ -2761,6 +2761,22 @@ function ModelsModal({
                   <code>{'{"records": [...]}'}</code>. Ответ содержит <code>predictions</code>
                   {selected.task === "classification" ? ', probabilities и classes' : ''}.
                 </div>
+                <div className="api-endpoint">
+                  <code>POST {endpoint}/csv</code>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => copyText(endpoint + "/csv", "CSV endpoint")}
+                  >
+                    Копировать CSV URL
+                  </button>
+                </div>
+                <div className="muted small">
+                  Пакетный CSV или JSONL: отправьте файл в поле <code>file</code> (multipart) или
+                  текстом с <code>Content-Type: text/csv</code> / <code>application/x-ndjson</code>.
+                  В ответе — исходные колонки, <code>prediction</code>
+                  {selected.task === "classification" ? ' и <code>proba_&lt;класс&gt;</code>' : ''}.
+                </div>
                 <label className="field">
                   <span className="field-label">Тело запроса (JSON)</span>
                   <textarea

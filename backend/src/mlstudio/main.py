@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -14,8 +18,9 @@ from typing import Any
 
 import duckdb
 import joblib
+import numpy as np
 import pandas as pd
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -95,6 +100,82 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
     return value
+
+
+def _extract_multipart_file(content_type: str, raw: bytes) -> tuple[bytes, str]:
+    try:
+        msg = BytesParser(policy=email_default_policy).parsebytes(
+            b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw
+        )
+    except Exception:
+        raise HTTPException(400, "Не удалось разобрать multipart-запрос")
+    if not msg.is_multipart():
+        raise HTTPException(400, "Не удалось разобрать multipart-запрос")
+    for part in msg.iter_parts():
+        if part.get_param("name", header="content-disposition") == "file":
+            payload = part.get_payload(decode=True) or b""
+            filename = part.get_filename() or ""
+            return payload, filename
+    raise HTTPException(400, "Передайте CSV/JSONL файл в поле file")
+
+
+def _load_prediction_model(record: dict[str, Any]):
+    path = Path(str(record.get("path") or ""))
+    if not path.is_file():
+        raise HTTPException(404, "Файл модели не найден")
+    try:
+        return joblib.load(path)
+    except Exception:
+        raise HTTPException(500, "Не удалось загрузить модель")
+
+
+def _prepare_features(record: dict[str, Any], df: pd.DataFrame) -> pd.DataFrame:
+    features = list(record.get("features") or [])
+    missing = [feature for feature in features if feature not in df.columns]
+    if missing:
+        raise HTTPException(400, "В запросе нет признаков: " + ", ".join(missing))
+    X = df[features].copy()
+    for feature in features:
+        original = X[feature]
+        if not pd.api.types.is_numeric_dtype(original):
+            numeric = pd.to_numeric(original, errors="coerce")
+            bad = numeric.isna() & original.notna()
+            if bool(bad.any()):
+                raise HTTPException(400, f"Признак {feature} должен быть числовым")
+        else:
+            numeric = original.astype(float)
+        if bool(numeric.isna().any()) or (
+            len(numeric) > 0 and not bool(np.isfinite(numeric.to_numpy(dtype=float)).all())
+        ):
+            raise HTTPException(400, f"Признак {feature} содержит пустые или неконечные значения (NaN/Inf)")
+        X[feature] = numeric
+    return X
+
+
+def _run_prediction(record: dict[str, Any], model: Any, df: pd.DataFrame) -> tuple[list[Any], list[Any] | None, list[Any] | None]:
+    X = _prepare_features(record, df)
+    try:
+        raw_predictions = model.predict(X)
+        predictions = (
+            raw_predictions.tolist() if hasattr(raw_predictions, "tolist") else list(raw_predictions)
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Ошибка предсказания: {str(exc).splitlines()[0][:300]}")
+    classes = None
+    probabilities = None
+    if record["task"] == "classification":
+        raw_classes = getattr(model, "classes_", None)
+        if raw_classes is not None:
+            classes = _jsonable(list(raw_classes))
+        meta = record.get("meta") or {}
+        has_proba = meta.get("has_proba", hasattr(model, "predict_proba"))
+        if has_proba and callable(getattr(model, "predict_proba", None)):
+            try:
+                raw_proba = model.predict_proba(X)
+                probabilities = raw_proba.tolist() if hasattr(raw_proba, "tolist") else list(raw_proba)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(400, f"Ошибка вероятностей: {str(exc).splitlines()[0][:300]}")
+    return predictions, probabilities, classes
 
 
 def create_app(store: Store | None = None) -> FastAPI:
@@ -311,48 +392,9 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, "Слишком много записей (максимум 10000)")
         if any(not isinstance(item, dict) for item in records):
             raise HTTPException(400, "Каждая запись должна быть JSON-объектом")
-        path = Path(str(record.get("path") or ""))
-        if not path.is_file():
-            raise HTTPException(404, "Файл модели не найден")
-        features = list(record.get("features") or [])
-        try:
-            model = joblib.load(path)
-        except Exception:
-            raise HTTPException(500, "Не удалось загрузить модель")
+        model = _load_prediction_model(record)
         df = pd.DataFrame(records)
-        missing = [feature for feature in features if feature not in df.columns]
-        if missing:
-            raise HTTPException(400, "В запросе нет признаков: " + ", ".join(missing))
-        X = df[features].copy()
-        for feature in features:
-            if not pd.api.types.is_numeric_dtype(X[feature]):
-                original = X[feature]
-                numeric = pd.to_numeric(original, errors="coerce")
-                bad = numeric.isna() & original.notna()
-                if bool(bad.any()):
-                    raise HTTPException(400, f"Признак {feature} должен быть числовым")
-                X[feature] = numeric
-        try:
-            raw_predictions = model.predict(X)
-            predictions = (
-                raw_predictions.tolist() if hasattr(raw_predictions, "tolist") else list(raw_predictions)
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(400, f"Ошибка предсказания: {str(exc).splitlines()[0][:300]}")
-        classes = None
-        probabilities = None
-        if record["task"] == "classification":
-            raw_classes = getattr(model, "classes_", None)
-            if raw_classes is not None:
-                classes = _jsonable(list(raw_classes))
-            meta = record.get("meta") or {}
-            has_proba = meta.get("has_proba", hasattr(model, "predict_proba"))
-            if has_proba and callable(getattr(model, "predict_proba", None)):
-                try:
-                    raw_proba = model.predict_proba(X)
-                    probabilities = raw_proba.tolist() if hasattr(raw_proba, "tolist") else list(raw_proba)
-                except Exception as exc:  # noqa: BLE001
-                    raise HTTPException(400, f"Ошибка вероятностей: {str(exc).splitlines()[0][:300]}")
+        predictions, probabilities, classes = _run_prediction(record, model, df)
         return _jsonable(
             {
                 "model_id": model_id,
@@ -361,6 +403,66 @@ def create_app(store: Store | None = None) -> FastAPI:
                 "probabilities": probabilities,
                 "classes": classes,
             }
+        )
+
+    @app.post("/api/models/{model_id}/predict/csv")
+    async def predict_model_csv(model_id: str, request: Request) -> Response:
+        record = store.get_model(model_id)
+        if not record:
+            raise HTTPException(404, "Модель не найдена")
+        content_type = request.headers.get("content-type", "").lower()
+        filename = ""
+        raw = await request.body()
+        if "multipart/form-data" in content_type:
+            raw, filename = _extract_multipart_file(content_type, raw)
+        if raw is None:
+            raise HTTPException(400, "Передайте CSV/JSONL файл в поле file")
+        if not raw:
+            raise HTTPException(400, "Пустое тело запроса")
+        if len(raw) > 5_000_000:
+            raise HTTPException(400, "Слишком большой файл (максимум 5 МБ)")
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise HTTPException(400, "Файл должен быть в кодировке UTF-8")
+        if not text.strip():
+            raise HTTPException(400, "Пустые данные")
+        jsonl = filename.lower().endswith((".jsonl", ".ndjson")) or "ndjson" in content_type or "jsonl" in content_type
+        if not jsonl and text.lstrip().startswith("{"):
+            jsonl = True
+        try:
+            if jsonl:
+                rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+                if not rows:
+                    raise HTTPException(400, "Пустые данные")
+                if any(not isinstance(row, dict) for row in rows):
+                    raise HTTPException(400, "Каждая строка JSONL должна быть JSON-объектом")
+                if len(rows) > 10000:
+                    raise HTTPException(400, "Слишком много записей (максимум 10000)")
+                df = pd.DataFrame(rows)
+            else:
+                df = pd.read_csv(io.StringIO(text))
+                if df.empty:
+                    raise HTTPException(400, "Пустые данные")
+                if len(df) > 10000:
+                    raise HTTPException(400, "Слишком много записей (максимум 10000)")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(400, "Не удалось разобрать CSV/JSONL")
+        model = _load_prediction_model(record)
+        predictions, probabilities, classes = _run_prediction(record, model, df)
+        out = df.copy()
+        out["prediction"] = predictions
+        if probabilities is not None and classes is not None:
+            for idx, cls in enumerate(classes):
+                out[f"proba_{cls}"] = [row[idx] for row in probabilities]
+        csv_text = out.to_csv(index=False)
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", model_id)
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="predictions_{safe_id}.csv"'},
         )
 
     # ---------- runs ----------
