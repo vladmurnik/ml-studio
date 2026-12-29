@@ -428,3 +428,133 @@ def test_batch_csv_jsonl_inference_and_validation(tmp_path: Path):
     # JSON predict rejects NaN/null numeric values too.
     nulls = client.post(f"/api/models/{model['id']}/predict", json={"x1": None, "x2": 1.0})
     assert nulls.status_code == 400
+
+
+def test_voting_strategy_soft_hard_and_validation(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+
+    def make_graph(base_models: str, voting: str):
+        return {
+            "nodes": [
+                _source(cid),
+                {
+                    "id": "meta",
+                    "type": "metamodel",
+                    "params": {
+                        "ensemble": "voting",
+                        "base_models": base_models,
+                        "voting": voting,
+                        "target": "target",
+                        "features": "x1,x2",
+                        "seed": 1,
+                    },
+                    "position": {"x": 0, "y": 0},
+                },
+                {
+                    "id": "eval",
+                    "type": "evaluate",
+                    "params": {"prediction_column": "prediction"},
+                    "position": {"x": 0, "y": 0},
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": "src", "sourceHandle": "out", "target": "meta", "targetHandle": "train"},
+                {"id": "e2", "source": "meta", "sourceHandle": "model", "target": "eval", "targetHandle": "model"},
+                {"id": "e3", "source": "src", "sourceHandle": "out", "target": "eval", "targetHandle": "data"},
+            ],
+        }
+
+    # hard voting works even with base models that do not provide probabilities
+    hard_graph = make_graph("decision_tree_classifier,linear_svc", "hard")
+    hard_model = Graph.model_validate(hard_graph)
+    hard_val = validate_graph(hard_model, store)
+    assert hard_val["ok"], hard_val["errors"]
+    assert hard_val["schemas"]["meta"]["model"]["has_proba"] is False
+    assert hard_val["schemas"]["meta"]["model"]["voting"] == "hard"
+    project = store.create_project("HardVote", hard_graph)
+    run = store.create_run(project["id"], hard_graph)
+    assert execute_run(run["id"], store) == 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "success", result["error"]
+    assert "prediction_proba" not in pd.read_parquet(result["nodes"]["eval"]["outputs"]["out"]).columns
+
+    # soft voting requires probabilities from all base models
+    soft_bad = Graph.model_validate(make_graph("decision_tree_classifier,linear_svc", "soft"))
+    soft_bad_val = validate_graph(soft_bad, store)
+    assert not soft_bad_val["ok"]
+    assert any("soft" in e["message"] and "linear_svc" in e["message"] for e in soft_bad_val["errors"])
+
+    # soft voting with probabilistic base models yields probabilities
+    soft_ok = make_graph("decision_tree_classifier,logistic_regression", "soft")
+    soft_ok_val = validate_graph(Graph.model_validate(soft_ok), store)
+    assert soft_ok_val["ok"], soft_ok_val["errors"]
+    assert soft_ok_val["schemas"]["meta"]["model"]["has_proba"] is True
+    project2 = store.create_project("SoftVote", soft_ok)
+    run2 = store.create_run(project2["id"], soft_ok)
+    assert execute_run(run2["id"], store) == 0
+    result2 = store.get_run(run2["id"])
+    assert result2["status"] == "success", result2["error"]
+    assert "prediction_proba" in pd.read_parquet(result2["nodes"]["eval"]["outputs"]["out"]).columns
+
+    # regression rejects explicit soft/hard
+    reg_bad = make_graph("linear_regression,decision_tree_regressor", "soft")
+    reg_val = validate_graph(Graph.model_validate(reg_bad), store)
+    assert not reg_val["ok"]
+    assert any("регресс" in e["message"] for e in reg_val["errors"])
+
+
+def test_finetune_partial_fit_rejects_unknown_classes(tmp_path: Path):
+    store, cid = _classification_store(tmp_path)
+    db = tmp_path / "clf.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO t VALUES (99.0, 99.0, 2)")
+    con.commit()
+    con.close()
+    graph = {
+        "nodes": [
+            {
+                "id": "src_train",
+                "type": "sql_source",
+                "params": {"connection_id": cid, "query": "SELECT x1, x2, target FROM t WHERE target IN (0, 1)"},
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "src_new",
+                "type": "sql_source",
+                "params": {"connection_id": cid, "query": "SELECT x1, x2, target FROM t WHERE target = 2"},
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "train",
+                "type": "train",
+                "params": {
+                    "model_type": "sgd_classifier",
+                    "target": "target",
+                    "features": "x1,x2",
+                    "hyperparams": '{"max_iter": 500}',
+                    "seed": 1,
+                },
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "ft",
+                "type": "finetune",
+                "params": {"mode": "partial_fit"},
+                "position": {"x": 0, "y": 0},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "src_train", "sourceHandle": "out", "target": "train", "targetHandle": "train"},
+            {"id": "e2", "source": "train", "sourceHandle": "model", "target": "ft", "targetHandle": "model"},
+            {"id": "e3", "source": "src_new", "sourceHandle": "out", "target": "ft", "targetHandle": "train"},
+        ],
+    }
+    graph_model = Graph.model_validate(graph)
+    validation = validate_graph(graph_model, store)
+    assert validation["ok"], validation["errors"]
+    project = store.create_project("UnknownClasses", graph)
+    run = store.create_run(project["id"], graph)
+    assert execute_run(run["id"], store) != 0
+    result = store.get_run(run["id"])
+    assert result["status"] == "failed"
+    assert "новые классы" in (result["error"] or "")

@@ -244,6 +244,11 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 "ensemble": ensemble,
                 "base_models": base_ids,
                 "meta_model": params.get("meta_model") if ensemble == "stacking" else None,
+                "voting": (
+                    model_info.get("voting")
+                    if ensemble == "voting" and task == "classification"
+                    else None
+                ),
                 "cv": int(params.get("cv") or 3) if ensemble == "stacking" else None,
                 "task": task,
                 "target": target,
@@ -274,7 +279,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                     f"    model = {cls_name}(estimators=base_estimators, final_estimator={meta_ctor}, cv={cv})"
                 )
             elif task == "classification":
-                voting = "soft" if meta["has_proba"] else "hard"
+                voting = model_info.get("voting") or ("soft" if meta["has_proba"] else "hard")
                 lines.append(
                     f'    model = VotingClassifier(estimators=base_estimators, voting="{voting}")'
                 )

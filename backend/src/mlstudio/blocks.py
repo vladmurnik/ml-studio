@@ -124,6 +124,7 @@ class MetaModelParams(BaseModel):
     ensemble: str = "stacking"
     base_models: str = ""
     meta_model: str = "logistic_regression"
+    voting: str = "auto"
     target: str = ""
     features: str = ""
     meta_hyperparams: str = "{}"
@@ -499,6 +500,17 @@ BLOCKS: dict[str, BlockDef] = {
             ),
             _field("base_models", "Базовые модели (минимум 2)", "model_types", "", options=MODEL_OPTIONS),
             _field("meta_model", "Метамодель (для stacking)", "select", "logistic_regression", options=MODEL_OPTIONS),
+            _field(
+                "voting",
+                "Стратегия voting (классификация)",
+                "select",
+                "auto",
+                options=[
+                    {"value": "auto", "label": "Авто (soft, если все дают вероятности, иначе hard)"},
+                    {"value": "soft", "label": "Soft (усреднение вероятностей)"},
+                    {"value": "hard", "label": "Hard (голосование классов)"},
+                ],
+            ),
             _field("target", "Целевая колонка", "text", "", placeholder="churn"),
             _field("features", "Признаки (через запятую; пусто = все числовые)", "text", "", placeholder="age, total_amount"),
             _field("meta_hyperparams", "Гиперпараметры метамодели (JSON)", "json", "{}", placeholder='{"C": 1.0}'),
@@ -1987,6 +1999,11 @@ def infer_schemas(
             raise BlockError("Базовые модели должны решать одну задачу: классификация или регрессия")
         task = next(iter(tasks))
         meta_type = str(params.get("meta_model") or "").strip()
+        voting = str(params.get("voting") or "auto").strip().lower()
+        if voting not in ("auto", "soft", "hard"):
+            raise BlockError(f"Неизвестная стратегия voting: {voting}")
+        if ensemble == "voting" and task == "regression" and voting != "auto":
+            raise BlockError("Стратегия soft/hard применима только к классификации; для регрессии используйте auto")
         meta_hp: dict[str, Any] = {}
         meta_merged: dict[str, Any] = {}
         if ensemble == "stacking":
@@ -2003,16 +2020,31 @@ def infer_schemas(
         target, target_type, features = _training_column_spec(
             schema, params.get("target"), params.get("features"), task
         )
+        voting_mode: str | None = None
         if task == "classification":
             if ensemble == "stacking":
                 has_proba = model_supports_proba(meta_type, meta_merged)
             else:
-                has_proba = all(
+                base_proba = all(
                     model_supports_proba(base_id, dict(MODEL_TYPES[base_id].get("defaults", {})))
                     for base_id in base_ids
                 )
+                if voting == "soft" and not base_proba:
+                    bad = [
+                        base_id
+                        for base_id in base_ids
+                        if not model_supports_proba(base_id, dict(MODEL_TYPES[base_id].get("defaults", {})))
+                    ]
+                    raise BlockError(
+                        "Стратегия soft требует вероятностей от всех базовых моделей; не поддерживают: "
+                        + ", ".join(bad)
+                    )
+                has_proba = voting == "soft" or (voting == "auto" and base_proba)
+                voting_mode = "soft" if has_proba else "hard"
         else:
             has_proba = False
+        if ensemble == "voting" and task == "regression":
+            voting_mode = None
         return {
             "model": {
                 "kind": "model",
@@ -2025,6 +2057,7 @@ def infer_schemas(
                 "ensemble": ensemble,
                 "base_models": base_ids,
                 "meta_model": meta_type if ensemble == "stacking" else None,
+                "voting": voting_mode,
                 "cv": cv if ensemble == "stacking" else None,
                 "meta_hyperparams": meta_hp,
             }
