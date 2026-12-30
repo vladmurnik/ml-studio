@@ -238,6 +238,9 @@ let csrfToken = "";
 export function setCsrfToken(token: string) {
   csrfToken = token || "";
 }
+export function csrfHeaders(): Record<string, string> {
+  return csrfToken ? { "X-CSRF-Token": csrfToken } : {};
+}
 
 export async function api<T>(url: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method || "GET").toUpperCase();

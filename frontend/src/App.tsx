@@ -18,6 +18,7 @@ import {
   api,
   BlockDef,
   Connection as DbConnection,
+  csrfHeaders,
   DbKind,
   errorMessage,
   FieldDef,
@@ -727,6 +728,8 @@ function ProjectsPage({
   const [err, setErr] = useState(error);
   const [teams, setTeams] = useState<TeamInfo[]>([]);
   const [teamId, setTeamId] = useState("default");
+  const [query, setQuery] = useState("");
+  const [teamFilter, setTeamFilter] = useState("all");
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -740,6 +743,14 @@ function ProjectsPage({
   }, [authRequired, user?.id]);
   const editableTeams = teams.filter((t) => t.my_role === "owner" || t.my_role === "editor");
   const canCreate = !authRequired || editableTeams.length > 0;
+  const projectTeams = teams.filter((t) => projects.some((p) => (p.team_id || "default") === t.id));
+  const filteredProjects = projects.filter((p) => {
+    if (teamFilter !== "all" && (p.team_id || "default") !== teamFilter) return false;
+    const needle = query.trim().toLowerCase();
+    if (!needle) return true;
+    return [p.name, p.id, p.team_name || "", p.owner_username || ""]
+      .some((value) => value.toLowerCase().includes(needle));
+  });
 
   async function importProject(file: File) {
     setImporting(true);
@@ -935,6 +946,44 @@ function ProjectsPage({
               <span><Icon name="alert" size={15} /> {err || error}</span>
             </div>
           )}
+          {projects.length > 0 && (
+            <div className="projects-toolbar">
+              <div className="projects-search">
+                <Icon name="search" size={14} />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Поиск по названию, id, владельцу…"
+                  aria-label="Поиск проектов"
+                />
+              </div>
+              {projectTeams.length > 1 && (
+                <div className="team-filter" role="group" aria-label="Фильтр по команде">
+                  <button
+                    type="button"
+                    className={teamFilter === "all" ? "active" : ""}
+                    onClick={() => setTeamFilter("all")}
+                  >
+                    Все команды
+                  </button>
+                  {projectTeams.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={teamFilter === t.id ? "active" : ""}
+                      onClick={() => setTeamFilter(t.id)}
+                    >
+                      {t.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(query.trim() || teamFilter !== "all") && (
+                <span className="muted small">Найдено: {filteredProjects.length} из {projects.length}</span>
+              )}
+            </div>
+          )}
           {projects.length === 0 && (
             <div className="empty-projects">
               <div className="empty-projects-icon"><Icon name="workflow" size={26} /></div>
@@ -942,8 +991,14 @@ function ProjectsPage({
               <p className="muted">Создайте проект и добавьте первый SQL-источник.</p>
             </div>
           )}
+          {projects.length > 0 && filteredProjects.length === 0 && (
+            <div className="empty-projects compact-empty">
+              <h3>Ничего не найдено</h3>
+              <p className="muted">Измените запрос или выберите другую команду.</p>
+            </div>
+          )}
           <div className="project-grid">
-            {projects.map((p) => (
+            {filteredProjects.map((p) => (
               <article className="project-card" key={p.id}>
                 <div className="project-card-head">
                   <div className="project-icon"><Icon name="workflow" size={19} /></div>
@@ -3176,7 +3231,7 @@ console.log(await res.json());`
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await fetch(endpoint + "/csv", { method: "POST", body: form });
+      const res = await fetch(endpoint + "/csv", { method: "POST", body: form, headers: csrfHeaders() });
       const text = await res.text();
       if (!res.ok) {
         let message = text || `HTTP ${res.status}`;
@@ -3225,7 +3280,7 @@ console.log(await res.json());`
     try {
       const res = await fetch(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...csrfHeaders() },
         body: bodyText,
       });
       if (!res.ok) throw new Error(await readError(res));
