@@ -315,6 +315,9 @@ export type HostInfo = {
   identity_file?: string | null;
   remote_dir: string;
   description?: string;
+  team_id?: string;
+  team_name?: string | null;
+  my_role?: string;
   created_by?: string | null;
   created_at: string;
   updated_at: string;
@@ -327,4 +330,13 @@ export type RemoteRunResult = {
   stdout: string;
   stderr: string;
   duration_seconds: number;
+};
+
+export type ProjectComment = {
+  id: number;
+  project_id: string;
+  user_id?: string | null;
+  author: string;
+  text: string;
+  created_at: string;
 };

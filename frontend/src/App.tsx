@@ -41,6 +41,7 @@ import { useAuth } from "./AuthGate";
 import TeamsModal from "./TeamsModal";
 import HostsModal from "./HostsModal";
 import { ThemeSwitcher } from "./theme";
+import CommentsModal from "./CommentsModal";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -176,6 +177,12 @@ const ICON_PATHS: Record<string, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="9" />
       <path d="m8 12 2.5 2.5L16 9" />
+    </>
+  ),
+  message: (
+    <>
+      <path d="M21 12a8 8 0 0 1-8 8H5l-3 2 1.5-5A8 8 0 1 1 21 12z" />
+      <path d="M8 11h8M8 15h5" />
     </>
   ),
   alert: (
@@ -560,6 +567,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [fatal, setFatal] = useState("");
   const [teamsOpen, setTeamsOpen] = useState(false);
+  const [commentsOpen, setCommentsOpen] = useState(false);
   const [hostsOpen, setHostsOpen] = useState(false);
 
   const loadProjects = useCallback(async () => {
@@ -1058,6 +1066,7 @@ function ProjectEditor({
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
   const myRole = project?.my_role || "owner";
   const [editorBlocked, setEditorBlocked] = useState("");
+  const [commentsOpen, setCommentsOpen] = useState(false);
   const readOnly = myRole === "viewer" || Boolean(editorBlocked);
   const readOnlyReason = myRole === "viewer" ? "Ваша роль — наблюдатель: изменения и запуск недоступны." : editorBlocked;
 
@@ -1774,6 +1783,13 @@ function ProjectEditor({
                 </button>
               </>
             )}
+            {project?.team_name && <span className="project-meta-pill">{project.team_name}</span>}
+            {project?.owner_username && <span className="project-owner muted small">{project.owner_username}</span>}
+            {project?.my_role && project.my_role !== "owner" && (
+              <span className={`role-badge role-${project.my_role}`}>
+                {project.my_role === "editor" ? "редактор" : "наблюдатель"}
+              </span>
+            )}
             {dirty && <span className="dirty-badge">не сохранено</span>}
           </div>
         </div>
@@ -1808,6 +1824,10 @@ function ProjectEditor({
           >
             <Icon name="history" size={14} />
             История
+          </button>
+          <button onClick={() => setCommentsOpen(true)} disabled={!project}>
+            <Icon name="message" size={14} />
+            Обсуждение
           </button>
           <button onClick={openExport}>
             <Icon name="code" size={14} />
@@ -1859,6 +1879,16 @@ function ProjectEditor({
             {readOnlyReason || "Режим только просмотра"}
           </span>
         </div>
+      )}
+
+      {commentsOpen && project && (
+        <CommentsModal
+          projectId={projectId}
+          projectName={project.name}
+          currentUserId={currentUser?.id}
+          canModerate={myRole === "owner"}
+          onClose={() => setCommentsOpen(false)}
+        />
       )}
 
       <div className={`workspace ${readOnly ? "workspace-readonly" : ""}`}>

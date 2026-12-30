@@ -141,3 +141,68 @@ def test_hosts_api_crud_and_safe_file_exchange_and_remote_run(tmp_path: Path, mo
     assert client.put(f"/api/hosts/{host_id}", json={**host_body, "name": "GPU 2"}).json()["name"] == "GPU 2"
     assert client.delete(f"/api/hosts/{host_id}").status_code == 200
     assert client.get("/api/hosts").json() == []
+
+
+def test_hosts_are_scoped_to_team_roles(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MLSTUDIO_AUTH_REQUIRED", "1")
+    monkeypatch.setenv("MLSTUDIO_BOOTSTRAP_TOKEN", "host-scope-bootstrap-token")
+    store = Store(tmp_path / "data")
+    (store.data_dir / "known_hosts").write_text("gpu.example.org ssh-ed25519 AAAA\n")
+    key = tmp_path / "id"
+    key.write_text("k")
+    key.chmod(0o600)
+    admin = TestClient(create_app(store))
+    setup = admin.post(
+        "/api/auth/setup",
+        json={"username": "root", "password": "very-long-password-123", "bootstrap_token": "host-scope-bootstrap-token"},
+    )
+    assert setup.status_code == 200
+    ah = {"X-CSRF-Token": setup.json()["csrf_token"]}
+    alpha = admin.post("/api/teams", json={"name": "Alpha"}, headers=ah).json()["id"]
+    beta = admin.post("/api/teams", json={"name": "Beta"}, headers=ah).json()["id"]
+    for username, team, role in (("alpha_ed", alpha, "editor"), ("alpha_view", alpha, "viewer"), ("beta_ed", beta, "editor")):
+        r = admin.post(
+            "/api/users",
+            json={"username": username, "password": "very-long-password-123", "role": "member", "team_id": team, "team_role": role},
+            headers=ah,
+        )
+        assert r.status_code == 200, r.text
+
+    body = {
+        "name": "Alpha GPU",
+        "host": "gpu.example.org",
+        "port": 22,
+        "username": "ml",
+        "identity_file": str(key),
+        "remote_dir": "/srv/mlstudio",
+        "team_id": alpha,
+    }
+    created = admin.post("/api/hosts", json=body, headers=ah)
+    assert created.status_code == 200 and created.json()["team_id"] == alpha
+    host_id = created.json()["id"]
+    assert admin.post("/api/hosts", json={**body, "team_id": "no-such-team"}, headers=ah).status_code == 404
+
+    def login(username: str) -> tuple[TestClient, dict[str, str]]:
+        c = TestClient(create_app(store))
+        r = c.post("/api/auth/login", json={"username": username, "password": "very-long-password-123"})
+        assert r.status_code == 200
+        return c, {"X-CSRF-Token": r.json()["csrf_token"]}
+
+    alpha_ed, aeh = login("alpha_ed")
+    alpha_view, avh = login("alpha_view")
+    beta_ed, beh = login("beta_ed")
+
+    assert [h["id"] for h in alpha_ed.get("/api/hosts").json()] == [host_id]
+    assert alpha_ed.get("/api/hosts").json()[0]["my_role"] == "editor"
+    assert alpha_ed.get("/api/hosts").json()[0]["team_name"] == "Alpha"
+    assert alpha_view.get("/api/hosts").json()[0]["my_role"] == "viewer"
+    assert beta_ed.get("/api/hosts").json() == []
+    assert beta_ed.post(f"/api/hosts/{host_id}/test", headers=beh).status_code == 403
+    assert beta_ed.get(f"/api/hosts/{host_id}/files").status_code == 403
+    assert beta_ed.delete(f"/api/hosts/{host_id}", headers=beh).status_code == 403
+    # viewer sees metadata, but cannot touch files or test the host
+    assert alpha_view.post(f"/api/hosts/{host_id}/test", headers=avh).status_code == 403
+    assert alpha_view.get(f"/api/hosts/{host_id}/files").status_code == 403
+    # non-admin cannot add or edit hosts even in own team
+    assert alpha_ed.post("/api/hosts", json=body, headers=aeh).status_code == 403
+    assert alpha_ed.put(f"/api/hosts/{host_id}", json=body, headers=aeh).status_code == 403

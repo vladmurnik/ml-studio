@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, HostInfo, ProjectSummary, RemoteRunResult } from "./api";
+import { api, errorMessage, HostInfo, ProjectSummary, RemoteRunResult, TeamInfo } from "./api";
 import { useAuth } from "./AuthGate";
 
 const EMPTY_FORM = {
@@ -10,6 +10,7 @@ const EMPTY_FORM = {
   identity_file: "",
   remote_dir: "",
   description: "",
+  team_id: "default",
 };
 
 export default function HostsModal({
@@ -23,6 +24,7 @@ export default function HostsModal({
   const isAdmin = user?.role === "admin";
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [teams, setTeams] = useState<TeamInfo[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [projectId, setProjectId] = useState(defaultProjectId || "");
   const [files, setFiles] = useState<string[]>([]);
@@ -59,6 +61,11 @@ export default function HostsModal({
         await loadHosts();
       } catch (e) {
         setError(errorMessage(e));
+      }
+      try {
+        setTeams(await api<TeamInfo[]>("/api/teams"));
+      } catch {
+        setTeams([]);
       }
       try {
         const list = await api<ProjectSummary[]>("/api/projects");
@@ -102,6 +109,7 @@ export default function HostsModal({
       identity_file: h.identity_file || "",
       remote_dir: h.remote_dir,
       description: h.description || "",
+      team_id: h.team_id || "default",
     });
     setShowForm(true);
   };
@@ -200,6 +208,7 @@ export default function HostsModal({
                 >
                   <span className="team-item-name">{h.name}</span>
                   <span className="team-item-meta">{h.username}@{h.host}:{h.port}</span>
+                  {h.team_name && <span className="team-item-meta">{h.team_name}</span>}
                 </button>
               ))}
               {!hosts.length && <div className="muted small">Машины ещё не добавлены.</div>}
@@ -232,6 +241,11 @@ export default function HostsModal({
                 <label className="field"><span className="field-label">Описание</span>
                   <input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
                 </label>
+                <label className="field"><span className="field-label">Команда</span>
+                  <select value={form.team_id} onChange={(e) => setForm({ ...form, team_id: e.target.value })}>
+                    {teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                </label>
                 <div className="modal-actions">
                   <button className="ghost small" onClick={() => setShowForm(false)} disabled={busy}>Отмена</button>
                   <button className="primary small" onClick={saveHost} disabled={busy || !form.name.trim() || !form.host.trim() || !form.username.trim() || !form.remote_dir.trim()}>
@@ -250,6 +264,7 @@ export default function HostsModal({
                     <div className="section-title">{selected.name}</div>
                     <div className="muted small">
                       {selected.username}@{selected.host}:{selected.port} · каталог {selected.remote_dir}
+                      {selected.team_name ? ` · команда ${selected.team_name}` : ""}
                     </div>
                     {selected.description && <div className="muted small">{selected.description}</div>}
                   </div>

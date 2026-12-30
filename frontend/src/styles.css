@@ -4898,3 +4898,68 @@ code {
   justify-content: center;
   margin-top: 4px;
 }
+
+/* Comments */
+.comments-modal {
+  width: min(640px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.comments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: auto;
+  max-height: 46vh;
+  min-height: 120px;
+  padding-right: 2px;
+}
+.comment-row {
+  border: 1px solid var(--border-soft);
+  background: var(--panel-2);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.comment-row.mine {
+  border-color: var(--accent);
+}
+.comment-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.comment-author {
+  font-weight: 600;
+}
+.comment-time {
+  color: var(--muted);
+  font-size: 11px;
+}
+.comment-delete {
+  margin-left: auto;
+}
+.comment-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
+}
+.comment-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.comment-compose-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.project-owner {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

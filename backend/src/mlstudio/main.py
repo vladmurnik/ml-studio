@@ -155,6 +155,10 @@ class TeamRoleBody(BaseModel):
     role: str
 
 
+class CommentBody(BaseModel):
+    text: str
+
+
 class HostBody(BaseModel):
     name: str
     host: str
@@ -163,6 +167,7 @@ class HostBody(BaseModel):
     identity_file: str | None = None
     remote_dir: str
     description: str = ""
+    team_id: str | None = None
 
 
 class HostFileBody(BaseModel):
@@ -876,14 +881,70 @@ def create_app(store: Store | None = None) -> FastAPI:
         store.add_audit(actor.get("username"), "team.member_removed", target=team_id, detail=f"user={user_id}", ip=client_ip(request.scope))
         return {"ok": True}
 
+    # ---------- project comments ----------
+    @app.get("/api/projects/{project_id}/comments", tags=["projects"], summary="Обсуждение проекта")
+    def list_comments(project_id: str, request: Request) -> list[dict[str, Any]]:
+        project = project_or_404(project_id)
+        _project_role(request, project)
+        return store.list_comments(project_id)
+
+    @app.post("/api/projects/{project_id}/comments", tags=["projects"], summary="Добавить комментарий")
+    def add_comment(project_id: str, body: CommentBody, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        _project_role(request, project)
+        user = _request_user(request)
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(400, "Комментарий не может быть пустым")
+        if len(text) > 2000:
+            raise HTTPException(400, "Комментарий слишком длинный (максимум 2000 символов)")
+        comment = store.add_comment(project_id, user.get("id"), user.get("username") or "unknown", text)
+        store.add_audit(
+            user.get("username"), "project.comment_added", target=project_id,
+            detail=f"comment={comment['id']}", ip=client_ip(request.scope),
+        )
+        return comment
+
+    @app.delete("/api/projects/{project_id}/comments/{comment_id}", tags=["projects"], summary="Удалить комментарий")
+    def delete_comment(project_id: str, comment_id: int, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        user = _request_user(request)
+        role = _project_role(request, project)
+        comment = store.get_comment(comment_id)
+        if not comment or comment["project_id"] != project_id:
+            raise HTTPException(404, "Комментарий не найден")
+        if not _is_admin(user) and role != "owner" and comment.get("user_id") != user.get("id"):
+            raise HTTPException(403, "Удалить комментарий может только автор или владелец проекта")
+        store.delete_comment(comment_id)
+        store.add_audit(
+            user.get("username"), "project.comment_deleted", target=project_id,
+            detail=f"comment={comment_id}", ip=client_ip(request.scope),
+        )
+        return {"ok": True}
+
     # ---------- remote hosts ----------
     def _known_hosts() -> Path:
         return store.data_dir / "known_hosts"
 
-    def _host_or_404(host_id: str) -> dict[str, Any]:
+    def _host_role(request: Request, host: dict[str, Any], allowed: tuple[str, ...]) -> str:
+        user = _request_user(request)
+        if _is_admin(user):
+            role = "owner"
+        else:
+            role = store.user_team_roles(user["id"]).get(host.get("team_id") or "default")
+        if role is None:
+            raise HTTPException(403, "Нет доступа к машине")
+        if role not in allowed:
+            raise HTTPException(403, "Недостаточно прав: роль наблюдателя только для чтения")
+        return role
+
+    def _host_for_user(
+        request: Request, host_id: str, allowed: tuple[str, ...]
+    ) -> dict[str, Any]:
         host = store.get_host(host_id)
         if not host:
             raise HTTPException(404, "Машина не найдена")
+        _host_role(request, host, allowed)
         return host
 
     def _transport(host: dict[str, Any]) -> SshTransport:
@@ -897,28 +958,49 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.get("/api/hosts", tags=["hosts"], summary="Внешние машины")
     def list_hosts(request: Request) -> list[dict[str, Any]]:
-        _request_user(request)
-        return store.list_hosts()
+        user = _request_user(request)
+        roles = store.user_team_roles(user["id"])
+        result = []
+        for host in store.list_hosts():
+            if _is_admin(user):
+                role = "owner"
+            else:
+                role = roles.get(host.get("team_id") or "default")
+                if role is None:
+                    continue
+            item = dict(host)
+            item["my_role"] = role
+            result.append(item)
+        return result
 
     @app.post("/api/hosts", tags=["hosts"], summary="Добавить внешнюю машину")
     def create_host(body: HostBody, request: Request) -> dict[str, Any]:
         actor = _require_admin(request)
-        host = store.create_host(_validate_host_body(body), created_by=actor.get("username"))
-        store.add_audit(actor.get("username"), "host.created", target=host["id"], detail=host["name"], ip=client_ip(request.scope))
+        team_id = body.team_id or "default"
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        host = store.create_host(_validate_host_body(body), created_by=actor.get("username"), team_id=team_id)
+        store.add_audit(actor.get("username"), "host.created", target=host["id"], detail=f"{host['name']} team={team_id}", ip=client_ip(request.scope))
         return host
 
     @app.put("/api/hosts/{host_id}", tags=["hosts"], summary="Изменить внешнюю машину")
     def update_host(host_id: str, body: HostBody, request: Request) -> dict[str, Any]:
         actor = _require_admin(request)
-        _host_or_404(host_id)
-        host = store.update_host(host_id, _validate_host_body(body))
+        old = store.get_host(host_id)
+        if not old:
+            raise HTTPException(404, "Машина не найдена")
+        team_id = body.team_id or old.get("team_id") or "default"
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        host = store.update_host(host_id, _validate_host_body(body), team_id=team_id)
         store.add_audit(actor.get("username"), "host.updated", target=host_id, detail=host["name"] if host else "", ip=client_ip(request.scope))
         return host  # type: ignore[return-value]
 
     @app.delete("/api/hosts/{host_id}", tags=["hosts"], summary="Удалить внешнюю машину")
     def delete_host(host_id: str, request: Request) -> dict[str, Any]:
         actor = _require_admin(request)
-        _host_or_404(host_id)
+        if not store.get_host(host_id):
+            raise HTTPException(404, "Машина не найдена")
         store.delete_host(host_id)
         store.add_audit(actor.get("username"), "host.deleted", target=host_id, ip=client_ip(request.scope))
         return {"ok": True}
@@ -926,7 +1008,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.post("/api/hosts/{host_id}/test", tags=["hosts"], summary="Проверить SSH-подключение")
     def test_host(host_id: str, request: Request) -> dict[str, Any]:
         actor = _require_contributor(request)
-        host = _host_or_404(host_id)
+        host = _host_for_user(request, host_id, ("owner", "editor"))
         try:
             result = _transport(host).test()
         except RemoteError as exc:
@@ -937,7 +1019,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.get("/api/hosts/{host_id}/files", tags=["hosts"], summary="Файлы в удалённом каталоге")
     def list_host_files(host_id: str, request: Request) -> list[str]:
         _require_contributor(request)
-        host = _host_or_404(host_id)
+        host = _host_for_user(request, host_id, ("owner", "editor"))
         try:
             return _transport(host).list_files()
         except RemoteError as exc:
@@ -946,7 +1028,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.post("/api/hosts/{host_id}/files", tags=["hosts"], summary="Загрузить файл на внешнюю машину")
     def upload_host_file(host_id: str, body: HostFileBody, request: Request) -> dict[str, Any]:
         actor = _require_contributor(request)
-        host = _host_or_404(host_id)
+        host = _host_for_user(request, host_id, ("owner", "editor"))
         try:
             filename = validate_filename(body.filename)
             data = decode_upload(body.content_base64)
@@ -972,7 +1054,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.get("/api/hosts/{host_id}/files/{filename}", tags=["hosts"], summary="Скачать файл с внешней машины")
     def download_host_file(host_id: str, filename: str, request: Request) -> Response:
         actor = _require_contributor(request)
-        host = _host_or_404(host_id)
+        host = _host_for_user(request, host_id, ("owner", "editor"))
         try:
             name = validate_filename(filename)
         except RemoteError as exc:
@@ -1004,7 +1086,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.post("/api/hosts/{host_id}/run-script", tags=["hosts"], summary="Запустить standalone-скрипт проекта на внешней машине")
     def run_host_script(host_id: str, body: HostRunBody, request: Request) -> dict[str, Any]:
         actor = _require_contributor(request)
-        host = _host_or_404(host_id)
+        host = _host_for_user(request, host_id, ("owner", "editor"))
         project = project_or_404(body.project_id)
         _require_project_role(request, project)
         if not 30 <= body.timeout_seconds <= 900:

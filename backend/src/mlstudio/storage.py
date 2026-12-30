@@ -177,6 +177,15 @@ class Store:
                     acquired_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS project_comments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id TEXT NOT NULL,
+                    user_id TEXT,
+                    author TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_comments_project ON project_comments(project_id, id);
                 CREATE TABLE IF NOT EXISTS hosts (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -186,6 +195,7 @@ class Store:
                     identity_file TEXT,
                     remote_dir TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
+                    team_id TEXT NOT NULL DEFAULT 'default',
                     created_by TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -203,6 +213,9 @@ class Store:
             ):
                 if name not in proj_cols:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {name} {ddl}")
+            host_cols = {r["name"] for r in conn.execute("PRAGMA table_info(hosts)").fetchall()}
+            if "team_id" not in host_cols:
+                conn.execute("ALTER TABLE hosts ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
             ts = now_iso()
             conn.execute(
                 "INSERT OR IGNORE INTO teams (id, name, created_at) VALUES ('default', 'Общая команда', ?)",
@@ -516,40 +529,91 @@ class Store:
             else:
                 conn.execute("DELETE FROM project_locks WHERE project_id = ?", (project_id,))
 
+    # ---------- project comments ----------
+    def list_comments(self, project_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, project_id, user_id, author, text, created_at FROM project_comments "
+                "WHERE project_id = ? ORDER BY id DESC LIMIT ?",
+                (project_id, limit),
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def add_comment(self, project_id: str, user_id: str | None, author: str, text: str) -> dict[str, Any]:
+        ts = now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO project_comments (project_id, user_id, author, text, created_at) VALUES (?, ?, ?, ?, ?)",
+                (project_id, user_id, author, text, ts),
+            )
+            comment_id = cur.lastrowid
+            row = conn.execute(
+                "SELECT id, project_id, user_id, author, text, created_at FROM project_comments WHERE id = ?",
+                (comment_id,),
+            ).fetchone()
+        return dict(row)
+
+    def get_comment(self, comment_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, project_id, user_id, author, text, created_at FROM project_comments WHERE id = ?",
+                (comment_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_comment(self, comment_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM project_comments WHERE id = ?", (comment_id,))
+            return cur.rowcount > 0
+
+    def delete_project_comments(self, project_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM project_comments WHERE project_id = ?", (project_id,))
+
     # ---------- remote hosts ----------
     def list_hosts(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM hosts ORDER BY name COLLATE NOCASE, created_at").fetchall()
+            rows = conn.execute(
+                "SELECT h.*, t.name AS team_name FROM hosts h "
+                "LEFT JOIN teams t ON t.id = h.team_id "
+                "ORDER BY h.name COLLATE NOCASE, h.created_at"
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def get_host(self, host_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM hosts WHERE id = ?", (host_id,)).fetchone()
+            row = conn.execute(
+                "SELECT h.*, t.name AS team_name FROM hosts h "
+                "LEFT JOIN teams t ON t.id = h.team_id WHERE h.id = ?",
+                (host_id,),
+            ).fetchone()
         return dict(row) if row else None
 
-    def create_host(self, fields: dict[str, Any], created_by: str | None = None) -> dict[str, Any]:
+    def create_host(
+        self, fields: dict[str, Any], created_by: str | None = None, team_id: str = "default"
+    ) -> dict[str, Any]:
         host_id = "host_" + uuid.uuid4().hex[:10]
         ts = now_iso()
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO hosts (id, name, host, port, username, identity_file, remote_dir, description, created_by, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO hosts (id, name, host, port, username, identity_file, remote_dir, description, team_id, created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     host_id, fields["name"], fields["host"], int(fields["port"]), fields["username"],
                     fields.get("identity_file"), fields["remote_dir"], fields.get("description", ""),
-                    created_by, ts, ts,
+                    team_id, created_by, ts, ts,
                 ),
             )
         return self.get_host(host_id)  # type: ignore[return-value]
 
-    def update_host(self, host_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    def update_host(self, host_id: str, fields: dict[str, Any], team_id: str = "default") -> dict[str, Any] | None:
         with self.connect() as conn:
             cur = conn.execute(
-                "UPDATE hosts SET name = ?, host = ?, port = ?, username = ?, identity_file = ?, remote_dir = ?, description = ?, updated_at = ? WHERE id = ?",
+                "UPDATE hosts SET name = ?, host = ?, port = ?, username = ?, identity_file = ?, remote_dir = ?, description = ?, team_id = ?, updated_at = ? WHERE id = ?",
                 (
                     fields["name"], fields["host"], int(fields["port"]), fields["username"],
                     fields.get("identity_file"), fields["remote_dir"], fields.get("description", ""),
-                    now_iso(), host_id,
+                    team_id, now_iso(), host_id,
                 ),
             )
             if cur.rowcount == 0:
@@ -726,6 +790,7 @@ class Store:
             self._stop_run_process(row["pid"])
         with self.connect() as conn:
             conn.execute("DELETE FROM project_locks WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM project_comments WHERE project_id = ?", (project_id,))
             run_rows = conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()
             conn.execute("DELETE FROM run_nodes WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)", (project_id,))
             conn.execute("DELETE FROM run_metrics WHERE project_id = ?", (project_id,))
