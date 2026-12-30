@@ -34,9 +34,11 @@ import {
   RunSummary,
   SavedModel,
   Schema,
+  TeamInfo,
   Validation,
 } from "./api";
 import { useAuth } from "./AuthGate";
+import TeamsModal from "./TeamsModal";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -555,6 +557,7 @@ export default function App() {
   });
   const [loading, setLoading] = useState(true);
   const [fatal, setFatal] = useState("");
+  const [teamsOpen, setTeamsOpen] = useState(false);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -640,47 +643,75 @@ export default function App() {
       </div>
     );
   }
-  if (projectId && blocks.length) {
-    return (
-      <ProjectEditor
-        projectId={projectId}
-        blocks={blocks}
-        connections={connections}
-        dbKinds={dbKinds}
-        models={models}
-        onBack={goHome}
-        onRefreshData={refreshBase}
-      />
-    );
-  }
   return (
-    <ProjectsPage
-      projects={projects}
-      onOpen={openProject}
-      onReload={async () => {
-        await Promise.all([loadProjects(), refreshBase()]);
-      }}
-      error={fatal}
-    />
+    <>
+      {projectId && blocks.length ? (
+        <ProjectEditor
+          projectId={projectId}
+          blocks={blocks}
+          connections={connections}
+          dbKinds={dbKinds}
+          models={models}
+          onBack={goHome}
+          onRefreshData={refreshBase}
+          onOpenTeams={() => setTeamsOpen(true)}
+        />
+      ) : (
+        <ProjectsPage
+          projects={projects}
+          onOpen={openProject}
+          onOpenTeams={() => setTeamsOpen(true)}
+          onReload={async () => {
+            await Promise.all([loadProjects(), refreshBase()]);
+          }}
+          error={fatal}
+        />
+      )}
+      {teamsOpen && (
+        <TeamsModal
+          onClose={() => setTeamsOpen(false)}
+          onChanged={() => {
+            loadProjects().catch(() => {});
+          }}
+        />
+      )}
+    </>
   );
 }
 
 function ProjectsPage({
   projects,
   onOpen,
+  onOpenTeams,
   onReload,
   error,
 }: {
   projects: ProjectSummary[];
   onOpen: (id: string) => void;
+  onOpenTeams: () => void;
   onReload: () => Promise<void>;
   error: string;
 }) {
+  const { user, authRequired } = useAuth();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [err, setErr] = useState(error);
+  const [teams, setTeams] = useState<TeamInfo[]>([]);
+  const [teamId, setTeamId] = useState("default");
   const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    api<TeamInfo[]>("/api/teams")
+      .then((list) => {
+        setTeams(list);
+        const editable = list.filter((t) => t.my_role === "owner" || t.my_role === "editor");
+        setTeamId((cur) => (editable.some((t) => t.id === cur) ? cur : editable[0]?.id || ""));
+      })
+      .catch(() => {});
+  }, [authRequired, user?.id]);
+  const editableTeams = teams.filter((t) => t.my_role === "owner" || t.my_role === "editor");
+  const canCreate = !authRequired || editableTeams.length > 0;
 
   async function importProject(file: File) {
     setImporting(true);
@@ -717,7 +748,7 @@ function ProjectsPage({
     try {
       const res = await api<{ project: Project }>("/api/projects", {
         method: "POST",
-        body: JSON.stringify({ name: title }),
+        body: JSON.stringify({ name: title, team_id: teamId || undefined }),
       });
       await onReload();
       onOpen(res.project.id);
@@ -763,6 +794,9 @@ function ProjectsPage({
             </div>
           </div>
           <div className="landing-nav-meta">
+            <button className="ghost small" onClick={onOpenTeams}>
+              Команды
+            </button>
             <UserChip />
           </div>
         </header>
@@ -795,6 +829,16 @@ function ProjectsPage({
                 <p>Начните с чистого холста или импортируйте готовый граф.</p>
               </div>
             </div>
+            {editableTeams.length > 1 && (
+              <label className="field create-team-field">
+                <span className="field-label">Команда</span>
+                <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+                  {editableTeams.map((t) => (
+                    <option key={t.id} value={t.id}>{t.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label className="create-label" htmlFor="project-name">Название проекта</label>
             <input
               id="project-name"
@@ -805,7 +849,7 @@ function ProjectsPage({
                 if (e.key === "Enter") createProject();
               }}
             />
-            <button className="primary create-submit" onClick={createProject} disabled={busy || importing}>
+            <button className="primary create-submit" onClick={createProject} disabled={busy || importing || !canCreate}>
               <Icon name="plus" size={16} />
               {busy ? "Создание…" : "Создать проект"}
             </button>
@@ -821,11 +865,14 @@ function ProjectsPage({
                 if (file) importProject(file);
               }}
             />
+            {!canCreate && (
+              <p className="create-hint">Ваша роль — наблюдатель. Создание и импорт проектов недоступны.</p>
+            )}
             <button
               type="button"
               className="import-button"
               onClick={() => fileRef.current?.click()}
-              disabled={busy || importing}
+              disabled={busy || importing || !canCreate}
             >
               <Icon name="upload" size={16} />
               {importing ? "Импорт…" : "Импорт JSON"}
@@ -873,6 +920,15 @@ function ProjectsPage({
                   </div>
                   {p.id === "demo" && <span className="pill demo-pill">Демо</span>}
                 </div>
+                <div className="project-meta-row">
+                  {p.team_name && <span className="project-meta-pill">{p.team_name}</span>}
+                  {p.owner_username && <span className="muted small">владелец: {p.owner_username}</span>}
+                  {p.my_role && p.my_role !== "owner" && (
+                    <span className={`role-badge role-${p.my_role}`}>
+                      {p.my_role === "editor" ? "редактор" : "наблюдатель"}
+                    </span>
+                  )}
+                </div>
                 <div className="project-stats">
                   <span><strong>{plural(p.node_count, "блок", "блока", "блоков")}</strong></span>
                   <span><strong>{plural(p.edge_count, "связь", "связи", "связей")}</strong></span>
@@ -883,22 +939,26 @@ function ProjectsPage({
                     Открыть
                     <Icon name="arrowRight" size={15} />
                   </button>
-                  <button
-                    className="ghost icon-button"
-                    title="Дублировать проект"
-                    aria-label={`Дублировать проект ${p.name}`}
-                    onClick={() => duplicateProject(p.id, p.name)}
-                  >
-                    <Icon name="copy" size={16} />
-                  </button>
-                  <button
-                    className="ghost icon-button delete-project"
-                    title="Удалить проект"
-                    aria-label={`Удалить проект ${p.name}`}
-                    onClick={() => removeProject(p.id, p.name)}
-                  >
-                    <Icon name="trash" size={16} />
-                  </button>
+                  {p.my_role !== "viewer" && (
+                    <button
+                      className="ghost icon-button"
+                      title="Дублировать проект"
+                      aria-label={`Дублировать проект ${p.name}`}
+                      onClick={() => duplicateProject(p.id, p.name)}
+                    >
+                      <Icon name="copy" size={16} />
+                    </button>
+                  )}
+                  {p.my_role === "owner" && (
+                    <button
+                      className="ghost icon-button delete-project"
+                      title="Удалить проект"
+                      aria-label={`Удалить проект ${p.name}`}
+                      onClick={() => removeProject(p.id, p.name)}
+                    >
+                      <Icon name="trash" size={16} />
+                    </button>
+                  )}
                 </div>
               </article>
             ))}
@@ -922,6 +982,7 @@ function ProjectEditor({
   models,
   onBack,
   onRefreshData,
+  onOpenTeams,
 }: {
   projectId: string;
   blocks: BlockDef[];
@@ -930,7 +991,9 @@ function ProjectEditor({
   models: SavedModel[];
   onBack: () => void;
   onRefreshData: () => Promise<void>;
+  onOpenTeams: () => void;
 }) {
+  const { user: currentUser } = useAuth();
   const defs = useMemo(() => Object.fromEntries(blocks.map((b) => [b.type, b])), [blocks]);
   const [project, setProject] = useState<Project | null>(null);
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
@@ -970,9 +1033,14 @@ function ProjectEditor({
   const graphRevRef = useRef(0);
   const runRef = useRef<Run | null>(null);
   const validationRef = useRef<Validation | null>(null);
+  const projectVersionRef = useRef<number>(1);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
+  const myRole = project?.my_role || "owner";
+  const [editorBlocked, setEditorBlocked] = useState("");
+  const readOnly = myRole === "viewer" || Boolean(editorBlocked);
+  const readOnlyReason = myRole === "viewer" ? "Ваша роль — наблюдатель: изменения и запуск недоступны." : editorBlocked;
 
   const loadHistory = useCallback(async () => {
     try {
@@ -1018,6 +1086,7 @@ function ProjectEditor({
         const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
         if (cancelled) return;
         setProject(res.project);
+        projectVersionRef.current = res.project.version ?? 1;
         validationRef.current = res.validation;
         setValidation(res.validation);
         const flowNodes = res.project.graph.nodes.map((n) => toFlowNode(n, defs));
@@ -1078,6 +1147,40 @@ function ProjectEditor({
   }, [projectId, blocks.length]);
 
   useEffect(() => {
+    if (!project || project.my_role === "viewer") {
+      setEditorBlocked("");
+      return;
+    }
+    let stopped = false;
+    const acquire = async () => {
+      try {
+        const res = await api<{ lock: { user_id: string; username: string } }>(
+          `/api/projects/${projectId}/lock`,
+          { method: "POST" }
+        );
+        if (!stopped) {
+          if (res.lock && currentUser && res.lock.user_id !== currentUser.id) {
+            setEditorBlocked(`Проект сейчас редактирует ${res.lock.username}`);
+          } else {
+            setEditorBlocked("");
+          }
+        }
+      } catch (e) {
+        if (!stopped && /редактирует/.test(errorMessage(e))) {
+          setEditorBlocked(errorMessage(e));
+        }
+      }
+    };
+    acquire();
+    const timer = window.setInterval(acquire, 30000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      api(`/api/projects/${projectId}/lock`, { method: "DELETE" }).catch(() => {});
+    };
+  }, [projectId, project?.id, project?.my_role, currentUser?.id]);
+
+  useEffect(() => {
     if (!dirty) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -1089,15 +1192,24 @@ function ProjectEditor({
 
   const saveWith = useCallback(
     async (nodesArg: any[], edgesArg: any[], quiet = false): Promise<Validation | null> => {
+      if (readOnly) {
+        if (!quiet) setNotice("Режим только просмотра: сохранение недоступно");
+        return null;
+      }
       const seq = ++saveSeqRef.current;
       const rev = graphRevRef.current;
       const graph = toApiGraph(nodesArg, edgesArg);
+      const version = projectVersionRef.current;
       const task = saveChainRef.current.then(async () => {
         try {
-          const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}/graph`, {
-            method: "PUT",
-            body: JSON.stringify(graph),
-          });
+          const res = await api<{ project: Project; validation: Validation }>(
+            `/api/projects/${projectId}/graph?version=${version}`,
+            {
+              method: "PUT",
+              body: JSON.stringify(graph),
+            }
+          );
+          projectVersionRef.current = res.project.version ?? version + 1;
           if (seq !== saveSeqRef.current) {
             // A newer save is queued or finished: never overwrite fresher local state.
             return res.validation;
@@ -1127,12 +1239,16 @@ function ProjectEditor({
       saveChainRef.current = task.then(() => undefined, () => undefined);
       return task;
     },
-    [projectId, setEdges, setNodes]
+    [projectId, setEdges, setNodes, readOnly]
   );
 
   const saveGraph = useCallback(async (quiet = true) => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return null;
+    }
     return saveWith(nodes, edges, quiet);
-  }, [saveWith, nodes, edges]);
+  }, [saveWith, nodes, edges, readOnly, readOnlyReason]);
 
   const handleRunUpdate = useCallback(
     (r: Run) => {
@@ -1234,6 +1350,10 @@ function ProjectEditor({
 
   const startRun = useCallback(
     async (targetNodeId?: string, refreshCheckpoints?: string[]) => {
+      if (readOnly) {
+        setNotice(readOnlyReason || "Режим только просмотра");
+        return;
+      }
       if (running || startingRef.current) return;
       startingRef.current = true;
       setError("");
@@ -1272,7 +1392,7 @@ function ProjectEditor({
         startingRef.current = false;
       }
     },
-    [running, saveWith, nodes, edges, projectId, refreshSources, setNodes]
+    [running, saveWith, nodes, edges, projectId, refreshSources, setNodes, readOnly, readOnlyReason]
   );
 
   const cancelRun = useCallback(async () => {
@@ -1288,6 +1408,10 @@ function ProjectEditor({
   }, [activeRunId, handleRunUpdate]);
 
   const addBlock = (def: BlockDef) => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return;
+    }
     const id = `${def.type}_${Math.random().toString(36).slice(2, 7)}`;
     const params: Record<string, any> = {};
     for (const f of def.fields) params[f.key] = f.default;
@@ -1305,6 +1429,10 @@ function ProjectEditor({
 
   const toggleDraft = useCallback(
     (nodeId: string) => {
+      if (readOnly) {
+        setNotice(readOnlyReason || "Режим только просмотра");
+        return;
+      }
       const next = nodes.map((n: any) =>
         n.id === nodeId ? { ...n, data: { ...n.data, draft: !n.data.draft } } : n
       );
@@ -1313,10 +1441,14 @@ function ProjectEditor({
       setDirty(true);
       saveWith(next, edges, true);
     },
-    [nodes, edges, saveWith, setNodes]
+    [nodes, edges, saveWith, setNodes, readOnly, readOnlyReason]
   );
 
   const onConnect = (conn: Connection) => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return;
+    }
     if (!conn.source || !conn.target || !conn.sourceHandle || !conn.targetHandle) return;
     const id = `e_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newEdge = {
@@ -1351,6 +1483,10 @@ function ProjectEditor({
   };
 
   const onDelete = ({ nodes: deletedNodes = [], edges: deletedEdges = [] }: any) => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return;
+    }
     if (running) {
       setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы изменить граф");
       return;
@@ -1386,6 +1522,10 @@ function ProjectEditor({
   );
 
   const updateParam = (key: string, value: any) => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return;
+    }
     if (!selectedNodeId) return;
     graphRevRef.current += 1;
     setNodes((ns: any[]) =>
@@ -1399,6 +1539,10 @@ function ProjectEditor({
   };
 
   const updateEdgeData = (edge: any, patch: Record<string, any>) => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return;
+    }
     const nextEdges = edges.map((e) => {
       if (e.id !== edge.id) return e;
       const data = { ...e.data, ...patch };
@@ -1432,9 +1576,9 @@ function ProjectEditor({
     setExportCode("Загрузка…");
     setExportCopyStatus("");
     setExportFailed(false);
-    const saved = await saveWith(nodes, edges, true);
+    const saved = readOnly ? null : await saveWith(nodes, edges, true);
     if (saved) await saveChainRef.current;
-    const current = saved ? validationRef.current ?? saved : null;
+    const current = readOnly ? validationRef.current : saved ? validationRef.current ?? saved : null;
     if (!current || !current.ok) {
       const details = current
         ? current.errors.map((e) => e.message).join("\n# ")
@@ -1459,11 +1603,11 @@ function ProjectEditor({
     setError("");
     setNotice("");
     try {
-      const saved = await saveWith(nodes, edges, true);
-      if (!saved) return;
-      await saveChainRef.current;
-      const current = validationRef.current ?? saved;
-      if (!current.ok) {
+      const saved = readOnly ? null : await saveWith(nodes, edges, true);
+      if (!readOnly && !saved) return;
+      if (saved) await saveChainRef.current;
+      const current = readOnly ? validationRef.current : validationRef.current ?? saved;
+      if (current && !current.ok) {
         setError("Экспорт JSON невозможен: " + current.errors.map((e) => e.message).join("; "));
         return;
       }
@@ -1494,6 +1638,10 @@ function ProjectEditor({
   };
 
   const submitRename = async () => {
+    if (readOnly) {
+      setNotice(readOnlyReason || "Режим только просмотра");
+      return;
+    }
     const nextName = renameValue.trim();
     if (!nextName) {
       setError("Название проекта не может быть пустым");
@@ -1512,6 +1660,7 @@ function ProjectEditor({
         body: JSON.stringify({ name: nextName }),
       });
       setProject((prev) => (prev ? { ...prev, ...res.project } : res.project));
+      projectVersionRef.current = res.project.version ?? projectVersionRef.current + 1;
       setRenaming(false);
       setRenameValue("");
       setNotice("Проект переименован");
@@ -1600,7 +1749,7 @@ function ProjectEditor({
                   title="Переименовать проект"
                   aria-label="Переименовать проект"
                   onClick={startRename}
-                  disabled={!project}
+                  disabled={!project || readOnly}
                 >
                   <Icon name="pencil" size={14} />
                 </button>
@@ -1618,11 +1767,11 @@ function ProjectEditor({
             />
             Перечитать источники
           </label>
-          <button onClick={() => saveGraph(false)} disabled={running}>
+          <button onClick={() => saveGraph(false)} disabled={running || readOnly}>
             <Icon name="save" size={14} />
             Сохранить{dirty ? " *" : ""}
           </button>
-          <button className="primary run-button" onClick={() => startRun()} disabled={running}>
+          <button className="primary run-button" onClick={() => startRun()} disabled={running || readOnly}>
             <Icon name="play" size={14} />
             {running ? "Выполняется…" : "Запустить"}
           </button>
@@ -1662,6 +1811,9 @@ function ProjectEditor({
             <Icon name="database" size={14} />
             Подключения
           </button>
+          <button onClick={onOpenTeams}>
+            Команды
+          </button>
           <UserChip compact />
         </div>
       </header>
@@ -1677,8 +1829,16 @@ function ProjectEditor({
           </button>
         </div>
       )}
+      {readOnly && (
+        <div className="banner warn readonly-banner">
+          <span className="banner-content">
+            <Icon name="alert" size={15} />
+            {readOnlyReason || "Режим только просмотра"}
+          </span>
+        </div>
+      )}
 
-      <div className="workspace">
+      <div className={`workspace ${readOnly ? "workspace-readonly" : ""}`}>
         <aside className="palette">
           <div className="palette-head">
             <div className="palette-title">Библиотека блоков</div>

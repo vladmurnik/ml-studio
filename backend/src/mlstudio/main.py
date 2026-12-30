@@ -73,6 +73,7 @@ from .storage import Store, now_iso
 
 class ProjectCreate(BaseModel):
     name: str = "Новый проект"
+    team_id: str | None = None
 
 
 class RenameBody(BaseModel):
@@ -126,6 +127,21 @@ class UserCreateBody(BaseModel):
     username: str
     password: str
     role: str = "member"
+    team_id: str | None = None
+    team_role: str = "editor"
+
+
+class TeamCreateBody(BaseModel):
+    name: str
+
+
+class TeamMemberBody(BaseModel):
+    user_id: str
+    role: str = "editor"
+
+
+class TeamRoleBody(BaseModel):
+    role: str
 
 
 class UserUpdateBody(BaseModel):
@@ -379,6 +395,82 @@ def create_app(store: Store | None = None) -> FastAPI:
                 file=sys.stderr,
             )
     login_limiter = LoginLimiter()
+    TEAM_ROLES = ("owner", "editor", "viewer")
+
+
+    def _is_admin(user: dict[str, Any]) -> bool:
+        return user.get("role") == "admin"
+
+
+    def _team_role(request: Request, team_id: str, allowed: tuple[str, ...] | None = None) -> str:
+        user = _request_user(request)
+        if _is_admin(user):
+            role = "owner"
+        else:
+            role = store.user_team_roles(user["id"]).get(team_id)
+        if role is None:
+            raise HTTPException(403, "Нет доступа к команде")
+        if allowed and role not in allowed:
+            raise HTTPException(403, "Недостаточно прав в команде")
+        return role
+
+
+    def _project_role(request: Request, project: dict[str, Any]) -> str:
+        user = _request_user(request)
+        if _is_admin(user):
+            role = "owner"
+        else:
+            role = store.user_team_roles(user["id"]).get(project.get("team_id") or "default")
+        if role is None:
+            raise HTTPException(403, "Нет доступа к проекту")
+        return role
+
+
+    def _require_project_role(
+        request: Request, project: dict[str, Any], allowed: tuple[str, ...] = ("owner", "editor")
+    ) -> str:
+        role = _project_role(request, project)
+        if role not in allowed:
+            raise HTTPException(403, "Недостаточно прав: роль наблюдателя только для чтения")
+        return role
+
+
+    def _require_contributor(request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        if _is_admin(user):
+            return user
+        roles = store.user_team_roles(user["id"]).values()
+        if not any(r in ("owner", "editor") for r in roles):
+            raise HTTPException(403, "Недостаточно прав: роль наблюдателя только для чтения")
+        return user
+
+
+    def _project_view(project: dict[str, Any], request: Request) -> dict[str, Any]:
+        data = dict(project)
+        data["my_role"] = _project_role(request, project)
+        data["lock"] = store.get_project_lock(project["id"])
+        return data
+
+
+    def _run_or_404(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if not run:
+            raise HTTPException(404, "Запуск не найден")
+        return run
+
+
+    def _check_run_access(run: dict[str, Any], request: Request, allowed: tuple[str, ...] = ("owner", "editor", "viewer")) -> dict[str, Any]:
+        project = store.get_project(run["project_id"])
+        if not project:
+            if _is_admin(_request_user(request)):
+                return {"my_role": "owner"}
+            raise HTTPException(404, "Проект не найден")
+        role = _project_role(request, project)
+        if role not in allowed:
+            raise HTTPException(403, "Недостаточно прав")
+        return project
+
+
     app = FastAPI(
         title="ML Studio",
         version=__version__,
@@ -565,7 +657,18 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         if store.get_user_by_username(username):
             raise HTTPException(409, "Пользователь с таким логином уже существует")
+        if body.team_role not in TEAM_ROLES:
+            raise HTTPException(400, "Роль в команде: owner, editor или viewer")
+        if body.team_id:
+            if not store.get_team(body.team_id):
+                raise HTTPException(404, "Команда не найдена")
         user = store.create_user(username, hash_password(body.password), role=body.role)
+        if body.team_id:
+            store.upsert_team_member(body.team_id, user["id"], body.team_role)
+            if body.team_id != "default":
+                store.remove_team_member("default", user["id"])
+        else:
+            store.upsert_team_member("default", user["id"], body.team_role)
         store.add_audit(
             _request_user(request).get("username"),
             "user.created",
@@ -630,53 +733,238 @@ def create_app(store: Store | None = None) -> FastAPI:
     def db_kinds() -> list[dict[str, Any]]:
         return db_kinds_for_api()
 
+    @app.get("/api/users/directory", tags=["users"], summary="Краткий справочник пользователей")
+    def users_directory(request: Request) -> list[dict[str, Any]]:
+        _require_contributor(request)
+        return [
+            {"id": u["id"], "username": u["username"], "role": u["role"], "disabled": u["disabled"]}
+            for u in store.list_users()
+        ]
+
+    # ---------- teams ----------
+    @app.get("/api/teams", tags=["teams"], summary="Команды пользователя")
+    def list_teams(request: Request) -> list[dict[str, Any]]:
+        user = _request_user(request)
+        roles = store.user_team_roles(user["id"])
+        teams = store.list_teams()
+        result = []
+        for team in teams:
+            if not _is_admin(user) and team["id"] not in roles:
+                continue
+            item = dict(team)
+            item["my_role"] = "owner" if _is_admin(user) else roles[team["id"]]
+            result.append(item)
+        return result
+
+    @app.post("/api/teams", tags=["teams"], summary="Создать команду")
+    def create_team(body: TeamCreateBody, request: Request) -> dict[str, Any]:
+        user = _require_admin(request)
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(400, "Название команды не может быть пустым")
+        team = store.create_team(name[:120], owner_id=user["id"])
+        store.add_audit(user.get("username"), "team.created", target=team["id"], detail=name, ip=client_ip(request.scope))
+        return team
+
+    @app.patch("/api/teams/{team_id}", tags=["teams"], summary="Переименовать команду")
+    def update_team(team_id: str, body: TeamCreateBody, request: Request) -> dict[str, Any]:
+        _team_role(request, team_id, ("owner",))
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(400, "Название команды не может быть пустым")
+        team = store.rename_team(team_id, name[:120])
+        if not team:
+            raise HTTPException(404, "Команда не найдена")
+        store.add_audit(_request_user(request).get("username"), "team.renamed", target=team_id, detail=name, ip=client_ip(request.scope))
+        return team
+
+    @app.delete("/api/teams/{team_id}", tags=["teams"], summary="Удалить команду")
+    def delete_team(team_id: str, request: Request) -> dict[str, Any]:
+        user = _require_admin(request)
+        if team_id == "default":
+            raise HTTPException(400, "Команду по умолчанию удалить нельзя")
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        store.delete_team(team_id)
+        store.add_audit(user.get("username"), "team.deleted", target=team_id, ip=client_ip(request.scope))
+        return {"ok": True}
+
+    @app.get("/api/teams/{team_id}/members", tags=["teams"], summary="Участники команды")
+    def list_team_members(team_id: str, request: Request) -> list[dict[str, Any]]:
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner", "editor", "viewer"))
+        return store.list_team_members(team_id)
+
+    @app.post("/api/teams/{team_id}/members", tags=["teams"], summary="Добавить участника команды")
+    def add_team_member(team_id: str, body: TeamMemberBody, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        _team_role(request, team_id, ("owner",))
+        if body.role not in TEAM_ROLES:
+            raise HTTPException(400, "Роль в команде: owner, editor или viewer")
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        target = store.get_user(body.user_id)
+        if not target:
+            raise HTTPException(404, "Пользователь не найден")
+        member = store.upsert_team_member(team_id, body.user_id, body.role)
+        store.add_audit(
+            actor.get("username"), "team.member_added", target=team_id,
+            detail=f"user={target['username']} role={body.role}", ip=client_ip(request.scope),
+        )
+        return member
+
+    @app.patch("/api/teams/{team_id}/members/{user_id}", tags=["teams"], summary="Изменить роль участника")
+    def update_team_member(team_id: str, user_id: str, body: TeamRoleBody, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        _team_role(request, team_id, ("owner",))
+        if body.role not in TEAM_ROLES:
+            raise HTTPException(400, "Роль в команде: owner, editor или viewer")
+        member = store.get_team_member(team_id, user_id)
+        if not member:
+            raise HTTPException(404, "Участник не найден")
+        if member["role"] == "owner" and body.role != "owner" and store.count_team_owners(team_id, exclude_user_id=user_id) == 0:
+            raise HTTPException(400, "В команде должен остаться хотя бы один владелец")
+        updated = store.upsert_team_member(team_id, user_id, body.role)
+        store.add_audit(
+            actor.get("username"), "team.member_updated", target=team_id,
+            detail=f"user={user_id} role={body.role}", ip=client_ip(request.scope),
+        )
+        return updated
+
+    @app.delete("/api/teams/{team_id}/members/{user_id}", tags=["teams"], summary="Удалить участника команды")
+    def remove_team_member(team_id: str, user_id: str, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        _team_role(request, team_id, ("owner",))
+        member = store.get_team_member(team_id, user_id)
+        if not member:
+            raise HTTPException(404, "Участник не найден")
+        if member["role"] == "owner" and store.count_team_owners(team_id, exclude_user_id=user_id) == 0:
+            raise HTTPException(400, "В команде должен остаться хотя бы один владелец")
+        store.remove_team_member(team_id, user_id)
+        store.add_audit(actor.get("username"), "team.member_removed", target=team_id, detail=f"user={user_id}", ip=client_ip(request.scope))
+        return {"ok": True}
+
     # ---------- projects ----------
     @app.get("/api/projects", tags=["projects"], summary="Список проектов")
-    def list_projects() -> list[dict[str, Any]]:
-        return store.list_projects()
+    def list_projects(request: Request) -> list[dict[str, Any]]:
+        user = _request_user(request)
+        roles = store.user_team_roles(user["id"])
+        result = []
+        for project in store.list_projects():
+            team_id = project.get("team_id") or "default"
+            if _is_admin(user):
+                role = "owner"
+            else:
+                role = roles.get(team_id)
+                if role is None:
+                    continue
+            item = dict(project)
+            item["my_role"] = role
+            result.append(item)
+        return result
 
     @app.post("/api/projects", tags=["projects"], summary="Создать проект")
-    def create_project(body: ProjectCreate) -> dict[str, Any]:
+    def create_project(body: ProjectCreate, request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        team_id = body.team_id or "default"
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner", "editor"))
         name = body.name.strip() or "Новый проект"
-        project = store.create_project(name)
-        return {"project": project, "validation": validate_project(project)}
+        project = store.create_project(name, team_id=team_id, owner_id=user["id"])
+        return {"project": _project_view(project, request), "validation": validate_project(project)}
 
     @app.get("/api/projects/{project_id}", tags=["projects"], summary="Получить проект и валидацию")
-    def get_project(project_id: str) -> dict[str, Any]:
+    def get_project(project_id: str, request: Request) -> dict[str, Any]:
         project = project_or_404(project_id)
-        return {"project": project, "validation": validate_project(project)}
+        _project_role(request, project)
+        return {"project": _project_view(project, request), "validation": validate_project(project)}
 
     @app.put("/api/projects/{project_id}/graph", tags=["projects"], summary="Сохранить граф проекта")
-    def save_graph(project_id: str, graph: Graph) -> dict[str, Any]:
-        project_or_404(project_id)
-        project = store.update_project_graph(project_id, graph_to_payload(graph))
-        validation = validate_project(project)  # type: ignore[arg-type]
-        return {"project": project, "validation": validation}
+    def save_graph(
+        project_id: str,
+        graph: Graph,
+        request: Request,
+        version: int | None = Query(None, ge=1),
+    ) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        user = _request_user(request)
+        _require_project_role(request, project)
+        lock = store.get_project_lock(project_id)
+        if lock and lock["user_id"] != user["id"]:
+            raise HTTPException(409, f"Проект сейчас редактирует {lock['username']}")
+        updated = store.update_project_graph(project_id, graph_to_payload(graph), expected_version=version)
+        if not updated:
+            current = project_or_404(project_id)
+            raise HTTPException(
+                409,
+                f"Проект изменён другим участником (актуальная версия {current.get('version', 1)}). Обновите страницу.",
+            )
+        validation = validate_project(updated)
+        return {"project": _project_view(updated, request), "validation": validation}
 
     @app.patch("/api/projects/{project_id}", tags=["projects"], summary="Переименовать проект")
-    def rename_project(project_id: str, body: RenameBody) -> dict[str, Any]:
-        project_or_404(project_id)
+    def rename_project(project_id: str, body: RenameBody, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        _require_project_role(request, project)
         project = store.rename_project(project_id, body.name.strip() or "Проект")
-        return {"project": project}
+        return {"project": _project_view(project, request)}  # type: ignore[arg-type]
 
     @app.post("/api/projects/{project_id}/duplicate", tags=["projects"], summary="Дублировать проект")
-    def duplicate_project(project_id: str, body: DuplicateBody | None = None) -> dict[str, Any]:
-        project_or_404(project_id)
-        project = store.duplicate_project(project_id, body.name if body else None)
-        return {"project": project, "validation": validate_project(project)}  # type: ignore[arg-type]
+    def duplicate_project(project_id: str, request: Request, body: DuplicateBody | None = None) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        _require_project_role(request, project)
+        user = _request_user(request)
+        project = store.duplicate_project(project_id, body.name if body else None, owner_id=user["id"])
+        return {"project": _project_view(project, request), "validation": validate_project(project)}  # type: ignore[arg-type]
 
     @app.delete("/api/projects/{project_id}", tags=["projects"], summary="Удалить проект")
-    def delete_project(project_id: str) -> dict[str, Any]:
-        project_or_404(project_id)
+    def delete_project(project_id: str, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        _require_project_role(request, project, ("owner",))
         store.delete_project(project_id)
         return {"ok": True}
 
+    @app.post("/api/projects/{project_id}/lock", tags=["projects"], summary="Занять блокировку редактирования")
+    def acquire_lock(project_id: str, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        _require_project_role(request, project)
+        user = _request_user(request)
+        lock = store.acquire_project_lock(project_id, user["id"], user["username"])
+        if lock is None:
+            current = store.get_project_lock(project_id)
+            who = current["username"] if current else "другой участник"
+            raise HTTPException(409, f"Проект сейчас редактирует {who}")
+        return {"lock": lock}
+
+    @app.delete("/api/projects/{project_id}/lock", tags=["projects"], summary="Освободить блокировку редактирования")
+    def release_lock(project_id: str, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        _require_project_role(request, project, ("owner", "editor", "viewer"))
+        user = _request_user(request)
+        store.release_project_lock(project_id, None if _is_admin(user) else user["id"])
+        return {"ok": True}
+
     @app.post("/api/projects/import", tags=["projects"], summary="Импортировать JSON-экспорт проекта")
-    def import_project(body: Any = Body(...)) -> dict[str, Any]:
+    def import_project(request: Request, body: Any = Body(...)) -> dict[str, Any]:
+        user = _request_user(request)
+        if _is_admin(user):
+            target_team = "default"
+        else:
+            roles = store.user_team_roles(user["id"])
+            target_team = next((tid for tid, role in roles.items() if role in ("owner", "editor")), None)
+            if target_team is None:
+                raise HTTPException(403, "Нужны права редактора хотя бы в одной команде")
         try:
-            return import_project_document(store, body)
+            result = import_project_document(store, body)
         except ProjectImportError as exc:
             raise HTTPException(400, str(exc)) from exc
+        project = result.get("project") or {}
+        if project.get("id"):
+            store.set_project_team_owner(project["id"], target_team, user["id"])
+            result["project"] = _project_view(project_or_404(project["id"]), request)
+        return result
 
     # ---------- connections ----------
     @app.get("/api/connections", tags=["connections"], summary="Список подключений")
@@ -690,7 +978,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         return items
 
     @app.post("/api/connections", tags=["connections"], summary="Добавить подключение")
-    def add_connection(body: ConnectionCreate) -> dict[str, Any]:
+    def add_connection(body: ConnectionCreate, request: Request) -> dict[str, Any]:
+        _require_contributor(request)
         return store.add_connection(_validated_connection(body))
 
     @app.post("/api/connections/{connection_id}/test", tags=["connections"], summary="Проверить подключение")
@@ -701,7 +990,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         return _test_connection_profile(conn)
 
     @app.put("/api/connections/{connection_id}", tags=["connections"], summary="Обновить подключение")
-    def update_connection(connection_id: str, body: ConnectionCreate) -> dict[str, Any]:
+    def update_connection(connection_id: str, body: ConnectionCreate, request: Request) -> dict[str, Any]:
+        _require_contributor(request)
         if not store.get_connection(connection_id):
             raise HTTPException(404, "Подключение не найдено")
         updated = store.update_connection(connection_id, _validated_connection(body))
@@ -710,7 +1000,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         return updated
 
     @app.delete("/api/connections/{connection_id}", tags=["connections"], summary="Удалить подключение")
-    def delete_connection(connection_id: str) -> dict[str, Any]:
+    def delete_connection(connection_id: str, request: Request) -> dict[str, Any]:
+        _require_contributor(request)
         store.delete_connection(connection_id)
         return {"ok": True}
 
@@ -827,7 +1118,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         return _jsonable(result)
 
     @app.post("/api/models/{model_id}/duplicate", tags=["models"], summary="Дублировать модель")
-    def duplicate_model(model_id: str) -> dict[str, Any]:
+    def duplicate_model(model_id: str, request: Request) -> dict[str, Any]:
+        _require_contributor(request)
         try:
             created = store.duplicate_model(model_id)
         except FileNotFoundError as exc:
@@ -837,7 +1129,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         return {"model": {"id": created["id"], "name": created["name"]}}
 
     @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание и теги")
-    def update_model(model_id: str, body: ModelUpdate) -> dict[str, Any]:
+    def update_model(model_id: str, body: ModelUpdate, request: Request) -> dict[str, Any]:
+        _require_contributor(request)
         if not store.get_model(model_id):
             raise HTTPException(404, "Модель не найдена")
         fields = body.model_fields_set
@@ -885,7 +1178,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         }
 
     @app.delete("/api/models/{model_id}", tags=["models"], summary="Удалить модель и артефакт")
-    def delete_model(model_id: str) -> dict[str, Any]:
+    def delete_model(model_id: str, request: Request) -> dict[str, Any]:
+        _require_contributor(request)
         if not store.delete_model(model_id):
             raise HTTPException(404, "Модель не найдена")
         return {"ok": True}
@@ -994,8 +1288,9 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     # ---------- runs ----------
     @app.post("/api/projects/{project_id}/run", tags=["runs"], summary="Запустить пайплайн")
-    def start_run(project_id: str, body: RunBody) -> dict[str, Any]:
+    def start_run(project_id: str, body: RunBody, request: Request) -> dict[str, Any]:
         project = project_or_404(project_id)
+        _require_project_role(request, project)
         graph = Graph.model_validate(project["graph"])
         validation = validate_graph(graph, store)
         if not validation["ok"]:
@@ -1036,17 +1331,19 @@ def create_app(store: Store | None = None) -> FastAPI:
         return {"run_id": run_id, "status": "queued"}
 
     @app.get("/api/runs/{run_id}", tags=["runs"], summary="Статус запуска")
-    def get_run(run_id: str) -> dict[str, Any]:
+    def get_run(run_id: str, request: Request) -> dict[str, Any]:
         run = store.get_run(run_id)
         if not run:
             raise HTTPException(404, "Запуск не найден")
+        _check_run_access(run, request)
         return run
 
     @app.post("/api/runs/{run_id}/cancel", tags=["runs"], summary="Отменить запуск")
-    def cancel_run(run_id: str) -> dict[str, Any]:
+    def cancel_run(run_id: str, request: Request) -> dict[str, Any]:
         run = store.get_run(run_id)
         if not run:
             raise HTTPException(404, "Запуск не найден")
+        _check_run_access(run, request, ("owner", "editor"))
         if run["status"] not in ("queued", "running"):
             return {"ok": True, "status": run["status"]}
         pid = run.get("pid")
@@ -1067,9 +1364,11 @@ def create_app(store: Store | None = None) -> FastAPI:
         return {"ok": True, "status": "cancelled"}
 
     @app.get("/api/runs/{run_id}/script", tags=["runs"], summary="Скачать Python-скрипт запуска")
-    def run_script(run_id: str) -> FileResponse:
-        if not store.get_run(run_id):
+    def run_script(run_id: str, request: Request) -> FileResponse:
+        run = store.get_run(run_id)
+        if not run:
             raise HTTPException(404, "Запуск не найден")
+        _check_run_access(run, request)
         path = store.run_dir(run_id) / "pipeline.py"
         if not path.is_file():
             raise HTTPException(404, "У запуска нет сохранённого скрипта")
@@ -1081,9 +1380,11 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
 
     @app.get("/api/runs/{run_id}/log", tags=["runs"], summary="Лог worker-процесса запуска")
-    def run_log(run_id: str) -> Response:
-        if not store.get_run(run_id):
+    def run_log(run_id: str, request: Request) -> Response:
+        run = store.get_run(run_id)
+        if not run:
             raise HTTPException(404, "Запуск не найден")
+        _check_run_access(run, request)
         path = store.run_dir(run_id) / "worker.log"
         if not path.is_file():
             raise HTTPException(404, "Лог запуска не найден")
@@ -1093,7 +1394,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
 
     @app.delete("/api/runs/{run_id}", tags=["runs"], summary="Удалить запуск из истории")
-    def delete_run(run_id: str) -> dict[str, Any]:
+    def delete_run(run_id: str, request: Request) -> dict[str, Any]:
+        run = _run_or_404(run_id)
+        _check_run_access(run, request, ("owner", "editor"))
         try:
             deleted = store.delete_run(run_id)
         except ValueError as exc:
@@ -1103,8 +1406,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.get("/api/projects/{project_id}/runs", tags=["runs"], summary="История запусков")
-    def list_runs(project_id: str, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
-        project_or_404(project_id)
+    def list_runs(project_id: str, request: Request, limit: int = Query(50, ge=1, le=200)) -> list[dict[str, Any]]:
+        project = project_or_404(project_id)
+        _project_role(request, project)
         return store.list_runs(project_id, limit=limit)
 
     # ---------- preview ----------
@@ -1112,10 +1416,11 @@ def create_app(store: Store | None = None) -> FastAPI:
     def node_preview(
         project_id: str,
         node_id: str,
+        request: Request,
         run_id: str | None = None,
         limit: int = Query(50, ge=1, le=500),
     ) -> dict[str, Any]:
-        project_or_404(project_id)
+        _project_role(request, project_or_404(project_id))
         run = None
         if run_id:
             run = store.get_run(run_id)
@@ -1188,8 +1493,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         }
 
     @app.get("/api/projects/{project_id}/nodes/{node_id}/preview.csv", tags=["runs"], summary="Скачать таблицу узла в CSV")
-    def node_preview_csv(project_id: str, node_id: str, run_id: str | None = None) -> Response:
-        project_or_404(project_id)
+    def node_preview_csv(project_id: str, node_id: str, request: Request, run_id: str | None = None) -> Response:
+        _project_role(request, project_or_404(project_id))
         run = None
         if run_id:
             run = store.get_run(run_id)
@@ -1231,8 +1536,9 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     # ---------- export ----------
     @app.get("/api/projects/{project_id}/export", tags=["projects"], summary="Экспорт standalone-скрипта")
-    def export_project(project_id: str) -> Response:
+    def export_project(project_id: str, request: Request) -> Response:
         project = project_or_404(project_id)
+        _project_role(request, project)
         graph = Graph.model_validate(project["graph"])
         validation = validate_graph(graph, store)
         if not validation["ok"]:
@@ -1246,8 +1552,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
 
     @app.get("/api/projects/{project_id}/export/json", tags=["projects"], summary="Экспорт проекта в JSON")
-    def export_project_json(project_id: str) -> Response:
+    def export_project_json(project_id: str, request: Request) -> Response:
         project = project_or_404(project_id)
+        _project_role(request, project)
         graph = Graph.model_validate(project["graph"])
         structural = _structural_errors(graph)
         if structural:

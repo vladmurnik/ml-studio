@@ -65,12 +65,26 @@ export type DbKind = {
   aliases: string[];
 };
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] };
+export type ProjectLock = {
+  project_id: string;
+  user_id: string;
+  username: string;
+  acquired_at: string;
+  expires_at: string;
+};
 export type Project = {
   id: string;
   name: string;
   graph: Graph;
   created_at: string;
   updated_at: string;
+  team_id?: string;
+  team_name?: string | null;
+  owner_id?: string | null;
+  owner_username?: string | null;
+  version?: number;
+  my_role?: string;
+  lock?: ProjectLock | null;
 };
 export type ProjectSummary = {
   id: string;
@@ -79,6 +93,12 @@ export type ProjectSummary = {
   edge_count: number;
   created_at: string;
   updated_at: string;
+  team_id?: string;
+  team_name?: string | null;
+  owner_id?: string | null;
+  owner_username?: string | null;
+  version?: number;
+  my_role?: string;
 };
 export type RunNode = {
   node_id: string;
@@ -252,3 +272,36 @@ export function metricValue(v: number): string {
   if (Math.abs(v) >= 1000) return v.toFixed(2);
   return Number(v.toFixed(4)).toString();
 }
+
+export type TeamInfo = {
+  id: string;
+  name: string;
+  created_at: string;
+  member_count?: number;
+  project_count?: number;
+  my_role?: string;
+};
+export type TeamMember = {
+  team_id: string;
+  user_id: string;
+  role: string;
+  created_at: string;
+  username: string;
+  global_role: string;
+  disabled: boolean;
+};
+export type DirectoryUser = {
+  id: string;
+  username: string;
+  role: string;
+  disabled: boolean;
+};
+export type AuditEvent = {
+  id: number;
+  actor?: string | null;
+  action: string;
+  target?: string | null;
+  detail?: string | null;
+  ip?: string | null;
+  created_at: string;
+};

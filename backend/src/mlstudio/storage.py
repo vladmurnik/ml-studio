@@ -158,11 +158,43 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS teams (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS team_members (
+                    team_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (team_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS project_locks (
+                    project_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    acquired_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(connections)").fetchall()}
             if "options" not in cols:
                 conn.execute("ALTER TABLE connections ADD COLUMN options TEXT")
+            proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+            for name, ddl in (
+                ("team_id", "TEXT NOT NULL DEFAULT 'default'"),
+                ("owner_id", "TEXT"),
+                ("version", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if name not in proj_cols:
+                    conn.execute(f"ALTER TABLE projects ADD COLUMN {name} {ddl}")
+            ts = now_iso()
+            conn.execute(
+                "INSERT OR IGNORE INTO teams (id, name, created_at) VALUES ('default', 'Общая команда', ?)",
+                (ts,),
+            )
             count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
         if count == 0:
             self._seed_demo()
@@ -203,6 +235,10 @@ class Store:
             conn.execute(
                 "INSERT INTO users (id, username, password_hash, role, disabled, created_at) VALUES (?, ?, ?, ?, 0, ?)",
                 (user_id, username, password_hash, role, ts),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO team_members (team_id, user_id, role, created_at) VALUES ('default', ?, ?, ?)",
+                (user_id, "owner" if role == "admin" else "editor", ts),
             )
         return self.get_user(user_id)  # type: ignore[return-value]
 
@@ -335,10 +371,147 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    # ---------- teams ----------
+    def list_teams(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT t.id, t.name, t.created_at, "
+                "(SELECT COUNT(*) FROM team_members m WHERE m.team_id = t.id) AS member_count, "
+                "(SELECT COUNT(*) FROM projects p WHERE p.team_id = t.id) AS project_count "
+                "FROM teams t ORDER BY CASE WHEN t.id = 'default' THEN 0 ELSE 1 END, t.created_at"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_team(self, team_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM teams WHERE id = ?", (team_id,)).fetchone()
+        return dict(row) if row else None
+
+    def create_team(self, name: str, owner_id: str | None = None) -> dict[str, Any]:
+        team_id = "team_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute("INSERT INTO teams (id, name, created_at) VALUES (?, ?, ?)", (team_id, name, ts))
+            if owner_id:
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)",
+                    (team_id, owner_id, ts),
+                )
+        return self.get_team(team_id)  # type: ignore[return-value]
+
+    def rename_team(self, team_id: str, name: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            cur = conn.execute("UPDATE teams SET name = ? WHERE id = ?", (name, team_id))
+            if cur.rowcount == 0:
+                return None
+        return self.get_team(team_id)
+
+    def delete_team(self, team_id: str) -> bool:
+        if team_id == "default":
+            return False
+        with self.connect() as conn:
+            conn.execute("UPDATE projects SET team_id = 'default' WHERE team_id = ?", (team_id,))
+            conn.execute("DELETE FROM team_members WHERE team_id = ?", (team_id,))
+            cur = conn.execute("DELETE FROM teams WHERE id = ?", (team_id,))
+            return cur.rowcount > 0
+
+    def get_team_member(self, team_id: str, user_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM team_members WHERE team_id = ? AND user_id = ?", (team_id, user_id)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_team_members(self, team_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT m.team_id, m.user_id, m.role, m.created_at, u.username, u.role AS global_role, u.disabled "
+                "FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id = ? "
+                "ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.username",
+                (team_id,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["disabled"] = bool(item.get("disabled"))
+            result.append(item)
+        return result
+
+    def upsert_team_member(self, team_id: str, user_id: str, role: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(team_id, user_id) DO UPDATE SET role = excluded.role",
+                (team_id, user_id, role, now_iso()),
+            )
+        return self.get_team_member(team_id, user_id)  # type: ignore[return-value]
+
+    def count_team_owners(self, team_id: str, exclude_user_id: str | None = None) -> int:
+        with self.connect() as conn:
+            if exclude_user_id:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM team_members WHERE team_id = ? AND role = 'owner' AND user_id != ?",
+                    (team_id, exclude_user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM team_members WHERE team_id = ? AND role = 'owner'", (team_id,)
+                ).fetchone()
+            return int(row[0])
+
+    def remove_team_member(self, team_id: str, user_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", (team_id, user_id))
+            return cur.rowcount > 0
+
+    def user_team_roles(self, user_id: str) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT team_id, role FROM team_members WHERE user_id = ?", (user_id,)).fetchall()
+        return {r["team_id"]: r["role"] for r in rows}
+
+    # ---------- project locks ----------
+    def get_project_lock(self, project_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM project_locks WHERE project_id = ? AND expires_at <= ?", (project_id, now_iso()))
+            row = conn.execute("SELECT * FROM project_locks WHERE project_id = ?", (project_id,)).fetchone()
+        return dict(row) if row else None
+
+    def acquire_project_lock(
+        self, project_id: str, user_id: str, username: str, ttl_seconds: int = 120
+    ) -> dict[str, Any] | None:
+        from datetime import timedelta
+
+        now = datetime.now(timezone.utc)
+        expires = (now + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
+        ts = now.isoformat(timespec="seconds")
+        with self.connect() as conn:
+            conn.execute("DELETE FROM project_locks WHERE project_id = ? AND expires_at <= ?", (project_id, ts))
+            row = conn.execute("SELECT * FROM project_locks WHERE project_id = ?", (project_id,)).fetchone()
+            if row is not None and row["user_id"] != user_id:
+                return None
+            conn.execute(
+                "INSERT INTO project_locks (project_id, user_id, username, acquired_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET expires_at = excluded.expires_at",
+                (project_id, user_id, username, ts, expires),
+            )
+        return self.get_project_lock(project_id)
+
+    def release_project_lock(self, project_id: str, user_id: str | None = None) -> None:
+        with self.connect() as conn:
+            if user_id:
+                conn.execute("DELETE FROM project_locks WHERE project_id = ? AND user_id = ?", (project_id, user_id))
+            else:
+                conn.execute("DELETE FROM project_locks WHERE project_id = ?", (project_id,))
+
     # ---------- projects ----------
     def list_projects(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC, rowid DESC").fetchall()
+            rows = conn.execute(
+                "SELECT p.*, u.username AS owner_username, t.name AS team_name "
+                "FROM projects p LEFT JOIN users u ON u.id = p.owner_id "
+                "LEFT JOIN teams t ON t.id = p.team_id "
+                "ORDER BY p.updated_at DESC, p.rowid DESC"
+            ).fetchall()
         result = []
         for row in rows:
             graph = json.loads(row["graph_json"])
@@ -350,24 +523,43 @@ class Store:
                     "edge_count": len(graph.get("edges", [])),
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
+                    "team_id": row["team_id"] or "default",
+                    "team_name": row["team_name"],
+                    "owner_id": row["owner_id"],
+                    "owner_username": row["owner_username"],
+                    "version": int(row["version"] or 1),
                 }
             )
         return result
 
-    def create_project(self, name: str, graph: dict[str, Any] | None = None, project_id: str | None = None) -> dict[str, Any]:
+    def create_project(
+        self,
+        name: str,
+        graph: dict[str, Any] | None = None,
+        project_id: str | None = None,
+        *,
+        team_id: str = "default",
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
         project_id = project_id or "p_" + uuid.uuid4().hex[:10]
         graph = graph or {"nodes": [], "edges": []}
         ts = now_iso()
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO projects (id, name, graph_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (project_id, name, json.dumps(graph, ensure_ascii=False), ts, ts),
+                "INSERT INTO projects (id, name, graph_json, created_at, updated_at, team_id, owner_id, version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                (project_id, name, json.dumps(graph, ensure_ascii=False), ts, ts, team_id, owner_id),
             )
-        return self.get_project(project_id)
+        return self.get_project(project_id)  # type: ignore[return-value]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            row = conn.execute(
+                "SELECT p.*, u.username AS owner_username, t.name AS team_name "
+                "FROM projects p LEFT JOIN users u ON u.id = p.owner_id "
+                "LEFT JOIN teams t ON t.id = p.team_id WHERE p.id = ?",
+                (project_id,),
+            ).fetchone()
         if row is None:
             return None
         return {
@@ -376,30 +568,58 @@ class Store:
             "graph": json.loads(row["graph_json"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "team_id": row["team_id"] or "default",
+            "team_name": row["team_name"],
+            "owner_id": row["owner_id"],
+            "owner_username": row["owner_username"],
+            "version": int(row["version"] or 1),
         }
 
-    def update_project_graph(self, project_id: str, graph: dict[str, Any]) -> dict[str, Any] | None:
+    def update_project_graph(
+        self, project_id: str, graph: dict[str, Any], expected_version: int | None = None
+    ) -> dict[str, Any] | None:
         ts = now_iso()
         with self.connect() as conn:
-            cur = conn.execute(
-                "UPDATE projects SET graph_json = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(graph, ensure_ascii=False), ts, project_id),
-            )
+            if expected_version is None:
+                cur = conn.execute(
+                    "UPDATE projects SET graph_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+                    (json.dumps(graph, ensure_ascii=False), ts, project_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE projects SET graph_json = ?, updated_at = ?, version = version + 1 "
+                    "WHERE id = ? AND version = ?",
+                    (json.dumps(graph, ensure_ascii=False), ts, project_id, int(expected_version)),
+                )
             if cur.rowcount == 0:
                 return None
         return self.get_project(project_id)
 
     def rename_project(self, project_id: str, name: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            conn.execute("UPDATE projects SET name = ?, updated_at = ? WHERE id = ?", (name, now_iso(), project_id))
+            conn.execute(
+                "UPDATE projects SET name = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+                (name, now_iso(), project_id),
+            )
         return self.get_project(project_id)
 
-    def duplicate_project(self, project_id: str, name: str | None = None) -> dict[str, Any] | None:
+    def duplicate_project(
+        self, project_id: str, name: str | None = None, *, owner_id: str | None = None
+    ) -> dict[str, Any] | None:
         source = self.get_project(project_id)
         if not source:
             return None
         title = (name or "").strip() or f"{source['name']} (копия)"
-        return self.create_project(title[:200], json.loads(json.dumps(source["graph"])))
+        return self.create_project(
+            title[:200],
+            json.loads(json.dumps(source["graph"])),
+            team_id=source.get("team_id") or "default",
+            owner_id=owner_id if owner_id is not None else source.get("owner_id"),
+        )
+
+    def set_project_team_owner(self, project_id: str, team_id: str, owner_id: str | None) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE projects SET team_id = ?, owner_id = ? WHERE id = ?", (team_id, owner_id, project_id))
 
     def _stop_run_process(self, pid: int | None) -> None:
         if not pid or int(pid) == os.getpid():
@@ -447,6 +667,7 @@ class Store:
         for row in active_rows:
             self._stop_run_process(row["pid"])
         with self.connect() as conn:
+            conn.execute("DELETE FROM project_locks WHERE project_id = ?", (project_id,))
             run_rows = conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()
             conn.execute("DELETE FROM run_nodes WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)", (project_id,))
             conn.execute("DELETE FROM run_metrics WHERE project_id = ?", (project_id,))
