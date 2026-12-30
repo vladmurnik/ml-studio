@@ -918,6 +918,28 @@ class Store:
                 return None
         return self.get_project(project_id)
 
+    def transfer_project(
+        self,
+        project_id: str,
+        target_team: str,
+        move_connection_ids: list[str] | None = None,
+        move_model_ids: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.connect() as conn:
+            current = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if current is None:
+                return None
+            for conn_id in move_connection_ids or []:
+                conn.execute("UPDATE connections SET team_id = ? WHERE id = ?", (target_team, conn_id))
+            for model_id in move_model_ids or []:
+                conn.execute("UPDATE models SET team_id = ? WHERE id = ?", (target_team, model_id))
+            conn.execute(
+                "UPDATE projects SET team_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+                (target_team, ts, project_id),
+            )
+        return self.get_project(project_id)
+
     def rename_project(self, project_id: str, name: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             conn.execute(

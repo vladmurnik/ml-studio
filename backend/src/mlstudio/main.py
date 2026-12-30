@@ -92,6 +92,10 @@ class RenameBody(BaseModel):
     name: str
 
 
+class ProjectTransferBody(BaseModel):
+    team_id: str
+
+
 class DuplicateBody(BaseModel):
     name: str = ""
 
@@ -1396,6 +1400,101 @@ def create_app(store: Store | None = None) -> FastAPI:
         project = store.duplicate_project(project_id, body.name if body else None, owner_id=user["id"])
         _audit_event(request, "project.duplicated", project["id"], f"source={project_id}")
         return {"project": _project_view(project, request), "validation": validate_project(project)}  # type: ignore[arg-type]
+
+    @app.post("/api/projects/{project_id}/transfer", tags=["projects"], summary="Перенести проект в другую команду")
+    def transfer_project(project_id: str, body: ProjectTransferBody, request: Request) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        source_team = project.get("team_id") or "default"
+        target_team = (body.team_id or "").strip()
+        if not target_team:
+            raise HTTPException(400, "Укажите команду")
+        if target_team == source_team:
+            raise HTTPException(400, "Проект уже в этой команде")
+        _require_project_role(request, project, ("owner",))
+        if not store.get_team(target_team):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, target_team, ("owner", "editor"))
+
+        graph = project.get("graph") or {}
+        connection_ids: set[str] = set()
+        model_ids: set[str] = set()
+        for node in graph.get("nodes", []):
+            params = node.get("params") or {}
+            if node.get("type") == "sql_source":
+                cid = params.get("connection_id")
+                if isinstance(cid, str) and cid.strip():
+                    connection_ids.add(cid.strip())
+            elif node.get("type") == "model_input":
+                mid = params.get("model_id")
+                if isinstance(mid, str) and mid.strip():
+                    model_ids.add(mid.strip())
+
+        # Other projects of the source team must not depend on resources we would move.
+        other_connection_refs: dict[str, set[str]] = {}
+        other_model_refs: dict[str, set[str]] = {}
+        for other in store.list_projects():
+            if other["id"] == project_id or (other.get("team_id") or "default") != source_team:
+                continue
+            other_project = store.get_project(other["id"])
+            if not other_project:
+                continue
+            for node in (other_project.get("graph") or {}).get("nodes", []):
+                params = node.get("params") or {}
+                if node.get("type") == "sql_source" and isinstance(params.get("connection_id"), str):
+                    other_connection_refs.setdefault(params["connection_id"], set()).add(other["id"])
+                elif node.get("type") == "model_input" and isinstance(params.get("model_id"), str):
+                    other_model_refs.setdefault(params["model_id"], set()).add(other["id"])
+
+        move_connections: list[str] = []
+        move_models: list[str] = []
+        conflicts: list[str] = []
+        for cid in sorted(connection_ids):
+            conn = store.get_connection(cid)
+            if not conn:
+                continue
+            c_team = conn.get("team_id") or "default"
+            if c_team == target_team:
+                continue
+            if c_team != source_team:
+                conflicts.append(f"подключение {conn.get('name') or cid} принадлежит другой команде")
+                continue
+            users = other_connection_refs.get(cid)
+            if users:
+                conflicts.append(f"подключение {conn.get('name') or cid} используется проектами: {', '.join(sorted(users))}")
+                continue
+            move_connections.append(cid)
+        for mid in sorted(model_ids):
+            model = store.get_model(mid)
+            if not model:
+                continue
+            m_team = model.get("team_id") or "default"
+            if m_team == target_team:
+                continue
+            if m_team != source_team:
+                conflicts.append(f"модель {model.get('name') or mid} принадлежит другой команде")
+                continue
+            users = other_model_refs.get(mid)
+            if users:
+                conflicts.append(f"модель {model.get('name') or mid} используется проектами: {', '.join(sorted(users))}")
+                continue
+            move_models.append(mid)
+        if conflicts:
+            raise HTTPException(
+                409,
+                "Проект нельзя перенести: " + "; ".join(conflicts)
+                + ". Освободите ресурсы от других проектов исходной команды или перенесите их отдельно.",
+            )
+
+        updated = store.transfer_project(project_id, target_team, move_connections, move_models)
+        if not updated:
+            raise HTTPException(404, "Проект не найден")
+        _audit_event(
+            request, "project.transferred", project_id,
+            f"from={source_team} to={target_team} connections={len(move_connections)} models={len(move_models)}",
+            project_id=project_id,
+        )
+        validation = validate_graph(Graph.model_validate(updated["graph"]), store, team_id=target_team)
+        return {"project": _project_view(updated, request), "validation": validation}
 
     @app.delete("/api/projects/{project_id}", tags=["projects"], summary="Удалить проект")
     def delete_project(project_id: str, request: Request) -> dict[str, Any]:

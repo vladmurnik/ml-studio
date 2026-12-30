@@ -45,6 +45,7 @@ import { ThemeSwitcher } from "./theme";
 import CommentsModal from "./CommentsModal";
 import AccountModal from "./AccountModal";
 import ActivityModal from "./ActivityModal";
+import MoveProjectModal from "./MoveProjectModal";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -730,6 +731,7 @@ function ProjectsPage({
   const [teamId, setTeamId] = useState("default");
   const [query, setQuery] = useState("");
   const [teamFilter, setTeamFilter] = useState("all");
+  const [moveProject, setMoveProject] = useState<ProjectSummary | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -1037,6 +1039,15 @@ function ProjectsPage({
                       <Icon name="copy" size={16} />
                     </button>
                   )}
+                  {p.my_role === "owner" && editableTeams.some((t) => t.id !== (p.team_id || "default")) && (
+                    <button
+                      className="ghost small"
+                      title="Перенести проект в другую команду"
+                      onClick={() => setMoveProject(p)}
+                    >
+                      В команду
+                    </button>
+                  )}
                   {p.my_role === "owner" && (
                     <button
                       className="ghost icon-button delete-project"
@@ -1058,6 +1069,16 @@ function ProjectsPage({
           <span>Локальный запуск · Python 3.11+</span>
         </footer>
       </div>
+      {moveProject && (
+        <MoveProjectModal
+          project={moveProject}
+          teams={teams}
+          onClose={() => setMoveProject(null)}
+          onDone={async () => {
+            await onReload();
+          }}
+        />
+      )}
     </div>
   );
 }

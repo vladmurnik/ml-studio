@@ -5213,3 +5213,11 @@ code {
 .empty-projects.compact-empty {
   padding: 28px 20px;
 }
+
+/* Move project modal */
+.move-project-modal {
+  width: min(520px, 94vw);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}

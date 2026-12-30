@@ -18,6 +18,7 @@ const ACTION_LABEL: Record<string, string> = {
   "project.duplicated": "Проект дублирован",
   "project.deleted": "Проект удалён",
   "project.imported": "Проект импортирован",
+  "project.transferred": "Проект перенесён в другую команду",
   "project.exported_python": "Экспорт Python",
   "project.exported_json": "Экспорт JSON",
   "project.comment_added": "Добавлен комментарий",
