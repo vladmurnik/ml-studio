@@ -1000,8 +1000,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         validation = validate_graph(graph, store)
         if not validation["ok"]:
             raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
-        if body.target_node_id and body.target_node_id not in {n.id for n in graph.nodes}:
-            raise HTTPException(400, "Целевой узел не найден")
+        if body.target_node_id:
+            target_node = next((n for n in graph.nodes if n.id == body.target_node_id), None)
+            if target_node is None:
+                raise HTTPException(400, "Целевой узел не найден")
+            if target_node.draft:
+                raise HTTPException(400, "Целевой узел помечен черновиком: включите его в запуск")
         run = store.create_run(
             project_id,
             project["graph"],

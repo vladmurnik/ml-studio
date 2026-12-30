@@ -268,15 +268,17 @@ function BlockNode({ id, data, selected }: any) {
     return <div className="block-node">Неизвестный блок: {data.blockType}</div>;
   }
   const cat = categoryMeta(def.category);
+  const draft = Boolean(data.draft);
   return (
-    <div className={`block-node cat-${cat.key} ${selected ? "selected" : ""} status-${status}`}>
+    <div className={`block-node cat-${cat.key} ${selected ? "selected" : ""} status-${status} ${draft ? "draft" : ""}`}>
       <div className="block-head">
         <span className="block-cat">
           <span className="cat-dot" />
           {def.category}
         </span>
         <div className="block-head-right">
-          {status && (
+          {draft && <span className="draft-badge">черновик</span>}
+          {!draft && status && (
             <span className={`node-status ${status}`}>
               <span className="status-dot" />
               {statusLabel(status)}
@@ -359,7 +361,7 @@ function toFlowNode(n: GraphNode, defs: Record<string, BlockDef>) {
     id: n.id,
     type: "block",
     position: { x: n.position?.x ?? 0, y: n.position?.y ?? 0 },
-    data: { blockType: n.type, def, params },
+    data: { blockType: n.type, def, params, draft: Boolean(n.draft) },
   };
 }
 
@@ -430,6 +432,7 @@ function toApiGraph(nodes: any[], edges: any[]): Graph {
       type: n.data.blockType,
       params: n.data.params || {},
       position: { x: n.position.x, y: n.position.y },
+      ...(n.data.draft ? { draft: true } : {}),
     })),
     edges: edges.map((e) => ({
       id: e.id,
@@ -454,9 +457,9 @@ function decorateNodes(nodesArg: any[], validation: Validation | null, run: Run 
   }
   return {
     nodes: nodesArg.map((n) => {
-      const rn = run?.nodes?.[n.id];
+      const rn = n.data.draft ? undefined : run?.nodes?.[n.id];
       const runError = rn?.status === "failed" ? rn.error || "Ошибка запуска" : undefined;
-      const validationError = errorsByNode[n.id]?.join("; ");
+      const validationError = n.data.draft ? undefined : errorsByNode[n.id]?.join("; ");
       return {
         ...n,
         data: {
@@ -465,7 +468,7 @@ function decorateNodes(nodesArg: any[], validation: Validation | null, run: Run 
           validationError,
           status: rn?.status,
           stale: rn?.stale,
-          schema: validation?.schemas?.[n.id],
+          schema: n.data.draft ? undefined : validation?.schemas?.[n.id],
         },
       };
     }),
@@ -1137,7 +1140,7 @@ function ProjectEditor({
       setRun(r);
       setNodes((ns: any[]) =>
         ns.map((n) => {
-          const rn = r.nodes?.[n.id];
+          const rn = n.data.draft ? undefined : r.nodes?.[n.id];
           const runError = rn?.status === "failed" ? rn.error || "Ошибка запуска" : undefined;
           return {
             ...n,
@@ -1290,7 +1293,7 @@ function ProjectEditor({
     for (const f of def.fields) params[f.key] = f.default;
     const idx = nodes.length;
     const position = { x: 80 + (idx % 4) * 260, y: 80 + Math.floor(idx / 4) * 170 };
-    const newNode = { id, type: "block", position, data: { blockType: def.type, def, params } };
+    const newNode = { id, type: "block", position, data: { blockType: def.type, def, params, draft: true } };
     const next = [...nodes, newNode];
     graphRevRef.current += 1;
     setNodes(next);
@@ -1299,6 +1302,19 @@ function ProjectEditor({
     setDirty(true);
     saveWith(next, edges, true);
   };
+
+  const toggleDraft = useCallback(
+    (nodeId: string) => {
+      const next = nodes.map((n: any) =>
+        n.id === nodeId ? { ...n, data: { ...n.data, draft: !n.data.draft } } : n
+      );
+      graphRevRef.current += 1;
+      setNodes(next);
+      setDirty(true);
+      saveWith(next, edges, true);
+    },
+    [nodes, edges, saveWith, setNodes]
+  );
 
   const onConnect = (conn: Connection) => {
     if (!conn.source || !conn.target || !conn.sourceHandle || !conn.targetHandle) return;
@@ -1729,6 +1745,12 @@ function ProjectEditor({
               <span>{plural(nodes.length, "блок", "блока", "блоков")}</span>
               <span className="canvas-meta-sep" />
               <span>{plural(edges.length, "связь", "связи", "связей")}</span>
+              {nodes.some((n: any) => n.data?.draft) && (
+                <>
+                  <span className="canvas-meta-sep" />
+                  <span className="muted">{nodes.filter((n: any) => n.data?.draft).length} черн.</span>
+                </>
+              )}
             </div>
             <DeleteBlockContext.Provider value={deleteNodeById}>
               <ReactFlow
@@ -1812,6 +1834,7 @@ function ProjectEditor({
               connections={connections}
               models={models}
               onParam={updateParam}
+              onToggleDraft={() => toggleDraft(selectedNode.id)}
               onRunToNode={() => startRun(selectedNode.id)}
               onRefreshCheckpoint={() => startRun(selectedNode.id, [selectedNode.id])}
               onDelete={() => deleteNodeById(selectedNode.id)}
@@ -1992,6 +2015,7 @@ function NodeInspector({
   connections,
   models,
   onParam,
+  onToggleDraft,
   onRunToNode,
   onRefreshCheckpoint,
   onDelete,
@@ -2003,6 +2027,7 @@ function NodeInspector({
   connections: DbConnection[];
   models: SavedModel[];
   onParam: (key: string, value: any) => void;
+  onToggleDraft: () => void;
   onRunToNode: () => void;
   onRefreshCheckpoint: () => void;
   onDelete: () => void;
@@ -2034,8 +2059,20 @@ function NodeInspector({
         </button>
       </div>
       <div className="node-id muted small">ID · {node.id}</div>
-      {node.data.error && <div className="box error">{node.data.error}</div>}
-      {node.data.stale && (
+      {node.data.draft ? (
+        <div className="box draft-box">
+          <div><strong>Черновик.</strong> Блок хранится на холсте, но не проверяется, не участвует в запуске и не попадает в экспорт.</div>
+          <button type="button" className="small primary" onClick={onToggleDraft} disabled={running}>
+            Включить в запуск
+          </button>
+        </div>
+      ) : (
+        <button type="button" className="ghost small draft-toggle" onClick={onToggleDraft} disabled={running}>
+          Перевести в черновики
+        </button>
+      )}
+      {!node.data.draft && node.data.error && <div className="box error">{node.data.error}</div>}
+      {!node.data.draft && node.data.stale && (
         <div className="box warn">Контрольная точка устарела: вход изменился, но пока используется закреплённый снимок.</div>
       )}
 
@@ -2052,16 +2089,18 @@ function NodeInspector({
         />
       ))}
 
-      <div className="run-to-node">
-        <button className="primary small" onClick={onRunToNode} disabled={running}>
-          Запустить до этого узла
-        </button>
-        {def.type === "checkpoint" && (
-          <button className="small" onClick={onRefreshCheckpoint} disabled={running}>
-            Пересчитать контрольную точку
+      {!node.data.draft && (
+        <div className="run-to-node">
+          <button className="primary small" onClick={onRunToNode} disabled={running}>
+            Запустить до этого узла
           </button>
-        )}
-      </div>
+          {def.type === "checkpoint" && (
+            <button className="small" onClick={onRefreshCheckpoint} disabled={running}>
+              Пересчитать контрольную точку
+            </button>
+          )}
+        </div>
+      )}
       <div className="muted small">Блок также можно удалить клавишей Delete или Backspace на холсте.</div>
 
       <div className="section-title">Выходные схемы</div>

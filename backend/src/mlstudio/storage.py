@@ -548,6 +548,8 @@ class Store:
                 ),
             )
             for node in graph.get("nodes", []):
+                if node.get("draft"):
+                    continue
                 conn.execute(
                     "INSERT OR IGNORE INTO run_nodes (run_id, node_id, status) VALUES (?, ?, 'pending')",
                     (run_id, node["id"]),

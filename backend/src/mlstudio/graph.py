@@ -22,6 +22,7 @@ class GraphNode(BaseModel):
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
     position: dict[str, float] = Field(default_factory=lambda: {"x": 0.0, "y": 0.0})
+    draft: bool = False
 
 
 class GraphEdge(BaseModel):
@@ -60,6 +61,9 @@ _EDGE_DEFAULT_ROWS = {
 def graph_to_payload(graph: Graph) -> dict[str, Any]:
     """Dump graph and omit default edge selection fields to keep stored JSON clean."""
     data = graph.model_dump()
+    for node in data.get("nodes", []):
+        if not node.get("draft"):
+            node.pop("draft", None)
     for edge in data.get("edges", []):
         if edge.get("columns") is None:
             edge.pop("columns", None)
@@ -113,11 +117,16 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
         if not node.id.strip():
             errors.append({"node_id": node.id, "message": "Пустой id узла"})
         nodes_by_id[node.id] = node
-        if node.type not in BLOCKS:
+        if node.type not in BLOCKS and not node.draft:
             errors.append({"node_id": node.id, "message": f"Неизвестный тип блока: {node.type}"})
 
-    # Basic edge validation and incoming map
+    active_nodes = [node for node in graph.nodes if not node.draft]
+    active_ids = {node.id for node in active_nodes}
+    draft_nodes = [node.id for node in graph.nodes if node.draft]
+
+    # Basic edge validation and incoming map. Draft nodes and their edges are ignored.
     incoming: dict[tuple[str, str], GraphEdge] = {}
+    draft_incoming: dict[tuple[str, str], str] = {}
     valid_edges: list[GraphEdge] = []
     seen_edge_ids: set[str] = set()
     for edge in graph.edges:
@@ -132,6 +141,10 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
             continue
         if dst is None:
             errors.append({"edge_id": edge.id, "message": "Приёмник ребра не существует"})
+            continue
+        if src.draft or dst.draft:
+            if dst.id in active_ids and src.draft:
+                draft_incoming[(dst.id, edge.targetHandle)] = src.id
             continue
         if edge.source == edge.target:
             errors.append({"edge_id": edge.id, "message": "Ребро не может соединять узел с самим собой"})
@@ -167,7 +180,8 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
         incoming[key] = edge
         valid_edges.append(edge)
 
-    order, has_cycle = topological_sort(graph, valid_edges)
+    active_graph = Graph(nodes=active_nodes, edges=valid_edges)
+    order, has_cycle = topological_sort(active_graph, valid_edges)
     if has_cycle:
         errors.append({"message": "Граф содержит цикл"})
 
@@ -191,7 +205,16 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
             port = inp["name"]
             edge = incoming.get((nid, port))
             if edge is None:
-                errors.append({"node_id": nid, "message": f"Не подключён вход «{inp['label']}»"})
+                draft_src = draft_incoming.get((nid, port))
+                if draft_src:
+                    errors.append(
+                        {
+                            "node_id": nid,
+                            "message": f"Вход «{inp['label']}» подключён к блоку-черновику {draft_src}: включите черновик в запуск",
+                        }
+                    )
+                else:
+                    errors.append({"node_id": nid, "message": f"Не подключён вход «{inp['label']}»"})
                 inputs_ok = False
                 continue
             src_schema = schemas.get(edge.source, {}).get(edge.sourceHandle)
@@ -263,4 +286,5 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
         "schemas": schemas,
         "order": order,
         "params": normalized,
+        "draft_nodes": draft_nodes,
     }

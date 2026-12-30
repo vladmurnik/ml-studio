@@ -48,10 +48,12 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
     order: list[str] = validation["order"]
     schemas: dict[str, dict[str, Any]] = validation["schemas"]
     params_map: dict[str, dict[str, Any]] = validation["params"]
-    nodes = {n.id: n for n in graph.nodes}
+    active_ids = set(order)
+    nodes = {n.id: n for n in graph.nodes if n.id in active_ids}
     edges_in: dict[str, dict[str, Any]] = {}
     for e in graph.edges:
-        edges_in.setdefault(e.target, {})[e.targetHandle] = e
+        if e.source in active_ids and e.target in active_ids:
+            edges_in.setdefault(e.target, {})[e.targetHandle] = e
 
     fn_names: dict[str, str] = {}
     used_names: set[str] = set()
@@ -465,7 +467,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
 
     # Connections (only those used by the graph) and embedded model artifacts
     used_connections: set[str] = set()
-    for node in graph.nodes:
+    for node in nodes.values():
         if node.type == "sql_source":
             cid = params_map.get(node.id, {}).get("connection_id")
             if cid:
@@ -492,7 +494,7 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 entry["embedded_key"] = c["id"]
         connections[c["id"]] = entry
     model_artifacts: dict[str, dict[str, str]] = {}
-    for node in graph.nodes:
+    for node in nodes.values():
         if node.type == "model_input":
             p = params_map.get(node.id, {})
             mid = p.get("model_id") or ""

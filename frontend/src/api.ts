@@ -36,12 +36,14 @@ export type Validation = {
   schemas: Record<string, Record<string, Schema>>;
   order: string[];
   params: Record<string, any>;
+  draft_nodes?: string[];
 };
 export type GraphNode = {
   id: string;
   type: string;
   params: Record<string, any>;
   position: { x: number; y: number };
+  draft?: boolean;
 };
 export type GraphEdge = {
   id: string;

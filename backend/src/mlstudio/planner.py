@@ -43,7 +43,8 @@ def build_plan(
 ) -> dict[str, Any]:
     order: list[str] = validation["order"]
     params_map: dict[str, dict[str, Any]] = validation["params"]
-    nodes = {n.id: n for n in graph.nodes}
+    active_ids = set(order)
+    nodes = {n.id: n for n in graph.nodes if n.id in active_ids}
     refresh_checkpoints = set(refresh_checkpoints or [])
 
     incoming: dict[str, list[GraphEdge]] = {nid: [] for nid in nodes}
@@ -144,7 +145,7 @@ def build_plan(
     # Determine required closure, stopping at pinned checkpoints.
     if target_node_id:
         if target_node_id not in nodes:
-            raise ValueError(f"Целевой узел не найден: {target_node_id}")
+            raise ValueError(f"Целевой узел не найден или помечен черновиком: {target_node_id}")
         roots = [target_node_id]
     else:
         out_degree = {nid: 0 for nid in nodes}
