@@ -2922,3 +2922,119 @@ code {
 .prediction-history-row:hover {
   border-color: var(--border, #333);
 }
+
+/* Auth */
+.auth-page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(900px 500px at 20% -10%, rgba(79, 140, 255, 0.14), transparent 60%),
+    radial-gradient(700px 420px at 100% 100%, rgba(45, 212, 191, 0.1), transparent 55%),
+    var(--bg, #0b0f16);
+}
+.auth-card {
+  width: min(420px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 28px;
+  border-radius: 18px;
+  border: 1px solid var(--border, #263042);
+  background: var(--panel, #121926);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
+}
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.auth-logo {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  color: #fff;
+  background: linear-gradient(135deg, #4f8cff, #2dd4bf);
+}
+.auth-title {
+  font-size: 18px;
+  font-weight: 700;
+}
+.auth-subtitle {
+  font-size: 13px;
+  color: var(--muted, #8ea0bd);
+}
+.auth-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted, #8ea0bd);
+}
+.auth-hint code {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+}
+.auth-submit {
+  margin-top: 4px;
+  width: 100%;
+  justify-content: center;
+  padding: 10px 14px;
+}
+.auth-footnote {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted, #8ea0bd);
+  text-align: center;
+}
+
+/* User chip */
+.user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #263042);
+  background: rgba(255, 255, 255, 0.03);
+}
+.user-chip.compact .user-name {
+  max-width: 110px;
+}
+.user-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, #4f8cff, #2dd4bf);
+}
+.user-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.role-badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: #7dd3fc;
+  border: 1px solid rgba(125, 211, 252, 0.35);
+}
+.user-chip button {
+  padding: 4px 8px;
+}

@@ -130,6 +130,34 @@ class Store:
                     path TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'member',
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    csrf_token TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    last_seen_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT,
+                    action TEXT NOT NULL,
+                    target TEXT,
+                    detail TEXT,
+                    ip TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(connections)").fetchall()}
@@ -138,6 +166,174 @@ class Store:
             count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
         if count == 0:
             self._seed_demo()
+
+    # ---------- users, sessions, audit ----------
+    def _public_user(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        data = dict(row)
+        return {
+            "id": data["id"],
+            "username": data["username"],
+            "role": data["role"],
+            "disabled": bool(data.get("disabled")),
+            "created_at": data.get("created_at"),
+            "last_login_at": data.get("last_login_at"),
+        }
+
+    def count_users(self) -> int:
+        with self.connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+    def count_active_admins(self, exclude_user_id: str | None = None) -> int:
+        with self.connect() as conn:
+            if exclude_user_id:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id != ?",
+                    (exclude_user_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+                ).fetchone()
+            return int(row[0])
+
+    def create_user(self, username: str, password_hash: str, role: str = "member") -> dict[str, Any]:
+        user_id = "usr_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, role, disabled, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+                (user_id, username, password_hash, role, ts),
+            )
+        return self.get_user(user_id)  # type: ignore[return-value]
+
+    def _user_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["disabled"] = bool(data.get("disabled"))
+        return data
+
+    def get_user(self, user_id: str, include_hash: bool = False) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if row is None:
+            return None
+        user = self._user_row(row)
+        if not include_hash:
+            user.pop("password_hash", None)
+        return user
+
+    def get_user_by_username(self, username: str, include_hash: bool = True) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        if row is None:
+            return None
+        user = self._user_row(row)
+        if not include_hash:
+            user.pop("password_hash", None)
+        return user
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at, rowid").fetchall()
+        return [self._public_user(r) for r in rows]
+
+    def update_user(
+        self,
+        user_id: str,
+        *,
+        role: str | None = None,
+        disabled: bool | None = None,
+        password_hash: str | None = None,
+    ) -> dict[str, Any] | None:
+        fields: dict[str, Any] = {}
+        if role is not None:
+            fields["role"] = role
+        if disabled is not None:
+            fields["disabled"] = int(bool(disabled))
+        if password_hash is not None:
+            fields["password_hash"] = password_hash
+        if not fields:
+            return self.get_user(user_id)
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self.connect() as conn:
+            cur = conn.execute(f"UPDATE users SET {cols} WHERE id = ?", (*fields.values(), user_id))
+            if cur.rowcount == 0:
+                return None
+        return self.get_user(user_id)
+
+    def touch_last_login(self, user_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now_iso(), user_id))
+
+    def add_session(self, token_hash: str, user_id: str, csrf_token: str, expires_at: str) -> None:
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token_hash, user_id, csrf_token, ts, expires_at, ts),
+            )
+
+    def get_session(self, token_hash: str) -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT s.token_hash, s.user_id, s.csrf_token, s.created_at, s.expires_at, "
+                "u.id, u.username, u.role, u.disabled, u.created_at AS user_created_at, u.last_login_at "
+                "FROM sessions s JOIN users u ON u.id = s.user_id "
+                "WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
+                (token_hash, ts),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", (ts, token_hash))
+        return {
+            "token_hash": row["token_hash"],
+            "user_id": row["user_id"],
+            "csrf_token": row["csrf_token"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "user": {
+                "id": row["user_id"],
+                "username": row["username"],
+                "role": row["role"],
+                "disabled": bool(row["disabled"]),
+                "created_at": row["user_created_at"],
+                "last_login_at": row["last_login_at"],
+            },
+        }
+
+    def delete_session(self, token_hash: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    def delete_user_sessions(self, user_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def purge_expired_sessions(self) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_iso(),))
+
+    def add_audit(
+        self,
+        actor: str | None,
+        action: str,
+        target: str | None = None,
+        detail: str | None = None,
+        ip: str | None = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO audit_events (actor, action, target, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (actor, action, target, detail, ip, now_iso()),
+            )
+
+    def list_audit(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_events ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 500)),)
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ---------- projects ----------
     def list_projects(self) -> list[dict[str, Any]]:

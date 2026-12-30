@@ -197,15 +197,39 @@ export async function readError(res: Response): Promise<string> {
   return errorFromText(text, res.status);
 }
 
+export type AuthUser = {
+  id: string;
+  username: string;
+  role: string;
+  disabled?: boolean;
+  created_at?: string | null;
+  last_login_at?: string | null;
+};
+export type AuthStatus = { auth_required: boolean; setup_required: boolean };
+
+let csrfToken = "";
+export function setCsrfToken(token: string) {
+  csrfToken = token || "";
+}
+
 export async function api<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method || "GET").toUpperCase();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((options.headers as Record<string, string>) || {}),
+  };
+  if (csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
   const res = await fetch(url, {
     ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
+    credentials: "same-origin",
+    headers,
   });
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith("/api/auth/")) {
+      window.dispatchEvent(new CustomEvent("mlstudio-unauthorized"));
+    }
     throw new Error(await readError(res));
   }
   return (await res.json()) as T;

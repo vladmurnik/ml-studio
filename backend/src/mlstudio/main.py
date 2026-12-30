@@ -7,8 +7,10 @@ from collections import OrderedDict
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import math
+import hmac
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -40,6 +42,23 @@ from .blocks import (
     sql_literal,
     validate_connection_port,
     validate_password_env,
+)
+from .auth import (
+    AuthMiddleware,
+    DUMMY_HASH,
+    LoginLimiter,
+    SecurityHeadersMiddleware,
+    clear_session_cookie,
+    client_ip,
+    create_session,
+    ensure_bootstrap_token,
+    hash_password,
+    hash_token,
+    remove_bootstrap_token,
+    set_session_cookie,
+    validate_password,
+    validate_username,
+    verify_password,
 )
 from .compiler import compile_graph
 from .graph import Graph, graph_to_payload, validate_graph
@@ -85,6 +104,34 @@ class ConnectionCreate(BaseModel):
     username: str | None = None
     password_env: str | None = None
     options: Any = None
+
+
+class SetupBody(BaseModel):
+    username: str
+    password: str
+    bootstrap_token: str
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordBody(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class UserCreateBody(BaseModel):
+    username: str
+    password: str
+    role: str = "member"
+
+
+class UserUpdateBody(BaseModel):
+    role: str | None = None
+    disabled: bool | None = None
+    password: str | None = None
 
 
 def _validated_connection(body: ConnectionCreate) -> dict[str, Any]:
@@ -299,9 +346,39 @@ def _run_prediction(record: dict[str, Any], model: Any, df: pd.DataFrame) -> tup
     return predictions, probabilities, classes
 
 
+def _auth_required() -> bool:
+    raw = os.environ.get("MLSTUDIO_AUTH_REQUIRED", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _request_user(request: Request) -> dict[str, Any]:
+    user = getattr(request.state, "user", None)
+    if not user:
+        raise HTTPException(401, "Требуется вход")
+    return user
+
+
+def _require_admin(request: Request) -> dict[str, Any]:
+    user = _request_user(request)
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Недостаточно прав")
+    return user
+
+
 def create_app(store: Store | None = None) -> FastAPI:
     store = store or Store()
     store.recover_interrupted_runs()
+    auth_required = _auth_required()
+    if auth_required and store.count_users() == 0:
+        token_path = store.data_dir / "bootstrap_token"
+        if not os.environ.get("MLSTUDIO_BOOTSTRAP_TOKEN", "").strip():
+            ensure_bootstrap_token(store)
+            print(
+                f"[mlstudio] Первый запуск: создайте администратора через /api/auth/setup; "
+                f"bootstrap-токен находится в {token_path}",
+                file=sys.stderr,
+            )
+    login_limiter = LoginLimiter()
     app = FastAPI(
         title="ML Studio",
         version=__version__,
@@ -312,6 +389,8 @@ def create_app(store: Store | None = None) -> FastAPI:
             {"name": "connections", "description": "Подключения к SQL-базам (пароль только через MLSTUDIO_* env)."},
             {"name": "models", "description": "Библиотека сохранённых моделей и REST-инференс."},
             {"name": "runs", "description": "Запуски пайплайна, история, отмена и preview узлов."},
+            {"name": "auth", "description": "Вход, первый запуск, смена пароля и текущий пользователь."},
+            {"name": "users", "description": "Управление пользователями и журнал аудита (только администратор)."},
         ],
     )
     app.state.store = store
@@ -326,10 +405,12 @@ def create_app(store: Store | None = None) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(AuthMiddleware, store=store, required=auth_required)
+    app.add_middleware(SecurityHeadersMiddleware)
 
     def project_or_404(project_id: str) -> dict[str, Any]:
         p = store.get_project(project_id)
@@ -368,7 +449,178 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.get("/api/health", tags=["system"], summary="Проверка состояния")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": __version__, "data_dir": str(store.data_dir)}
+        return {"status": "ok", "version": __version__}
+
+    # ---------- auth ----------
+    @app.get("/api/auth/status", tags=["auth"], summary="Состояние аутентификации")
+    def auth_status() -> dict[str, Any]:
+        return {
+            "auth_required": auth_required,
+            "setup_required": auth_required and store.count_users() == 0,
+        }
+
+    @app.post("/api/auth/setup", tags=["auth"], summary="Создать первого администратора")
+    def auth_setup(body: SetupBody, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_required:
+            raise HTTPException(400, "Аутентификация отключена")
+        if store.count_users() > 0:
+            raise HTTPException(409, "Администратор уже создан")
+        key = "setup:" + client_ip(request.scope)
+        wait = login_limiter.retry_after(key)
+        if wait:
+            raise HTTPException(429, f"Слишком много попыток, повторите через {wait} с")
+        expected = ensure_bootstrap_token(store)
+        if not body.bootstrap_token or not hmac.compare_digest(body.bootstrap_token.strip(), expected):
+            login_limiter.fail(key)
+            store.add_audit(None, "auth.setup_failed", detail="неверный bootstrap-токен", ip=client_ip(request.scope))
+            raise HTTPException(403, "Неверный bootstrap-токен")
+        try:
+            username = validate_username(body.username)
+            validate_password(body.password, username)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        user = store.create_user(username, hash_password(body.password), role="admin")
+        remove_bootstrap_token(store)
+        login_limiter.reset(key)
+        token, csrf, _ = create_session(store, user["id"])
+        set_session_cookie(response, token, request)
+        store.add_audit(username, "auth.setup", target=user["id"], ip=client_ip(request.scope))
+        return {"user": user, "csrf_token": csrf}
+
+    @app.post("/api/auth/login", tags=["auth"], summary="Войти")
+    def auth_login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_required:
+            raise HTTPException(400, "Аутентификация отключена")
+        ip = client_ip(request.scope)
+        username = (body.username or "").strip()
+        key = f"login:{ip}:{username.lower()}"
+        wait = login_limiter.retry_after(key)
+        if wait:
+            raise HTTPException(429, f"Слишком много попыток входа, повторите через {wait} с")
+        user = store.get_user_by_username(username)
+        password_ok = verify_password(body.password, user["password_hash"]) if user else False
+        if not user:
+            verify_password(body.password, DUMMY_HASH)
+        if not user or not password_ok or user.get("disabled"):
+            login_limiter.fail(key)
+            store.add_audit(username or None, "auth.login_failed", ip=ip)
+            raise HTTPException(401, "Неверный логин или пароль")
+        login_limiter.reset(key)
+        store.touch_last_login(user["id"])
+        token, csrf, _ = create_session(store, user["id"])
+        set_session_cookie(response, token, request)
+        store.add_audit(user["username"], "auth.login", target=user["id"], ip=ip)
+        return {"user": store.get_user(user["id"]), "csrf_token": csrf}
+
+    @app.get("/api/auth/me", tags=["auth"], summary="Текущий пользователь")
+    def auth_me(request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        session = getattr(request.state, "session", None) or {}
+        return {"user": user, "csrf_token": session.get("csrf_token", "")}
+
+    @app.post("/api/auth/logout", tags=["auth"], summary="Выйти")
+    def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+        session = getattr(request.state, "session", None)
+        user = _request_user(request)
+        if session:
+            store.delete_session(session["token_hash"])
+        clear_session_cookie(response)
+        store.add_audit(user.get("username"), "auth.logout", ip=client_ip(request.scope))
+        return {"ok": True}
+
+    @app.post("/api/auth/change-password", tags=["auth"], summary="Сменить пароль")
+    def auth_change_password(body: ChangePasswordBody, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_required:
+            raise HTTPException(400, "Аутентификация отключена")
+        user = _request_user(request)
+        full = store.get_user(user["id"], include_hash=True)
+        if not full or not verify_password(body.current_password, full["password_hash"]):
+            raise HTTPException(400, "Текущий пароль неверен")
+        try:
+            validate_password(body.new_password, full["username"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        store.update_user(user["id"], password_hash=hash_password(body.new_password))
+        store.delete_user_sessions(user["id"])
+        token, csrf, _ = create_session(store, user["id"])
+        set_session_cookie(response, token, request)
+        store.add_audit(user["username"], "auth.password_changed", target=user["id"], ip=client_ip(request.scope))
+        return {"ok": True, "csrf_token": csrf}
+
+    # ---------- users & audit (admin) ----------
+    @app.get("/api/users", tags=["users"], summary="Список пользователей")
+    def list_users(request: Request) -> list[dict[str, Any]]:
+        _require_admin(request)
+        return store.list_users()
+
+    @app.post("/api/users", tags=["users"], summary="Создать пользователя")
+    def create_user(body: UserCreateBody, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        if body.role not in ("admin", "member"):
+            raise HTTPException(400, "Роль должна быть admin или member")
+        try:
+            username = validate_username(body.username)
+            validate_password(body.password, username)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if store.get_user_by_username(username):
+            raise HTTPException(409, "Пользователь с таким логином уже существует")
+        user = store.create_user(username, hash_password(body.password), role=body.role)
+        store.add_audit(
+            _request_user(request).get("username"),
+            "user.created",
+            target=user["id"],
+            detail=f"username={user['username']} role={user['role']}",
+            ip=client_ip(request.scope),
+        )
+        return user
+
+    @app.patch("/api/users/{user_id}", tags=["users"], summary="Изменить пользователя")
+    def update_user(user_id: str, body: UserUpdateBody, request: Request) -> dict[str, Any]:
+        admin = _require_admin(request)
+        target = store.get_user(user_id)
+        if not target:
+            raise HTTPException(404, "Пользователь не найден")
+        fields = body.model_fields_set
+        if "role" in fields and body.role not in ("admin", "member"):
+            raise HTTPException(400, "Роль должна быть admin или member")
+        new_role = body.role if "role" in fields else target["role"]
+        new_disabled = body.disabled if "disabled" in fields else target["disabled"]
+        would_remove_admin = target["role"] == "admin" and not target["disabled"] and (
+            new_role != "admin" or bool(new_disabled)
+        )
+        if would_remove_admin and store.count_active_admins(exclude_user_id=user_id) == 0:
+            raise HTTPException(400, "Нельзя отключить или разжаловать последнего администратора")
+        if target["id"] == admin["id"] and (bool(new_disabled) or new_role != "admin"):
+            raise HTTPException(400, "Нельзя отключить или разжаловать самого себя")
+        password_hash = None
+        if "password" in fields and body.password is not None:
+            try:
+                validate_password(body.password, target["username"])
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            password_hash = hash_password(body.password)
+        updated = store.update_user(
+            user_id,
+            role=new_role if "role" in fields else None,
+            disabled=bool(new_disabled) if "disabled" in fields else None,
+            password_hash=password_hash,
+        )
+        if body.disabled or password_hash is not None:
+            store.delete_user_sessions(user_id)
+        store.add_audit(
+            admin.get("username"),
+            "user.updated",
+            target=user_id,
+            detail=",".join(sorted(fields)),
+            ip=client_ip(request.scope),
+        )
+        return updated or target
+
+    @app.get("/api/audit", tags=["users"], summary="Журнал аудита")
+    def audit_log(request: Request, limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
+        _require_admin(request)
+        return store.list_audit(limit)
 
     @app.get("/api/blocks", tags=["system"], summary="Справочник блоков")
     def blocks() -> list[dict[str, Any]]:

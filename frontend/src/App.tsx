@@ -36,6 +36,7 @@ import {
   Schema,
   Validation,
 } from "./api";
+import { useAuth } from "./AuthGate";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -524,6 +525,21 @@ function schemaSummary(schema: Schema | undefined) {
   );
 }
 
+function UserChip({ compact = false }: { compact?: boolean }) {
+  const { user, authRequired, logout } = useAuth();
+  if (!user || !authRequired) {
+    return <span className="local-status"><span className="status-dot" />Открытый режим</span>;
+  }
+  return (
+    <span className={`user-chip ${compact ? "compact" : ""}`}>
+      <span className="user-avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span>
+      <span className="user-name" title={user.username}>{user.username}</span>
+      {user.role === "admin" && <span className="role-badge">admin</span>}
+      <button type="button" className="ghost small" onClick={() => logout()}>Выйти</button>
+    </span>
+  );
+}
+
 export default function App() {
   const [blocks, setBlocks] = useState<BlockDef[]>([]);
   const [connections, setConnections] = useState<DbConnection[]>([]);
@@ -744,9 +760,7 @@ function ProjectsPage({
             </div>
           </div>
           <div className="landing-nav-meta">
-            <span className="local-status"><span className="status-dot" />Локальный режим</span>
-            <span className="nav-sep" />
-            <span>данные не покидают компьютер</span>
+            <UserChip />
           </div>
         </header>
 
@@ -1632,6 +1646,7 @@ function ProjectEditor({
             <Icon name="database" size={14} />
             Подключения
           </button>
+          <UserChip compact />
         </div>
       </header>
 
