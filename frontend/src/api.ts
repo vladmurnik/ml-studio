@@ -305,3 +305,26 @@ export type AuditEvent = {
   ip?: string | null;
   created_at: string;
 };
+
+export type HostInfo = {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  identity_file?: string | null;
+  remote_dir: string;
+  description?: string;
+  created_by?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+export type RemoteRunResult = {
+  host_id: string;
+  project_id: string;
+  script: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_seconds: number;
+};

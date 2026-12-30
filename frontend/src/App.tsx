@@ -39,6 +39,7 @@ import {
 } from "./api";
 import { useAuth } from "./AuthGate";
 import TeamsModal from "./TeamsModal";
+import HostsModal from "./HostsModal";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -558,6 +559,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [fatal, setFatal] = useState("");
   const [teamsOpen, setTeamsOpen] = useState(false);
+  const [hostsOpen, setHostsOpen] = useState(false);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -655,12 +657,14 @@ export default function App() {
           onBack={goHome}
           onRefreshData={refreshBase}
           onOpenTeams={() => setTeamsOpen(true)}
+          onOpenHosts={() => setHostsOpen(true)}
         />
       ) : (
         <ProjectsPage
           projects={projects}
           onOpen={openProject}
           onOpenTeams={() => setTeamsOpen(true)}
+          onOpenHosts={() => setHostsOpen(true)}
           onReload={async () => {
             await Promise.all([loadProjects(), refreshBase()]);
           }}
@@ -675,6 +679,12 @@ export default function App() {
           }}
         />
       )}
+      {hostsOpen && (
+        <HostsModal
+          onClose={() => setHostsOpen(false)}
+          defaultProjectId={projectId}
+        />
+      )}
     </>
   );
 }
@@ -683,12 +693,14 @@ function ProjectsPage({
   projects,
   onOpen,
   onOpenTeams,
+  onOpenHosts,
   onReload,
   error,
 }: {
   projects: ProjectSummary[];
   onOpen: (id: string) => void;
   onOpenTeams: () => void;
+  onOpenHosts: () => void;
   onReload: () => Promise<void>;
   error: string;
 }) {
@@ -796,6 +808,9 @@ function ProjectsPage({
           <div className="landing-nav-meta">
             <button className="ghost small" onClick={onOpenTeams}>
               Команды
+            </button>
+            <button className="ghost small" onClick={onOpenHosts}>
+              Машины
             </button>
             <UserChip />
           </div>
@@ -983,6 +998,7 @@ function ProjectEditor({
   onBack,
   onRefreshData,
   onOpenTeams,
+  onOpenHosts,
 }: {
   projectId: string;
   blocks: BlockDef[];
@@ -992,6 +1008,7 @@ function ProjectEditor({
   onBack: () => void;
   onRefreshData: () => Promise<void>;
   onOpenTeams: () => void;
+  onOpenHosts: () => void;
 }) {
   const { user: currentUser } = useAuth();
   const defs = useMemo(() => Object.fromEntries(blocks.map((b) => [b.type, b])), [blocks]);
@@ -1813,6 +1830,9 @@ function ProjectEditor({
           </button>
           <button onClick={onOpenTeams}>
             Команды
+          </button>
+          <button onClick={onOpenHosts}>
+            Машины
           </button>
           <UserChip compact />
         </div>

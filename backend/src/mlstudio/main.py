@@ -9,6 +9,8 @@ from email.policy import default as email_default_policy
 import math
 import hmac
 import os
+import tempfile
+import time
 import re
 import secrets
 import signal
@@ -67,6 +69,15 @@ from .project_io import (
     _structural_errors,
     export_project_document,
     import_project_document,
+)
+from .remote import (
+    MAX_FILE_BYTES,
+    MAX_SCRIPT_BYTES,
+    RemoteError,
+    SshTransport,
+    decode_upload,
+    validate_filename,
+    validate_host_fields,
 )
 from .storage import Store, now_iso
 
@@ -142,6 +153,26 @@ class TeamMemberBody(BaseModel):
 
 class TeamRoleBody(BaseModel):
     role: str
+
+
+class HostBody(BaseModel):
+    name: str
+    host: str
+    port: int = 22
+    username: str
+    identity_file: str | None = None
+    remote_dir: str
+    description: str = ""
+
+
+class HostFileBody(BaseModel):
+    filename: str
+    content_base64: str
+
+
+class HostRunBody(BaseModel):
+    project_id: str
+    timeout_seconds: int = 300
 
 
 class UserUpdateBody(BaseModel):
@@ -844,6 +875,169 @@ def create_app(store: Store | None = None) -> FastAPI:
         store.remove_team_member(team_id, user_id)
         store.add_audit(actor.get("username"), "team.member_removed", target=team_id, detail=f"user={user_id}", ip=client_ip(request.scope))
         return {"ok": True}
+
+    # ---------- remote hosts ----------
+    def _known_hosts() -> Path:
+        return store.data_dir / "known_hosts"
+
+    def _host_or_404(host_id: str) -> dict[str, Any]:
+        host = store.get_host(host_id)
+        if not host:
+            raise HTTPException(404, "Машина не найдена")
+        return host
+
+    def _transport(host: dict[str, Any]) -> SshTransport:
+        return SshTransport(host, known_hosts=_known_hosts())
+
+    def _validate_host_body(body: HostBody) -> dict[str, Any]:
+        try:
+            return validate_host_fields(body.model_dump())
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/hosts", tags=["hosts"], summary="Внешние машины")
+    def list_hosts(request: Request) -> list[dict[str, Any]]:
+        _request_user(request)
+        return store.list_hosts()
+
+    @app.post("/api/hosts", tags=["hosts"], summary="Добавить внешнюю машину")
+    def create_host(body: HostBody, request: Request) -> dict[str, Any]:
+        actor = _require_admin(request)
+        host = store.create_host(_validate_host_body(body), created_by=actor.get("username"))
+        store.add_audit(actor.get("username"), "host.created", target=host["id"], detail=host["name"], ip=client_ip(request.scope))
+        return host
+
+    @app.put("/api/hosts/{host_id}", tags=["hosts"], summary="Изменить внешнюю машину")
+    def update_host(host_id: str, body: HostBody, request: Request) -> dict[str, Any]:
+        actor = _require_admin(request)
+        _host_or_404(host_id)
+        host = store.update_host(host_id, _validate_host_body(body))
+        store.add_audit(actor.get("username"), "host.updated", target=host_id, detail=host["name"] if host else "", ip=client_ip(request.scope))
+        return host  # type: ignore[return-value]
+
+    @app.delete("/api/hosts/{host_id}", tags=["hosts"], summary="Удалить внешнюю машину")
+    def delete_host(host_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_admin(request)
+        _host_or_404(host_id)
+        store.delete_host(host_id)
+        store.add_audit(actor.get("username"), "host.deleted", target=host_id, ip=client_ip(request.scope))
+        return {"ok": True}
+
+    @app.post("/api/hosts/{host_id}/test", tags=["hosts"], summary="Проверить SSH-подключение")
+    def test_host(host_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_contributor(request)
+        host = _host_or_404(host_id)
+        try:
+            result = _transport(host).test()
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        store.add_audit(actor.get("username"), "host.tested", target=host_id, detail=f"ok={result['ok']}", ip=client_ip(request.scope))
+        return result
+
+    @app.get("/api/hosts/{host_id}/files", tags=["hosts"], summary="Файлы в удалённом каталоге")
+    def list_host_files(host_id: str, request: Request) -> list[str]:
+        _require_contributor(request)
+        host = _host_or_404(host_id)
+        try:
+            return _transport(host).list_files()
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/hosts/{host_id}/files", tags=["hosts"], summary="Загрузить файл на внешнюю машину")
+    def upload_host_file(host_id: str, body: HostFileBody, request: Request) -> dict[str, Any]:
+        actor = _require_contributor(request)
+        host = _host_or_404(host_id)
+        try:
+            filename = validate_filename(body.filename)
+            data = decode_upload(body.content_base64)
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        tmp_dir = store.data_dir / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=tmp_dir, prefix="upload_", delete=False) as fh:
+            fh.write(data)
+            local = Path(fh.name)
+        try:
+            _transport(host).upload_file(local, filename)
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            local.unlink(missing_ok=True)
+        store.add_audit(
+            actor.get("username"), "host.file_uploaded", target=host_id,
+            detail=f"{filename} ({len(data)} bytes)", ip=client_ip(request.scope),
+        )
+        return {"ok": True, "filename": filename, "size": len(data)}
+
+    @app.get("/api/hosts/{host_id}/files/{filename}", tags=["hosts"], summary="Скачать файл с внешней машины")
+    def download_host_file(host_id: str, filename: str, request: Request) -> Response:
+        actor = _require_contributor(request)
+        host = _host_or_404(host_id)
+        try:
+            name = validate_filename(filename)
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        tmp_dir = store.data_dir / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=tmp_dir, prefix="download_", delete=False) as fh:
+            local = Path(fh.name)
+        try:
+            _transport(host).download_file(name, local)
+            size = local.stat().st_size
+            if size > MAX_FILE_BYTES:
+                raise HTTPException(413, "Файл больше 16 МБ")
+            content = local.read_bytes()
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            local.unlink(missing_ok=True)
+        store.add_audit(
+            actor.get("username"), "host.file_downloaded", target=host_id,
+            detail=f"{name} ({len(content)} bytes)", ip=client_ip(request.scope),
+        )
+        return Response(
+            content=content,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
+
+    @app.post("/api/hosts/{host_id}/run-script", tags=["hosts"], summary="Запустить standalone-скрипт проекта на внешней машине")
+    def run_host_script(host_id: str, body: HostRunBody, request: Request) -> dict[str, Any]:
+        actor = _require_contributor(request)
+        host = _host_or_404(host_id)
+        project = project_or_404(body.project_id)
+        _require_project_role(request, project)
+        if not 30 <= body.timeout_seconds <= 900:
+            raise HTTPException(400, "Таймаут должен быть от 30 до 900 секунд")
+        graph = Graph.model_validate(project["graph"])
+        validation = validate_graph(graph, store)
+        if not validation["ok"]:
+            raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
+        code = compile_graph(graph, validation, store)["code"]
+        script = code.encode("utf-8")
+        if len(script) > MAX_SCRIPT_BYTES:
+            raise HTTPException(400, "Скрипт проекта больше 64 МБ")
+        safe_project = "".join(ch if ch.isalnum() else "_" for ch in body.project_id)[:40]
+        filename = f"mlstudio_{safe_project}_{int(time.time())}.py"
+        tmp_dir = store.data_dir / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=tmp_dir, prefix="script_", suffix=".py", delete=False) as fh:
+            fh.write(script)
+            local = Path(fh.name)
+        try:
+            transport = _transport(host)
+            transport.upload_file(local, filename)
+            result = transport.run_python_file(filename, timeout=body.timeout_seconds)
+        except RemoteError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            local.unlink(missing_ok=True)
+        store.add_audit(
+            actor.get("username"), "host.remote_run", target=host_id,
+            detail=f"project={body.project_id} script={filename} exit={result['exit_code']}",
+            ip=client_ip(request.scope),
+        )
+        return {"host_id": host_id, "project_id": body.project_id, "script": filename, **result}
 
     # ---------- projects ----------
     @app.get("/api/projects", tags=["projects"], summary="Список проектов")

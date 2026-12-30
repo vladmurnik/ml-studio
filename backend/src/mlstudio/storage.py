@@ -177,6 +177,19 @@ class Store:
                     acquired_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS hosts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 22,
+                    username TEXT NOT NULL,
+                    identity_file TEXT,
+                    remote_dir TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    created_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(connections)").fetchall()}
@@ -502,6 +515,51 @@ class Store:
                 conn.execute("DELETE FROM project_locks WHERE project_id = ? AND user_id = ?", (project_id, user_id))
             else:
                 conn.execute("DELETE FROM project_locks WHERE project_id = ?", (project_id,))
+
+    # ---------- remote hosts ----------
+    def list_hosts(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM hosts ORDER BY name COLLATE NOCASE, created_at").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_host(self, host_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM hosts WHERE id = ?", (host_id,)).fetchone()
+        return dict(row) if row else None
+
+    def create_host(self, fields: dict[str, Any], created_by: str | None = None) -> dict[str, Any]:
+        host_id = "host_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO hosts (id, name, host, port, username, identity_file, remote_dir, description, created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    host_id, fields["name"], fields["host"], int(fields["port"]), fields["username"],
+                    fields.get("identity_file"), fields["remote_dir"], fields.get("description", ""),
+                    created_by, ts, ts,
+                ),
+            )
+        return self.get_host(host_id)  # type: ignore[return-value]
+
+    def update_host(self, host_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE hosts SET name = ?, host = ?, port = ?, username = ?, identity_file = ?, remote_dir = ?, description = ?, updated_at = ? WHERE id = ?",
+                (
+                    fields["name"], fields["host"], int(fields["port"]), fields["username"],
+                    fields.get("identity_file"), fields["remote_dir"], fields.get("description", ""),
+                    now_iso(), host_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_host(host_id)
+
+    def delete_host(self, host_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM hosts WHERE id = ?", (host_id,))
+            return cur.rowcount > 0
 
     # ---------- projects ----------
     def list_projects(self) -> list[dict[str, Any]]:
