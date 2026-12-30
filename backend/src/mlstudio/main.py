@@ -18,7 +18,7 @@ import signal
 import subprocess
 import sys
 import traceback
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -129,6 +129,11 @@ class SetupBody(BaseModel):
 class LoginBody(BaseModel):
     username: str
     password: str
+
+
+class ApiTokenCreate(BaseModel):
+    name: str
+    expires_days: int | None = None
 
 
 class ChangePasswordBody(BaseModel):
@@ -715,6 +720,45 @@ def create_app(store: Store | None = None) -> FastAPI:
             ip=client_ip(request.scope),
         )
         return {"ok": True, "current": bool(target.get("is_current"))}
+
+    @app.get("/api/auth/tokens", tags=["auth"], summary="Личные API-токены")
+    def auth_list_tokens(request: Request) -> list[dict[str, Any]]:
+        user = _request_user(request)
+        return store.list_api_tokens(user["id"])
+
+    @app.post("/api/auth/tokens", tags=["auth"], summary="Создать личный API-токен")
+    def auth_create_token(body: ApiTokenCreate, request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        name = (body.name or "").strip()
+        if not name:
+            raise HTTPException(400, "Укажите название токена")
+        if len(name) > 80:
+            raise HTTPException(400, "Название токена слишком длинное (максимум 80 символов)")
+        expires_at = None
+        if body.expires_days is not None:
+            if not 1 <= int(body.expires_days) <= 730:
+                raise HTTPException(400, "Срок действия токена: от 1 до 730 дней или пусто")
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(days=int(body.expires_days))
+            ).isoformat(timespec="seconds")
+        token = "mlst_" + secrets.token_urlsafe(32)
+        record = store.create_api_token(user["id"], name, hash_token(token), expires_at)
+        store.add_audit(
+            user.get("username"), "auth.api_token_created", target=record["id"],
+            detail=f"name={name} expires_at={expires_at or 'never'}", ip=client_ip(request.scope),
+        )
+        return {"token": token, "api_token": record}
+
+    @app.delete("/api/auth/tokens/{token_id}", tags=["auth"], summary="Отозвать личный API-токен")
+    def auth_revoke_token(token_id: str, request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        if not store.revoke_api_token(user["id"], token_id):
+            raise HTTPException(404, "Токен не найден или уже отозван")
+        store.add_audit(
+            user.get("username"), "auth.api_token_revoked", target=token_id,
+            ip=client_ip(request.scope),
+        )
+        return {"ok": True}
 
     @app.post("/api/auth/logout", tags=["auth"], summary="Выйти")
     def auth_logout(request: Request, response: Response) -> dict[str, Any]:

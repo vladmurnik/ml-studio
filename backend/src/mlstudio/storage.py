@@ -162,6 +162,17 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS api_tokens (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    last_used_at TEXT,
+                    revoked_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
                 CREATE TABLE IF NOT EXISTS teams (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -442,6 +453,66 @@ class Store:
     def purge_expired_sessions(self) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_iso(),))
+
+    # ---------- personal API tokens ----------
+    def create_api_token(
+        self, user_id: str, name: str, token_hash: str, expires_at: str | None = None
+    ) -> dict[str, Any]:
+        token_id = "tok_" + uuid.uuid4().hex[:10]
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token_id, user_id, name, token_hash, now_iso(), expires_at),
+            )
+            row = conn.execute(
+                "SELECT id, user_id, name, created_at, expires_at, last_used_at, revoked_at FROM api_tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+        return dict(row)
+
+    def list_api_tokens(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, user_id, name, created_at, expires_at, last_used_at, revoked_at FROM api_tokens "
+                "WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (user_id, max(1, min(int(limit), 200))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def revoke_api_token(self, user_id: str, token_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+                (now_iso(), token_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def use_api_token(self, token_hash: str) -> dict[str, Any] | None:
+        ts = now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT t.id AS token_id, t.expires_at, t.revoked_at, "
+                "u.id, u.username, u.role, u.disabled, u.created_at AS user_created_at, u.last_login_at "
+                "FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if row is None or row["disabled"] or row["revoked_at"]:
+                return None
+            if row["expires_at"] and row["expires_at"] <= ts:
+                return None
+            conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (ts, row["token_id"]))
+        return {
+            "token_id": row["token_id"],
+            "user": {
+                "id": row["id"],
+                "username": row["username"],
+                "role": row["role"],
+                "disabled": bool(row["disabled"]),
+                "created_at": row["user_created_at"],
+                "last_login_at": row["last_login_at"],
+            },
+        }
 
     def add_audit(
         self,

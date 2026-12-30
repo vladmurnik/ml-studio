@@ -12,6 +12,15 @@ type SessionInfo = {
   is_current: boolean;
 };
 
+type ApiTokenInfo = {
+  id: string;
+  name: string;
+  created_at: string;
+  expires_at?: string | null;
+  last_used_at?: string | null;
+  revoked_at?: string | null;
+};
+
 export default function AccountModal({ onClose }: { onClose: () => void }) {
   const { user, logout } = useAuth();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -23,6 +32,12 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
   const [passwordNotice, setPasswordNotice] = useState("");
+  const [tokens, setTokens] = useState<ApiTokenInfo[]>([]);
+  const [tokenName, setTokenName] = useState("");
+  const [tokenDays, setTokenDays] = useState("");
+  const [createdToken, setCreatedToken] = useState("");
+  const [tokenError, setTokenError] = useState("");
+  const [tokenNotice, setTokenNotice] = useState("");
 
   const loadSessions = useCallback(async () => {
     setSessionsError("");
@@ -35,9 +50,66 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     }
   }, []);
 
+  const loadTokens = useCallback(async () => {
+    setTokenError("");
+    try {
+      setTokens(await api<ApiTokenInfo[]>("/api/auth/tokens"));
+    } catch (e) {
+      setTokenError(errorMessage(e));
+    }
+  }, []);
+
   useEffect(() => {
     loadSessions();
-  }, [loadSessions]);
+    loadTokens();
+  }, [loadSessions, loadTokens]);
+
+  const createToken = async () => {
+    setTokenError("");
+    setTokenNotice("");
+    setCreatedToken("");
+    setBusy(true);
+    try {
+      const payload: Record<string, unknown> = { name: tokenName.trim() };
+      if (tokenDays) payload.expires_days = Number(tokenDays);
+      const res = await api<{ token: string; api_token: ApiTokenInfo }>("/api/auth/tokens", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setCreatedToken(res.token);
+      setTokenName("");
+      await loadTokens();
+    } catch (e) {
+      setTokenError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyToken = async () => {
+    if (!createdToken) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("буфер обмена недоступен");
+      await navigator.clipboard.writeText(createdToken);
+      setTokenNotice("Токен скопирован в буфер обмена");
+    } catch (e) {
+      setTokenNotice("Не удалось скопировать: " + errorMessage(e));
+    }
+  };
+
+  const revokeToken = async (token: ApiTokenInfo) => {
+    if (!window.confirm(`Отозвать API-токен «${token.name}»? Скрипты с ним перестанут работать.`)) return;
+    setTokenError("");
+    setBusy(true);
+    try {
+      await api(`/api/auth/tokens/${token.id}`, { method: "DELETE" });
+      await loadTokens();
+    } catch (e) {
+      setTokenError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const revoke = async (session: SessionInfo) => {
     if (session.is_current) {
@@ -143,6 +215,75 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
                 <button className="ghost danger-text small" disabled={busy} onClick={() => revoke(s)}>
                   Завершить
                 </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="account-section">
+          <div className="section-title">API-токены для скриптов</div>
+          <div className="muted small">
+            Токен передаётся как <code>Authorization: Bearer &lt;токен&gt;</code>. Секрет показывается один раз; в базе хранится только хеш.
+          </div>
+          {tokenError && <div className="box error">{tokenError}</div>}
+          {tokenNotice && <div className="box success">{tokenNotice}</div>}
+          {createdToken && (
+            <div className="token-created">
+              <div className="muted small">Новый токен — скопируйте сейчас, повторно он не отображается:</div>
+              <div className="token-created-row">
+                <input readOnly value={createdToken} onFocus={(e) => e.target.select()} aria-label="Новый API-токен" />
+                <button className="primary small" type="button" onClick={copyToken}>Скопировать</button>
+              </div>
+            </div>
+          )}
+          <div className="token-create">
+            <input
+              value={tokenName}
+              maxLength={80}
+              placeholder="Например, CI nightly"
+              onChange={(e) => setTokenName(e.target.value)}
+              aria-label="Название API-токена"
+            />
+            <select value={tokenDays} onChange={(e) => setTokenDays(e.target.value)} aria-label="Срок действия токена">
+              <option value="">Без срока</option>
+              <option value="30">30 дней</option>
+              <option value="90">90 дней</option>
+              <option value="365">365 дней</option>
+            </select>
+            <button
+              className="primary small"
+              type="button"
+              disabled={busy || !tokenName.trim()}
+              onClick={createToken}
+            >
+              Создать токен
+            </button>
+          </div>
+          <div className="session-list">
+            {!tokens.length && <div className="muted small">Токенов пока нет.</div>}
+            {tokens.map((t) => (
+              <div className={`session-row ${t.revoked_at ? "revoked" : ""}`} key={t.id}>
+                <div className="session-info">
+                  <div className="session-title">
+                    <span className="session-ip">{t.name}</span>
+                    {t.revoked_at ? (
+                      <span className="role-badge">отозван</span>
+                    ) : t.expires_at ? (
+                      <span className="muted small">до {formatTime(t.expires_at)}</span>
+                    ) : (
+                      <span className="muted small">без срока</span>
+                    )}
+                  </div>
+                  <div className="muted small">
+                    Создан: {formatTime(t.created_at)} · Последнее использование:{" "}
+                    {t.last_used_at ? formatTime(t.last_used_at) : "не использовался"}
+                  </div>
+                </div>
+                {!t.revoked_at && (
+                  <button className="ghost danger-text small" disabled={busy} onClick={() => revokeToken(t)}>
+                    Отозвать
+                  </button>
+                )}
               </div>
             ))}
           </div>

@@ -291,7 +291,15 @@ class AuthMiddleware:
 
         request = Request(scope)
         token, via = request_token(request)
-        session = self.store.get_session(hash_token(token)) if token else None
+        token_hash = hash_token(token) if token else ""
+        session = self.store.get_session(token_hash) if token_hash else None
+        if not session and token_hash and via == "bearer":
+            api_token = self.store.use_api_token(token_hash)
+            if api_token:
+                state["user"] = api_token["user"]
+                state["api_token"] = api_token
+                await self._run_audited(scope, receive, send)
+                return
         if not session:
             await _send_json(send, 401, "Требуется вход")
             return

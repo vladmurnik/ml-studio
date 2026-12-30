@@ -5068,3 +5068,37 @@ code {
   background: var(--g16);
   color: var(--text);
 }
+
+/* API tokens in account modal */
+.token-created {
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.token-created-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.token-created-row input {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.token-create {
+  display: grid;
+  grid-template-columns: 1fr 150px auto;
+  gap: 6px;
+}
+.session-row.revoked {
+  opacity: 0.62;
+}
+@media (max-width: 620px) {
+  .token-create {
+    grid-template-columns: 1fr;
+  }
+}
