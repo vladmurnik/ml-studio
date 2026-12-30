@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .migrations import relative_to_data_dir, run_migrations
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -33,6 +35,17 @@ def safe_path_component(value: str) -> str:
     ):
         return "h_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
     return encoded
+
+
+def resolve_model_path(value: str | Path, data_dir: str | Path | None = None) -> Path:
+    """Resolve a stored model path against the current data directory."""
+    path = Path(str(value))
+    if path.is_absolute():
+        return path
+    if data_dir is None:
+        root = Path(__file__).resolve().parents[3]
+        data_dir = os.environ.get("MLSTUDIO_DATA_DIR", root / "data")
+    return Path(data_dir) / path
 
 
 class Store:
@@ -58,201 +71,31 @@ class Store:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    def resolve_model_path(self, value: str | Path) -> Path:
+        return resolve_model_path(value, self.data_dir)
+
+    def _store_path(self, value: str | Path) -> str:
+        return relative_to_data_dir(self.data_dir, str(value))
+
+    def _expand_outputs(self, outputs: Any) -> Any:
+        if not isinstance(outputs, dict):
+            return outputs
+        return {
+            key: str(self.resolve_model_path(value)) if isinstance(value, str) and value else value
+            for key, value in outputs.items()
+        }
+
+    def _shrink_outputs(self, outputs: Any) -> Any:
+        if not isinstance(outputs, dict):
+            return outputs
+        return {
+            key: self._store_path(value) if isinstance(value, str) and value else value
+            for key, value in outputs.items()
+        }
+
     def init_db(self) -> None:
         with self.connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS projects (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    graph_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS connections (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    host TEXT,
-                    port INTEGER,
-                    database TEXT,
-                    username TEXT,
-                    password_env TEXT,
-                    options TEXT,
-                    team_id TEXT NOT NULL DEFAULT 'default',
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS runs (
-                    id TEXT PRIMARY KEY,
-                    project_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    target_node_id TEXT,
-                    refresh_sources INTEGER NOT NULL DEFAULT 0,
-                    refresh_checkpoints TEXT NOT NULL DEFAULT '[]',
-                    graph_json TEXT NOT NULL,
-                    code_path TEXT,
-                    error TEXT,
-                    pid INTEGER,
-                    created_at TEXT NOT NULL,
-                    started_at TEXT,
-                    finished_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS run_nodes (
-                    run_id TEXT NOT NULL,
-                    node_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    fingerprint TEXT,
-                    outputs_json TEXT,
-                    metrics_json TEXT,
-                    error TEXT,
-                    duration_ms REAL,
-                    stale INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (run_id, node_id)
-                );
-                CREATE TABLE IF NOT EXISTS run_metrics (
-                    run_id TEXT NOT NULL,
-                    project_id TEXT NOT NULL,
-                    node_id TEXT NOT NULL,
-                    metric TEXT NOT NULL,
-                    value REAL NOT NULL,
-                    PRIMARY KEY (run_id, node_id, metric)
-                );
-                CREATE TABLE IF NOT EXISTS models (
-                    id TEXT PRIMARY KEY,
-                    project_id TEXT,
-                    node_id TEXT,
-                    run_id TEXT,
-                    name TEXT NOT NULL,
-                    model_type TEXT NOT NULL,
-                    task TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    features_json TEXT NOT NULL,
-                    meta_json TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    team_id TEXT NOT NULL DEFAULT 'default',
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS users (
-                    id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'member',
-                    disabled INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    last_login_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token_hash TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    csrf_token TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    last_seen_at TEXT,
-                    ip TEXT,
-                    user_agent TEXT
-                );
-                CREATE TABLE IF NOT EXISTS audit_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    actor TEXT,
-                    action TEXT NOT NULL,
-                    target TEXT,
-                    detail TEXT,
-                    ip TEXT,
-                    project_id TEXT,
-                    created_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-                CREATE TABLE IF NOT EXISTS api_tokens (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    token_hash TEXT NOT NULL UNIQUE,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT,
-                    last_used_at TEXT,
-                    revoked_at TEXT
-                );
-                CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
-                CREATE TABLE IF NOT EXISTS teams (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS team_members (
-                    team_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (team_id, user_id)
-                );
-                CREATE TABLE IF NOT EXISTS project_locks (
-                    project_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    acquired_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS project_comments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_id TEXT NOT NULL,
-                    user_id TEXT,
-                    author TEXT NOT NULL,
-                    text TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_comments_project ON project_comments(project_id, id);
-                CREATE TABLE IF NOT EXISTS hosts (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    host TEXT NOT NULL,
-                    port INTEGER NOT NULL DEFAULT 22,
-                    username TEXT NOT NULL,
-                    identity_file TEXT,
-                    remote_dir TEXT NOT NULL,
-                    description TEXT NOT NULL DEFAULT '',
-                    team_id TEXT NOT NULL DEFAULT 'default',
-                    created_by TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(connections)").fetchall()}
-            if "options" not in cols:
-                conn.execute("ALTER TABLE connections ADD COLUMN options TEXT")
-            if "team_id" not in cols:
-                conn.execute("ALTER TABLE connections ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
-            model_cols = {row["name"] for row in conn.execute("PRAGMA table_info(models)").fetchall()}
-            if "team_id" not in model_cols:
-                conn.execute("ALTER TABLE models ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
-                conn.execute(
-                    "UPDATE models SET team_id = COALESCE((SELECT p.team_id FROM projects p WHERE p.id = models.project_id), 'default')"
-                )
-            proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
-            for name, ddl in (
-                ("team_id", "TEXT NOT NULL DEFAULT 'default'"),
-                ("owner_id", "TEXT"),
-                ("version", "INTEGER NOT NULL DEFAULT 1"),
-            ):
-                if name not in proj_cols:
-                    conn.execute(f"ALTER TABLE projects ADD COLUMN {name} {ddl}")
-            host_cols = {r["name"] for r in conn.execute("PRAGMA table_info(hosts)").fetchall()}
-            if "team_id" not in host_cols:
-                conn.execute("ALTER TABLE hosts ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
-            session_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
-            if "ip" not in session_cols:
-                conn.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
-            if "user_agent" not in session_cols:
-                conn.execute("ALTER TABLE sessions ADD COLUMN user_agent TEXT")
-            audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_events)").fetchall()}
-            if "project_id" not in audit_cols:
-                conn.execute("ALTER TABLE audit_events ADD COLUMN project_id TEXT")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_events(project_id, id DESC)")
-            conn.execute(
-                "UPDATE audit_events SET project_id = target "
-                "WHERE project_id IS NULL AND target IS NOT NULL AND action LIKE 'project.%'"
-            )
+            run_migrations(conn, self.data_dir)
             ts = now_iso()
             conn.execute(
                 "INSERT OR IGNORE INTO teams (id, name, created_at) VALUES ('default', 'Общая команда', ?)",
@@ -1154,6 +997,8 @@ class Store:
     def update_run(self, run_id: str, **fields: Any) -> None:
         if not fields:
             return
+        if fields.get("code_path"):
+            fields["code_path"] = self._store_path(fields["code_path"])
         cols = ", ".join(f"{k} = ?" for k in fields)
         values = list(fields.values()) + [run_id]
         with self.connect() as conn:
@@ -1205,7 +1050,7 @@ class Store:
 
     def update_run_node(self, run_id: str, node_id: str, **fields: Any) -> None:
         if "outputs" in fields:
-            fields["outputs_json"] = json.dumps(fields.pop("outputs"), ensure_ascii=False)
+            fields["outputs_json"] = json.dumps(self._shrink_outputs(fields.pop("outputs")), ensure_ascii=False)
         if "metrics" in fields:
             fields["metrics_json"] = json.dumps(fields.pop("metrics"), ensure_ascii=False)
         if not fields:
@@ -1235,10 +1080,12 @@ class Store:
         data["refresh_sources"] = bool(data["refresh_sources"])
         data["refresh_checkpoints"] = json.loads(data.pop("refresh_checkpoints") or "[]")
         data.pop("graph_json", None)
+        if data.get("code_path"):
+            data["code_path"] = str(self.resolve_model_path(data["code_path"]))
         node_map = {}
         for n in nodes:
             nd = dict(n)
-            nd["outputs"] = json.loads(nd.pop("outputs_json") or "null")
+            nd["outputs"] = self._expand_outputs(json.loads(nd.pop("outputs_json") or "null"))
             nd["metrics"] = json.loads(nd.pop("metrics_json") or "null")
             nd["stale"] = bool(nd["stale"])
             node_map[nd["node_id"]] = nd
@@ -1328,7 +1175,7 @@ class Store:
                     data["target"],
                     json.dumps(data.get("features", [])),
                     json.dumps(data.get("meta", {})),
-                    data["path"],
+                    self._store_path(data["path"]),
                     team_id or "default",
                     now_iso(),
                 ),
@@ -1339,6 +1186,8 @@ class Store:
         data = dict(row)
         data["features"] = json.loads(data.pop("features_json") or "[]")
         data["meta"] = json.loads(data.pop("meta_json") or "{}")
+        if data.get("path"):
+            data["path"] = str(self.resolve_model_path(data["path"]))
         return data
 
     def get_model(self, model_id: str) -> dict[str, Any] | None:
