@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { api, AuthStatus, AuthUser, errorMessage, setCsrfToken } from "./api";
+import { ThemeSwitcher } from "./theme";
 
 type AuthContextValue = {
   user: AuthUser | null;
@@ -177,6 +178,9 @@ export default function AuthGate({ children }: { children: ReactNode }) {
         <button type="submit" className="primary auth-submit" disabled={busy}>
           {busy ? "Проверка…" : isSetup ? "Создать администратора" : "Войти"}
         </button>
+        <div className="auth-theme-row">
+          <ThemeSwitcher />
+        </div>
         <div className="auth-footnote">
           Сессия хранится в HttpOnly-cookie. Пароли и токены не покидают сервер в открытом виде.
         </div>

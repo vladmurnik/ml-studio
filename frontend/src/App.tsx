@@ -40,6 +40,7 @@ import {
 import { useAuth } from "./AuthGate";
 import TeamsModal from "./TeamsModal";
 import HostsModal from "./HostsModal";
+import { ThemeSwitcher } from "./theme";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -812,6 +813,7 @@ function ProjectsPage({
             <button className="ghost small" onClick={onOpenHosts}>
               Машины
             </button>
+            <ThemeSwitcher />
             <UserChip />
           </div>
         </header>
@@ -1834,6 +1836,7 @@ function ProjectEditor({
           <button onClick={onOpenHosts}>
             Машины
           </button>
+          <ThemeSwitcher compact />
           <UserChip compact />
         </div>
       </header>
