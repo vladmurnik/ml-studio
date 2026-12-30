@@ -43,6 +43,7 @@ import HostsModal from "./HostsModal";
 import { ThemeSwitcher } from "./theme";
 import CommentsModal from "./CommentsModal";
 import AccountModal from "./AccountModal";
+import ActivityModal from "./ActivityModal";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -752,8 +753,9 @@ function ProjectsPage({
         setErr("Некорректный JSON: " + errorMessage(e));
         return;
       }
+      const importParams = teamId ? `?team_id=${encodeURIComponent(teamId)}` : "";
       const res = await api<{ project: Project; validation: Validation; connections_added: number }>(
-        "/api/projects/import",
+        `/api/projects/import${importParams}`,
         {
           method: "POST",
           body: JSON.stringify(payload),
@@ -1082,6 +1084,7 @@ function ProjectEditor({
   const myRole = project?.my_role || "owner";
   const [editorBlocked, setEditorBlocked] = useState("");
   const [commentsOpen, setCommentsOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
   const readOnly = myRole === "viewer" || Boolean(editorBlocked);
   const readOnlyReason = myRole === "viewer" ? "Ваша роль — наблюдатель: изменения и запуск недоступны." : editorBlocked;
 
@@ -1844,6 +1847,9 @@ function ProjectEditor({
             <Icon name="message" size={14} />
             Обсуждение
           </button>
+          <button onClick={() => setActivityOpen(true)} disabled={!project}>
+            Активность
+          </button>
           <button onClick={openExport}>
             <Icon name="code" size={14} />
             Экспорт Python
@@ -1903,6 +1909,14 @@ function ProjectEditor({
           currentUserId={currentUser?.id}
           canModerate={myRole === "owner"}
           onClose={() => setCommentsOpen(false)}
+        />
+      )}
+
+      {activityOpen && project && (
+        <ActivityModal
+          projectId={projectId}
+          projectName={project.name}
+          onClose={() => setActivityOpen(false)}
         />
       )}
 

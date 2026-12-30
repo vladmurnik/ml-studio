@@ -158,6 +158,7 @@ class Store:
                     target TEXT,
                     detail TEXT,
                     ip TEXT,
+                    project_id TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
@@ -244,6 +245,14 @@ class Store:
                 conn.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
             if "user_agent" not in session_cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN user_agent TEXT")
+            audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_events)").fetchall()}
+            if "project_id" not in audit_cols:
+                conn.execute("ALTER TABLE audit_events ADD COLUMN project_id TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_project ON audit_events(project_id, id DESC)")
+            conn.execute(
+                "UPDATE audit_events SET project_id = target "
+                "WHERE project_id IS NULL AND target IS NOT NULL AND action LIKE 'project.%'"
+            )
             ts = now_iso()
             conn.execute(
                 "INSERT OR IGNORE INTO teams (id, name, created_at) VALUES ('default', 'Общая команда', ?)",
@@ -521,12 +530,32 @@ class Store:
         target: str | None = None,
         detail: str | None = None,
         ip: str | None = None,
+        project_id: str | None = None,
     ) -> None:
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO audit_events (actor, action, target, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (actor, action, target, detail, ip, now_iso()),
+                "INSERT INTO audit_events (actor, action, target, detail, ip, project_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (actor, action, target, detail, ip, project_id, now_iso()),
             )
+
+    def list_project_audit(
+        self, project_id: str, limit: int = 100, action: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses = ["project_id = ?"]
+        params: list[Any] = [project_id]
+        if action and action.strip():
+            clauses.append("action LIKE ? ESCAPE '\\'")
+            escaped = action.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(escaped + "%")
+        params.append(max(1, min(int(limit), 200)))
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, actor, action, target, detail, project_id, created_at "
+                f"FROM audit_events WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_audit(
         self,

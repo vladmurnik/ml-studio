@@ -450,14 +450,18 @@ def create_app(store: Store | None = None) -> FastAPI:
         action: str,
         target: str | None = None,
         detail: str | None = None,
+        project_id: str | None = None,
     ) -> None:
         user = getattr(request.state, "user", None) or {}
+        if project_id is None and action.startswith("project."):
+            project_id = target
         store.add_audit(
             user.get("username"),
             action,
             target=target,
             detail=detail,
             ip=client_ip(request.scope),
+            project_id=project_id,
         )
 
 
@@ -1069,6 +1073,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         store.add_audit(
             user.get("username"), "project.comment_added", target=project_id,
             detail=f"comment={comment['id']}", ip=client_ip(request.scope),
+            project_id=project_id,
         )
         return comment
 
@@ -1086,8 +1091,20 @@ def create_app(store: Store | None = None) -> FastAPI:
         store.add_audit(
             user.get("username"), "project.comment_deleted", target=project_id,
             detail=f"comment={comment_id}", ip=client_ip(request.scope),
+            project_id=project_id,
         )
         return {"ok": True}
+
+    @app.get("/api/projects/{project_id}/activity", tags=["projects"], summary="Активность проекта")
+    def project_activity(
+        project_id: str,
+        request: Request,
+        limit: int = Query(100, ge=1, le=200),
+        action: str | None = None,
+    ) -> list[dict[str, Any]]:
+        project = project_or_404(project_id)
+        _project_role(request, project)
+        return store.list_project_audit(project_id, limit=limit, action=action)
 
     # ---------- remote hosts ----------
     def _known_hosts() -> Path:
@@ -1284,7 +1301,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         store.add_audit(
             actor.get("username"), "host.remote_run", target=host_id,
             detail=f"project={body.project_id} script={filename} exit={result['exit_code']}",
-            ip=client_ip(request.scope),
+            ip=client_ip(request.scope), project_id=body.project_id,
         )
         return {"host_id": host_id, "project_id": body.project_id, "script": filename, **result}
 
@@ -1812,6 +1829,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         _audit_event(
             request, "run.started", run_id,
             f"project={project_id} target={body.target_node_id or 'all'} refresh_sources={bool(body.refresh_sources)} refresh_checkpoints={bool(body.refresh_checkpoints)}",
+            project_id=project_id,
         )
         run_dir = store.run_dir(run_id)
         log_path = run_dir / "worker.log"
@@ -1862,7 +1880,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                 except Exception:
                     pass
         store.update_run(run_id, status="cancelled", finished_at=now_iso(), error="Остановлено пользователем")
-        _audit_event(request, "run.cancelled", run_id, f"project={run['project_id']}")
+        _audit_event(request, "run.cancelled", run_id, f"project={run['project_id']}", project_id=run["project_id"])
         for nid, node in run["nodes"].items():
             if node["status"] in ("pending", "running"):
                 store.update_run_node(run_id, nid, status="cancelled")
@@ -1908,7 +1926,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(409, str(exc)) from exc
         if not deleted:
             raise HTTPException(404, "Запуск не найден")
-        _audit_event(request, "run.deleted", run_id, f"project={run['project_id']}")
+        _audit_event(request, "run.deleted", run_id, f"project={run['project_id']}", project_id=run["project_id"])
         return {"ok": True}
 
     @app.get("/api/projects/{project_id}/runs", tags=["runs"], summary="История запусков")

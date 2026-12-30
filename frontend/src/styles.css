@@ -5102,3 +5102,62 @@ code {
     grid-template-columns: 1fr;
   }
 }
+
+/* Project activity modal */
+.activity-modal {
+  width: min(680px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.activity-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.activity-toolbar select {
+  max-width: 220px;
+}
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow: auto;
+  max-height: 52vh;
+  padding-right: 4px;
+}
+.activity-row {
+  display: flex;
+  gap: 10px;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.activity-row:last-child {
+  border-bottom: none;
+}
+.activity-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.activity-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.activity-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.activity-title {
+  font-size: 13px;
+  font-weight: 600;
+}
