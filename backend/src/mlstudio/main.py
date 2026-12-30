@@ -639,7 +639,10 @@ def create_app(store: Store | None = None) -> FastAPI:
         user = store.create_user(username, hash_password(body.password), role="admin")
         remove_bootstrap_token(store)
         login_limiter.reset(key)
-        token, csrf, _ = create_session(store, user["id"])
+        token, csrf, _ = create_session(
+            store, user["id"], ip=client_ip(request.scope),
+            user_agent=request.headers.get("user-agent", ""),
+        )
         set_session_cookie(response, token, request)
         store.add_audit(username, "auth.setup", target=user["id"], ip=client_ip(request.scope))
         return {"user": user, "csrf_token": csrf}
@@ -664,7 +667,10 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(401, "Неверный логин или пароль")
         login_limiter.reset(key)
         store.touch_last_login(user["id"])
-        token, csrf, _ = create_session(store, user["id"])
+        token, csrf, _ = create_session(
+            store, user["id"], ip=client_ip(request.scope),
+            user_agent=request.headers.get("user-agent", ""),
+        )
         set_session_cookie(response, token, request)
         store.add_audit(user["username"], "auth.login", target=user["id"], ip=ip)
         return {"user": store.get_user(user["id"]), "csrf_token": csrf}
@@ -674,6 +680,41 @@ def create_app(store: Store | None = None) -> FastAPI:
         user = _request_user(request)
         session = getattr(request.state, "session", None) or {}
         return {"user": user, "csrf_token": session.get("csrf_token", "")}
+
+    @app.get("/api/auth/sessions", tags=["auth"], summary="Активные сеансы текущего пользователя")
+    def auth_sessions(request: Request) -> list[dict[str, Any]]:
+        user = _request_user(request)
+        session = getattr(request.state, "session", None) or {}
+        return store.list_user_sessions(user["id"], session.get("token_hash"))
+
+    @app.post("/api/auth/sessions/revoke-others", tags=["auth"], summary="Завершить все другие сеансы")
+    def auth_revoke_other_sessions(request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        session = getattr(request.state, "session", None) or {}
+        revoked = store.revoke_other_user_sessions(user["id"], session.get("token_hash"))
+        store.add_audit(
+            user.get("username"), "auth.sessions_revoked", target=user["id"],
+            detail=f"count={revoked}", ip=client_ip(request.scope),
+        )
+        return {"ok": True, "revoked": revoked}
+
+    @app.delete("/api/auth/sessions/{session_id}", tags=["auth"], summary="Завершить сеанс")
+    def auth_revoke_session(session_id: str, request: Request, response: Response) -> dict[str, Any]:
+        user = _request_user(request)
+        session = getattr(request.state, "session", None) or {}
+        listed = store.list_user_sessions(user["id"], session.get("token_hash"))
+        target = next((item for item in listed if item["id"] == session_id), None)
+        if not target:
+            raise HTTPException(404, "Сеанс не найден")
+        store.revoke_user_session(user["id"], session_id)
+        if target.get("is_current"):
+            clear_session_cookie(response)
+        store.add_audit(
+            user.get("username"), "auth.session_revoked", target=session_id,
+            detail="current" if target.get("is_current") else "other",
+            ip=client_ip(request.scope),
+        )
+        return {"ok": True, "current": bool(target.get("is_current"))}
 
     @app.post("/api/auth/logout", tags=["auth"], summary="Выйти")
     def auth_logout(request: Request, response: Response) -> dict[str, Any]:
@@ -699,7 +740,10 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         store.update_user(user["id"], password_hash=hash_password(body.new_password))
         store.delete_user_sessions(user["id"])
-        token, csrf, _ = create_session(store, user["id"])
+        token, csrf, _ = create_session(
+            store, user["id"], ip=client_ip(request.scope),
+            user_agent=request.headers.get("user-agent", ""),
+        )
         set_session_cookie(response, token, request)
         store.add_audit(user["username"], "auth.password_changed", target=user["id"], ip=client_ip(request.scope))
         return {"ok": True, "csrf_token": csrf}

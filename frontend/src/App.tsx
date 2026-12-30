@@ -42,6 +42,7 @@ import TeamsModal from "./TeamsModal";
 import HostsModal from "./HostsModal";
 import { ThemeSwitcher } from "./theme";
 import CommentsModal from "./CommentsModal";
+import AccountModal from "./AccountModal";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
@@ -541,16 +542,21 @@ function schemaSummary(schema: Schema | undefined) {
 
 function UserChip({ compact = false }: { compact?: boolean }) {
   const { user, authRequired, logout } = useAuth();
+  const [accountOpen, setAccountOpen] = useState(false);
   if (!user || !authRequired) {
     return <span className="local-status"><span className="status-dot" />Открытый режим</span>;
   }
   return (
-    <span className={`user-chip ${compact ? "compact" : ""}`}>
-      <span className="user-avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span>
-      <span className="user-name" title={user.username}>{user.username}</span>
-      {user.role === "admin" && <span className="role-badge">admin</span>}
-      <button type="button" className="ghost small" onClick={() => logout()}>Выйти</button>
-    </span>
+    <>
+      <span className={`user-chip ${compact ? "compact" : ""}`}>
+        <span className="user-avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span>
+        <span className="user-name" title={user.username}>{user.username}</span>
+        {user.role === "admin" && <span className="role-badge">admin</span>}
+        <button type="button" className="ghost small" onClick={() => setAccountOpen(true)}>Аккаунт</button>
+        <button type="button" className="ghost small" onClick={() => logout()}>Выйти</button>
+      </span>
+      {accountOpen && <AccountModal onClose={() => setAccountOpen(false)} />}
+    </>
   );
 }
 

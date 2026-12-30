@@ -5000,3 +5000,71 @@ code {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* Account modal */
+.account-modal {
+  width: min(620px, 94vw);
+  max-height: 88vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.account-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border-soft);
+  padding-top: 12px;
+}
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow: auto;
+}
+.session-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.session-row.current {
+  border-color: var(--accent);
+}
+.session-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.session-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-ip {
+  font-weight: 600;
+  font-size: 13px;
+}
+.session-agent {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+.password-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.box.success {
+  border: 1px solid var(--accent);
+  background: var(--g16);
+  color: var(--text);
+}

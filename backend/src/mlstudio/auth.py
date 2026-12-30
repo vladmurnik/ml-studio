@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -109,12 +110,15 @@ def session_hours() -> float:
     return min(max(value, 0.1), 720.0)
 
 
-def create_session(store: Store, user_id: str) -> tuple[str, str, str]:
+def create_session(
+    store: Store, user_id: str, ip: str | None = None, user_agent: str | None = None
+) -> tuple[str, str, str]:
     token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(24)
     expires = (datetime.now(timezone.utc) + timedelta(hours=session_hours())).isoformat(timespec="seconds")
     store.purge_expired_sessions()
-    store.add_session(hash_token(token), user_id, csrf, expires)
+    ua = (user_agent or "")[:300] or None
+    store.add_session(hash_token(token), user_id, csrf, expires, ip=ip or None, user_agent=ua)
     return token, csrf, expires
 
 
@@ -214,6 +218,22 @@ class LoginLimiter:
 
 
 def client_ip(scope: dict[str, Any]) -> str:
+    """Client IP; trusts proxy headers only when MLSTUDIO_TRUST_PROXY is enabled."""
+    trust = os.environ.get("MLSTUDIO_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
+    if trust:
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        candidates: list[str] = []
+        raw_xff = headers.get(b"x-forwarded-for")
+        if raw_xff:
+            candidates.extend(part.strip() for part in raw_xff.decode("latin-1").split(","))
+        raw_real = headers.get(b"x-real-ip")
+        if raw_real:
+            candidates.append(raw_real.decode("latin-1").strip())
+        for candidate in candidates:
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
     client = scope.get("client") or ()
     return str(client[0]) if client else ""
 

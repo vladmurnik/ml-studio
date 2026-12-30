@@ -147,7 +147,9 @@ class Store:
                     csrf_token TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
-                    last_seen_at TEXT
+                    last_seen_at TEXT,
+                    ip TEXT,
+                    user_agent TEXT
                 );
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -226,6 +228,11 @@ class Store:
             host_cols = {r["name"] for r in conn.execute("PRAGMA table_info(hosts)").fetchall()}
             if "team_id" not in host_cols:
                 conn.execute("ALTER TABLE hosts ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
+            session_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "ip" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
+            if "user_agent" not in session_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN user_agent TEXT")
             ts = now_iso()
             conn.execute(
                 "INSERT OR IGNORE INTO teams (id, name, created_at) VALUES ('default', 'Общая команда', ?)",
@@ -336,14 +343,64 @@ class Store:
         with self.connect() as conn:
             conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now_iso(), user_id))
 
-    def add_session(self, token_hash: str, user_id: str, csrf_token: str, expires_at: str) -> None:
+    def add_session(
+        self,
+        token_hash: str,
+        user_id: str,
+        csrf_token: str,
+        expires_at: str,
+        ip: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
         ts = now_iso()
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_seen_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (token_hash, user_id, csrf_token, ts, expires_at, ts),
+                "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, ip, user_agent) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (token_hash, user_id, csrf_token, ts, expires_at, ts, ip, user_agent),
             )
+
+    @staticmethod
+    def _session_public_id(token_hash: str) -> str:
+        return hashlib.sha256(("mlstudio-session:" + token_hash).encode("utf-8")).hexdigest()[:24]
+
+    def list_user_sessions(self, user_id: str, current_token_hash: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT token_hash, created_at, expires_at, last_seen_at, ip, user_agent FROM sessions "
+                "WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC, rowid DESC",
+                (user_id, now_iso()),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            token_hash = item.pop("token_hash")
+            item["id"] = self._session_public_id(token_hash)
+            item["is_current"] = bool(current_token_hash and token_hash == current_token_hash)
+            item["user_agent"] = (item.get("user_agent") or "")[:300]
+            result.append(item)
+        return result
+
+    def revoke_user_session(self, user_id: str, public_id: str) -> str | None:
+        """Delete a session owned by user_id. Returns 'current', 'other' or None."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT token_hash FROM sessions WHERE user_id = ?", (user_id,)).fetchall()
+            for row in rows:
+                if self._session_public_id(row["token_hash"]) == public_id:
+                    conn.execute("DELETE FROM sessions WHERE token_hash = ?", (row["token_hash"],))
+                    return "other"
+        return None
+
+    def revoke_other_user_sessions(self, user_id: str, keep_token_hash: str | None) -> int:
+        with self.connect() as conn:
+            if keep_token_hash:
+                cur = conn.execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                    (user_id, keep_token_hash),
+                )
+            else:
+                cur = conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            return int(cur.rowcount or 0)
 
     def get_session(self, token_hash: str) -> dict[str, Any] | None:
         ts = now_iso()
