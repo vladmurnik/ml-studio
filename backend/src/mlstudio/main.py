@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import io
 import json
 import threading
@@ -116,6 +117,7 @@ class ConnectionCreate(BaseModel):
     username: str | None = None
     password_env: str | None = None
     options: Any = None
+    team_id: str | None = None
 
 
 class SetupBody(BaseModel):
@@ -481,6 +483,33 @@ def create_app(store: Store | None = None) -> FastAPI:
         return user
 
 
+    def _accessible_team_ids(request: Request) -> set[str] | None:
+        user = _request_user(request)
+        if _is_admin(user):
+            return None
+        return set(store.user_team_roles(user["id"]).keys())
+
+
+    def _connection_for_user(
+        request: Request, connection_id: str, allowed: tuple[str, ...] = ("owner", "editor", "viewer")
+    ) -> dict[str, Any]:
+        conn = store.get_connection(connection_id)
+        if not conn:
+            raise HTTPException(404, "Подключение не найдено")
+        _team_role(request, conn.get("team_id") or "default", allowed)
+        return conn
+
+
+    def _model_for_user(
+        request: Request, model_id: str, allowed: tuple[str, ...] = ("owner", "editor", "viewer")
+    ) -> dict[str, Any]:
+        record = store.get_model(model_id)
+        if not record:
+            raise HTTPException(404, "Модель не найдена")
+        _team_role(request, record.get("team_id") or "default", allowed)
+        return record
+
+
     def _project_view(project: dict[str, Any], request: Request) -> dict[str, Any]:
         data = dict(project)
         data["my_role"] = _project_role(request, project)
@@ -548,7 +577,7 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     def validate_project(project: dict[str, Any]) -> dict[str, Any]:
         graph = Graph.model_validate(project["graph"])
-        return validate_graph(graph, store)
+        return validate_graph(graph, store, team_id=project.get("team_id") or "default")
 
     def model_eval_metrics(record: dict[str, Any]) -> dict[str, Any]:
         run_id = record.get("run_id")
@@ -757,9 +786,43 @@ def create_app(store: Store | None = None) -> FastAPI:
         return updated or target
 
     @app.get("/api/audit", tags=["users"], summary="Журнал аудита")
-    def audit_log(request: Request, limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
+    def audit_log(
+        request: Request,
+        limit: int = Query(100, ge=1, le=500),
+        actor: str | None = None,
+        action: str | None = None,
+        q: str | None = None,
+    ) -> list[dict[str, Any]]:
         _require_admin(request)
-        return store.list_audit(limit)
+        return store.list_audit(limit, actor=actor, action=action, query=q)
+
+    @app.get("/api/audit/export.csv", tags=["users"], summary="Экспорт журнала аудита в CSV")
+    def audit_export(
+        request: Request,
+        actor: str | None = None,
+        action: str | None = None,
+        q: str | None = None,
+    ) -> Response:
+        _require_admin(request)
+        rows = store.list_audit(5000, actor=actor, action=action, query=q)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["created_at", "actor", "action", "target", "detail", "ip"])
+        for row in reversed(rows):
+            writer.writerow([
+                row.get("created_at") or "",
+                row.get("actor") or "",
+                row.get("action") or "",
+                row.get("target") or "",
+                row.get("detail") or "",
+                row.get("ip") or "",
+            ])
+        data = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return Response(
+            content=data,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="mlstudio_audit.csv"'},
+        )
 
     @app.get("/api/blocks", tags=["system"], summary="Справочник блоков")
     def blocks() -> list[dict[str, Any]]:
@@ -1092,7 +1155,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         if not 30 <= body.timeout_seconds <= 900:
             raise HTTPException(400, "Таймаут должен быть от 30 до 900 секунд")
         graph = Graph.model_validate(project["graph"])
-        validation = validate_graph(graph, store)
+        validation = validate_graph(graph, store, team_id=project.get("team_id") or "default")
         if not validation["ok"]:
             raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
         code = compile_graph(graph, validation, store)["code"]
@@ -1223,68 +1286,104 @@ def create_app(store: Store | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/projects/import", tags=["projects"], summary="Импортировать JSON-экспорт проекта")
-    def import_project(request: Request, body: Any = Body(...)) -> dict[str, Any]:
+    def import_project(
+        request: Request,
+        body: Any = Body(...),
+        team_id: str | None = Query(None),
+    ) -> dict[str, Any]:
         user = _request_user(request)
         if _is_admin(user):
-            target_team = "default"
+            target_team = team_id or "default"
+        elif team_id:
+            target_team = team_id
         else:
             roles = store.user_team_roles(user["id"])
             target_team = next((tid for tid, role in roles.items() if role in ("owner", "editor")), None)
             if target_team is None:
                 raise HTTPException(403, "Нужны права редактора хотя бы в одной команде")
+        if not store.get_team(target_team):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, target_team, ("owner", "editor"))
         try:
-            result = import_project_document(store, body)
+            result = import_project_document(store, body, team_id=target_team, owner_id=user["id"])
         except ProjectImportError as exc:
             raise HTTPException(400, str(exc)) from exc
         project = result.get("project") or {}
         if project.get("id"):
-            store.set_project_team_owner(project["id"], target_team, user["id"])
             result["project"] = _project_view(project_or_404(project["id"]), request)
         return result
 
     # ---------- connections ----------
     @app.get("/api/connections", tags=["connections"], summary="Список подключений")
-    def list_connections() -> list[dict[str, Any]]:
+    def list_connections(request: Request) -> list[dict[str, Any]]:
+        scope = _accessible_team_ids(request)
+        roles = store.user_team_roles(_request_user(request)["id"])
         items = []
-        for conn in store.list_connections():
+        for conn in store.list_connections(scope):
             safe = dict(conn)
             safe["options"] = safe_connection_options_json(conn.get("options"))
             safe["password_env"] = safe_password_env(conn.get("password_env"))
+            team_id = conn.get("team_id") or "default"
+            safe["my_role"] = "owner" if scope is None else roles.get(team_id, "viewer")
             items.append(safe)
         return items
 
     @app.post("/api/connections", tags=["connections"], summary="Добавить подключение")
     def add_connection(body: ConnectionCreate, request: Request) -> dict[str, Any]:
         _require_contributor(request)
-        return store.add_connection(_validated_connection(body))
+        user = _request_user(request)
+        team_id = body.team_id or "default"
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner", "editor"))
+        created = store.add_connection(_validated_connection(body), team_id=team_id)
+        store.add_audit(
+            user.get("username"), "connection.created", target=created["id"],
+            detail=f"{created['name']} team={team_id}", ip=client_ip(request.scope),
+        )
+        return created
 
     @app.post("/api/connections/{connection_id}/test", tags=["connections"], summary="Проверить подключение")
-    def test_connection(connection_id: str) -> dict[str, Any]:
-        conn = store.get_connection(connection_id)
-        if not conn:
-            raise HTTPException(404, "Подключение не найдено")
+    def test_connection(connection_id: str, request: Request) -> dict[str, Any]:
+        conn = _connection_for_user(request, connection_id, ("owner", "editor"))
         return _test_connection_profile(conn)
 
     @app.put("/api/connections/{connection_id}", tags=["connections"], summary="Обновить подключение")
     def update_connection(connection_id: str, body: ConnectionCreate, request: Request) -> dict[str, Any]:
         _require_contributor(request)
-        if not store.get_connection(connection_id):
-            raise HTTPException(404, "Подключение не найдено")
-        updated = store.update_connection(connection_id, _validated_connection(body))
+        conn = _connection_for_user(request, connection_id, ("owner", "editor"))
+        old_team = conn.get("team_id") or "default"
+        team_id = body.team_id or old_team
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        if team_id != old_team:
+            _team_role(request, team_id, ("owner", "editor"))
+        updated = store.update_connection(connection_id, _validated_connection(body), team_id=team_id)
         if not updated:
             raise HTTPException(404, "Подключение не найдено")
+        user = _request_user(request)
+        store.add_audit(
+            user.get("username"), "connection.updated", target=connection_id,
+            detail=f"{updated['name']} team={team_id}", ip=client_ip(request.scope),
+        )
         return updated
 
     @app.delete("/api/connections/{connection_id}", tags=["connections"], summary="Удалить подключение")
     def delete_connection(connection_id: str, request: Request) -> dict[str, Any]:
         _require_contributor(request)
+        _connection_for_user(request, connection_id, ("owner", "editor"))
         store.delete_connection(connection_id)
+        store.add_audit(
+            _request_user(request).get("username"), "connection.deleted", target=connection_id,
+            ip=client_ip(request.scope),
+        )
         return {"ok": True}
 
     # ---------- models ----------
     @app.get("/api/models", tags=["models"], summary="Список сохранённых моделей")
-    def list_models(project_id: str | None = None) -> list[dict[str, Any]]:
-        models = store.list_models(project_id)
+    def list_models(request: Request, project_id: str | None = None) -> list[dict[str, Any]]:
+        scope = _accessible_team_ids(request)
+        models = store.list_models(project_id, team_ids=scope)
         return [
             {
                 "id": m["id"],
@@ -1299,15 +1398,18 @@ def create_app(store: Store | None = None) -> FastAPI:
                 "description": (m.get("meta") or {}).get("description", ""),
                 "tags": (m.get("meta") or {}).get("tags", []),
                 "parent_model_id": (m.get("meta") or {}).get("parent_model_id"),
+                "team_id": m.get("team_id") or "default",
+                "team_name": m.get("team_name"),
                 "created_at": m["created_at"],
             }
             for m in models
         ]
 
     @app.get("/api/models/export/json", tags=["models"], summary="Экспорт метаданных библиотеки моделей")
-    def export_models_json() -> JSONResponse:
+    def export_models_json(request: Request) -> JSONResponse:
+        scope = _accessible_team_ids(request)
         items = []
-        for record in store.list_models():
+        for record in store.list_models(team_ids=scope):
             meta = record.get("meta") or {}
             items.append(
                 {
@@ -1320,6 +1422,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                     "task": record["task"],
                     "target": record["target"],
                     "features": record["features"],
+                    "team_id": record.get("team_id") or "default",
                     "created_at": record["created_at"],
                     "operation": meta.get("operation"),
                     "version": int(meta.get("version") or 1),
@@ -1337,10 +1440,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         return JSONResponse({"version": 1, "models": items})
 
     @app.get("/api/models/{model_id}/download", tags=["models"], summary="Скачать артефакт модели")
-    def download_model(model_id: str) -> FileResponse:
-        record = store.get_model(model_id)
-        if not record:
-            raise HTTPException(404, "Модель не найдена")
+    def download_model(model_id: str, request: Request) -> FileResponse:
+        record = _model_for_user(request, model_id)
         path = Path(str(record.get("path") or ""))
         if not path.is_file():
             raise HTTPException(404, "Файл модели не найден")
@@ -1352,15 +1453,15 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
 
     @app.get("/api/models/{model_id}", tags=["models"], summary="Модель, метаданные и важность признаков")
-    def get_model(model_id: str) -> dict[str, Any]:
-        record = store.get_model(model_id)
-        if not record:
-            raise HTTPException(404, "Модель не найдена")
+    def get_model(model_id: str, request: Request) -> dict[str, Any]:
+        record = _model_for_user(request, model_id)
         meta = record.get("meta") or {}
         result = {
             "id": record["id"],
             "name": record["name"],
             "project_id": record["project_id"],
+            "team_id": record.get("team_id") or "default",
+            "team_name": record.get("team_name"),
             "node_id": record["node_id"],
             "run_id": record["run_id"],
             "model_type": record["model_type"],
@@ -1396,6 +1497,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.post("/api/models/{model_id}/duplicate", tags=["models"], summary="Дублировать модель")
     def duplicate_model(model_id: str, request: Request) -> dict[str, Any]:
         _require_contributor(request)
+        _model_for_user(request, model_id, ("owner", "editor"))
         try:
             created = store.duplicate_model(model_id)
         except FileNotFoundError as exc:
@@ -1407,8 +1509,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание и теги")
     def update_model(model_id: str, body: ModelUpdate, request: Request) -> dict[str, Any]:
         _require_contributor(request)
-        if not store.get_model(model_id):
-            raise HTTPException(404, "Модель не найдена")
+        _model_for_user(request, model_id, ("owner", "editor"))
         fields = body.model_fields_set
         meta_updates: dict[str, Any] = {}
         if "description" in fields:
@@ -1456,6 +1557,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.delete("/api/models/{model_id}", tags=["models"], summary="Удалить модель и артефакт")
     def delete_model(model_id: str, request: Request) -> dict[str, Any]:
         _require_contributor(request)
+        _model_for_user(request, model_id, ("owner", "editor"))
         if not store.delete_model(model_id):
             raise HTTPException(404, "Модель не найдена")
         return {"ok": True}
@@ -1466,10 +1568,8 @@ def create_app(store: Store | None = None) -> FastAPI:
         summary="Инференс JSON-записями",
         description="Принимает один JSON-объект, список записей или поле records (до 10000 записей). Числовые признаки проверяются на NaN/Inf; ошибки содержат построчные детали.",
     )
-    def predict_model(model_id: str, body: Any = Body(...)) -> dict[str, Any]:
-        record = store.get_model(model_id)
-        if not record:
-            raise HTTPException(404, "Модель не найдена")
+    def predict_model(model_id: str, request: Request, body: Any = Body(...)) -> dict[str, Any]:
+        record = _model_for_user(request, model_id)
         if isinstance(body, dict) and "records" in body:
             records = body["records"]
         elif isinstance(body, list):
@@ -1504,9 +1604,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         description="Принимает CSV/JSONL текстом (text/csv, application/x-ndjson) или файлом в multipart-поле file (до 5 МБ, до 10000 строк). Возвращает CSV с prediction и proba_<класс> для классификации.",
     )
     async def predict_model_csv(model_id: str, request: Request) -> Response:
-        record = store.get_model(model_id)
-        if not record:
-            raise HTTPException(404, "Модель не найдена")
+        record = _model_for_user(request, model_id)
         content_type = request.headers.get("content-type", "").lower()
         filename = ""
         raw = await request.body()
@@ -1568,7 +1666,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         project = project_or_404(project_id)
         _require_project_role(request, project)
         graph = Graph.model_validate(project["graph"])
-        validation = validate_graph(graph, store)
+        validation = validate_graph(graph, store, team_id=project.get("team_id") or "default")
         if not validation["ok"]:
             raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
         if body.target_node_id:
@@ -1816,7 +1914,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         project = project_or_404(project_id)
         _project_role(request, project)
         graph = Graph.model_validate(project["graph"])
-        validation = validate_graph(graph, store)
+        validation = validate_graph(graph, store, team_id=project.get("team_id") or "default")
         if not validation["ok"]:
             raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
         code = compile_graph(graph, validation, store)["code"]

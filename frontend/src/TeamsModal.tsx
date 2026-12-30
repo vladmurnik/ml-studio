@@ -26,6 +26,9 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
   const [newTeamRole, setNewTeamRole] = useState("editor");
   const [newUserTeam, setNewUserTeam] = useState("default");
   const [busy, setBusy] = useState(false);
+  const [auditQuery, setAuditQuery] = useState("");
+  const [auditActor, setAuditActor] = useState("");
+  const [auditAction, setAuditAction] = useState("");
 
   const loadTeams = useCallback(async () => {
     const list = await api<TeamInfo[]>("/api/teams");
@@ -55,10 +58,18 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
     setUsers(await api<DirectoryUser[]>("/api/users"));
   }, [isAdmin]);
 
+  const auditParams = () => {
+    const params = new URLSearchParams({ limit: "200" });
+    if (auditQuery.trim()) params.set("q", auditQuery.trim());
+    if (auditActor.trim()) params.set("actor", auditActor.trim());
+    if (auditAction) params.set("action", auditAction);
+    return params.toString();
+  };
+
   const loadAudit = useCallback(async () => {
     if (!isAdmin) return;
-    setAudit(await api<AuditEvent[]>("/api/audit?limit=200"));
-  }, [isAdmin]);
+    setAudit(await api<AuditEvent[]>("/api/audit?" + auditParams()));
+  }, [isAdmin, auditQuery, auditActor, auditAction]);
 
   useEffect(() => {
     (async () => {
@@ -378,7 +389,39 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
           <div className="audit-tab">
             <div className="section-heading">
               <div className="section-title">Последние действия</div>
-              <button className="ghost small" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>Обновить</button>
+              <div className="audit-tools">
+                <button className="ghost small" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>Обновить</button>
+                <a className="audit-export" href={`/api/audit/export.csv?${auditParams().replace("limit=200&", "")}`} download>
+                  Скачать CSV
+                </a>
+              </div>
+            </div>
+            <div className="audit-filters">
+              <input
+                value={auditQuery}
+                onChange={(e) => setAuditQuery(e.target.value)}
+                placeholder="Поиск по цели, деталям, IP…"
+                onKeyDown={(e) => { if (e.key === "Enter") loadAudit().catch((err) => setError(errorMessage(err))); }}
+              />
+              <input
+                value={auditActor}
+                onChange={(e) => setAuditActor(e.target.value)}
+                placeholder="Автор"
+                onKeyDown={(e) => { if (e.key === "Enter") loadAudit().catch((err) => setError(errorMessage(err))); }}
+              />
+              <select value={auditAction} onChange={(e) => setAuditAction(e.target.value)}>
+                <option value="">Все действия</option>
+                <option value="auth.">Вход и пароли</option>
+                <option value="user.">Пользователи</option>
+                <option value="team.">Команды</option>
+                <option value="project.">Проекты</option>
+                <option value="host.">Машины</option>
+                <option value="api.post">API POST</option>
+                <option value="api.put">API PUT</option>
+                <option value="api.patch">API PATCH</option>
+                <option value="api.delete">API DELETE</option>
+              </select>
+              <button className="small primary" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>Найти</button>
             </div>
             <div className="audit-list">
               {audit.map((e) => (

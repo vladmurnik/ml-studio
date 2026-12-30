@@ -249,7 +249,13 @@ def _connection_data(connection: ImportConnection) -> tuple[str, dict[str, Any]]
     return conn_id, data
 
 
-def import_project_document(store: Store, payload: Any) -> dict[str, Any]:
+def import_project_document(
+    store: Store,
+    payload: Any,
+    *,
+    team_id: str = "default",
+    owner_id: str | None = None,
+) -> dict[str, Any]:
     document = _parse_document(payload)
     if document.format != EXPORT_FORMAT:
         raise ProjectImportError(
@@ -272,14 +278,19 @@ def import_project_document(store: Store, payload: Any) -> dict[str, Any]:
 
     connections_added = 0
     for conn_id, data in connection_specs:
-        if store.get_connection(conn_id) is not None:
+        existing = store.get_connection(conn_id)
+        if existing is not None:
+            if (existing.get("team_id") or "default") != team_id:
+                raise ProjectImportError(
+                    "Подключение с таким же id уже существует в другой команде: импорт отменён"
+                )
             continue
-        store.add_connection(data, connection_id=conn_id)
+        store.add_connection(data, connection_id=conn_id, team_id=team_id)
         connections_added += 1
 
     name = document.project.name.strip() or "Новый проект"
-    project = store.create_project(name, _graph_for_store(graph))
-    validation = validate_graph(Graph.model_validate(project["graph"]), store)
+    project = store.create_project(name, _graph_for_store(graph), team_id=team_id, owner_id=owner_id)
+    validation = validate_graph(Graph.model_validate(project["graph"]), store, team_id=team_id)
     return {
         "project": project,
         "validation": validation,

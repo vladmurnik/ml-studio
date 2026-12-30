@@ -108,7 +108,7 @@ def topological_sort(graph: Graph, valid_edges: list[GraphEdge] | None = None) -
     return order, has_cycle
 
 
-def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
+def validate_graph(graph: Graph, store: Any, team_id: str | None = None) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     nodes_by_id: dict[str, GraphNode] = {}
     for node in graph.nodes:
@@ -271,7 +271,7 @@ def validate_graph(graph: Graph, store: Any) -> dict[str, Any]:
             continue
 
         try:
-            out = infer_schemas(node.type, params, inputs, store)
+            out = infer_schemas(node.type, params, inputs, store, team_id=team_id)
         except BlockError as e:
             errors.append({"node_id": nid, "message": str(e)})
             continue

@@ -1023,6 +1023,15 @@ function ProjectEditor({
   const { user: currentUser } = useAuth();
   const defs = useMemo(() => Object.fromEntries(blocks.map((b) => [b.type, b])), [blocks]);
   const [project, setProject] = useState<Project | null>(null);
+  const projectTeam = project?.team_id || "default";
+  const projectConnections = useMemo(
+    () => connections.filter((c) => !c.team_id || c.team_id === projectTeam),
+    [connections, projectTeam]
+  );
+  const projectModels = useMemo(
+    () => models.filter((m) => !m.team_id || m.team_id === projectTeam),
+    [models, projectTeam]
+  );
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<any>([]);
   const [validation, setValidation] = useState<Validation | null>(null);
@@ -2044,8 +2053,8 @@ function ProjectEditor({
               node={selectedNode}
               def={selectedDef}
               validation={validation}
-              connections={connections}
-              models={models}
+              connections={projectConnections}
+              models={projectModels}
               onParam={updateParam}
               onToggleDraft={() => toggleDraft(selectedNode.id)}
               onRunToNode={() => startRun(selectedNode.id)}
@@ -3298,6 +3307,7 @@ console.log(await res.json());`
                     <span className="meta-chip">
                       v{selected.version ?? 1}
                       {selected.parent_model_id ? ` · от ${selected.parent_model_id}` : ""} · → {selected.target}
+                      {selected.team_name ? ` · команда ${selected.team_name}` : ""}
                     </span>
                     <a
                       className="ghost-link small"
@@ -3560,9 +3570,29 @@ function ConnectionsModal({
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [editingId, setEditingId] = useState("");
+  const [teams, setTeams] = useState<TeamInfo[]>([]);
+  const [teamId, setTeamId] = useState("");
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const kindInfo = kinds.find((k) => k.kind === kind);
   const isFile = !!kindInfo?.file;
+  const editableTeams = teams.filter((t) => t.my_role === "owner" || t.my_role === "editor");
+
+  useEffect(() => {
+    let alive = true;
+    api<TeamInfo[]>("/api/teams")
+      .then((list) => {
+        if (!alive) return;
+        setTeams(list);
+        const preferred = list.find((t) => t.my_role === "owner" || t.my_role === "editor") || list[0];
+        setTeamId((prev) => (prev && list.some((t) => t.id === prev) ? prev : preferred?.id || "default"));
+      })
+      .catch(() => {
+        if (alive) setTeams([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   function resetForm() {
     setEditingId("");
@@ -3573,6 +3603,8 @@ function ConnectionsModal({
     setUsername("");
     setPasswordEnv("");
     setOptions("");
+    const preferred = teams.find((t) => t.my_role === "owner" || t.my_role === "editor") || teams[0];
+    if (preferred) setTeamId(preferred.id);
   }
 
   function startEdit(c: DbConnection) {
@@ -3586,6 +3618,7 @@ function ConnectionsModal({
     setUsername(c.username || "");
     setPasswordEnv(c.password_env || "");
     setOptions(c.options || "");
+    setTeamId(c.team_id || "default");
   }
 
   async function add() {
@@ -3601,6 +3634,7 @@ function ConnectionsModal({
         username: isFile ? null : username || null,
         password_env: isFile ? null : passwordEnv || null,
         options: isFile ? null : options.trim() || null,
+        team_id: teamId || null,
       };
       await api(editingId ? `/api/connections/${editingId}` : "/api/connections", {
         method: editingId ? "PUT" : "POST",
@@ -3660,6 +3694,8 @@ function ConnectionsModal({
                   {c.host ? ` · ${c.host}${c.port ? ":" + c.port : ""}` : ""}
                   {c.password_env ? ` · пароль из $${c.password_env}` : ""}
                   {c.options ? ` · параметры: ${c.options}` : ""}
+                  {c.team_name ? ` · команда ${c.team_name}` : ""}
+                  {c.my_role === "viewer" ? " · только чтение" : ""}
                 </div>
                 {testResults[c.id] && (
                   <div className={`connection-test ${testResults[c.id].ok ? "ok" : "err"}`}>
@@ -3696,6 +3732,18 @@ function ConnectionsModal({
               {kinds.map((k) => (
                 <option value={k.kind} key={k.kind}>{k.label}</option>
               ))}
+            </select>
+          </label>
+          <label className="field span-2">
+            <span className="field-label">Команда</span>
+            <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+              {teams.map((t) => (
+                <option key={t.id} value={t.id} disabled={t.my_role !== "owner" && t.my_role !== "editor"}>
+                  {t.name}
+                  {t.my_role === "viewer" ? " (только чтение)" : ""}
+                </option>
+              ))}
+              {!teams.length && <option value={teamId || "default"}>{teamId || "default"}</option>}
             </select>
           </label>
           <label className="field span-2">
@@ -3737,7 +3785,7 @@ function ConnectionsModal({
               Отмена
             </button>
           )}
-          <button className="primary" onClick={add} disabled={busy}>
+          <button className="primary" onClick={add} disabled={busy || (!!teams.length && !editableTeams.some((t) => t.id === teamId))}>
             {editingId ? "Сохранить изменения" : "Добавить подключение"}
           </button>
         </div>

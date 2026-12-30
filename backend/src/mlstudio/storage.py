@@ -79,6 +79,7 @@ class Store:
                     username TEXT,
                     password_env TEXT,
                     options TEXT,
+                    team_id TEXT NOT NULL DEFAULT 'default',
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS runs (
@@ -128,6 +129,7 @@ class Store:
                     features_json TEXT NOT NULL,
                     meta_json TEXT NOT NULL,
                     path TEXT NOT NULL,
+                    team_id TEXT NOT NULL DEFAULT 'default',
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS users (
@@ -205,6 +207,14 @@ class Store:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(connections)").fetchall()}
             if "options" not in cols:
                 conn.execute("ALTER TABLE connections ADD COLUMN options TEXT")
+            if "team_id" not in cols:
+                conn.execute("ALTER TABLE connections ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
+            model_cols = {row["name"] for row in conn.execute("PRAGMA table_info(models)").fetchall()}
+            if "team_id" not in model_cols:
+                conn.execute("ALTER TABLE models ADD COLUMN team_id TEXT NOT NULL DEFAULT 'default'")
+                conn.execute(
+                    "UPDATE models SET team_id = COALESCE((SELECT p.team_id FROM projects p WHERE p.id = models.project_id), 'default')"
+                )
             proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
             for name, ddl in (
                 ("team_id", "TEXT NOT NULL DEFAULT 'default'"),
@@ -390,10 +400,34 @@ class Store:
                 (actor, action, target, detail, ip, now_iso()),
             )
 
-    def list_audit(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_audit(
+        self,
+        limit: int = 100,
+        *,
+        actor: str | None = None,
+        action: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if actor and actor.strip():
+            clauses.append("actor = ?")
+            params.append(actor.strip())
+        if action and action.strip():
+            clauses.append("action LIKE ? ESCAPE '\\'")
+            escaped = action.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(escaped + "%")
+        if query and query.strip():
+            clauses.append(
+                "(actor LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ? OR ip LIKE ?)"
+            )
+            like = "%" + query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            params.extend([like, like, like, like, like])
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(int(limit), 5000)))
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM audit_events ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 500)),)
+                f"SELECT * FROM audit_events{where} ORDER BY id DESC LIMIT ?", params
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -437,6 +471,8 @@ class Store:
             return False
         with self.connect() as conn:
             conn.execute("UPDATE projects SET team_id = 'default' WHERE team_id = ?", (team_id,))
+            conn.execute("UPDATE models SET team_id = 'default' WHERE team_id = ?", (team_id,))
+            conn.execute("UPDATE connections SET team_id = 'default' WHERE team_id = ?", (team_id,))
             conn.execute("DELETE FROM team_members WHERE team_id = ?", (team_id,))
             cur = conn.execute("DELETE FROM teams WHERE id = ?", (team_id,))
             return cur.rowcount > 0
@@ -803,27 +839,51 @@ class Store:
         shutil.rmtree(self.checkpoint_root / safe_path_component(project_id), ignore_errors=True)
 
     # ---------- connections ----------
-    def list_connections(self) -> list[dict[str, Any]]:
+    def list_connections(self, team_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        base = (
+            "SELECT c.*, t.name AS team_name FROM connections c "
+            "LEFT JOIN teams t ON t.id = COALESCE(c.team_id, 'default')"
+        )
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM connections ORDER BY created_at").fetchall()
+            if team_ids is None:
+                rows = conn.execute(base + " ORDER BY c.created_at, c.rowid").fetchall()
+            elif not team_ids:
+                return []
+            else:
+                placeholders = ",".join("?" for _ in team_ids)
+                rows = conn.execute(
+                    base + f" WHERE COALESCE(c.team_id, 'default') IN ({placeholders}) ORDER BY c.created_at, c.rowid",
+                    tuple(sorted(team_ids)),
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def get_connection(self, connection_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM connections WHERE id = ?", (connection_id,)).fetchone()
+            row = conn.execute(
+                "SELECT c.*, t.name AS team_name FROM connections c "
+                "LEFT JOIN teams t ON t.id = COALESCE(c.team_id, 'default') WHERE c.id = ?",
+                (connection_id,),
+            ).fetchone()
         return dict(row) if row else None
 
-    def add_connection(self, data: dict[str, Any], connection_id: str | None = None) -> dict[str, Any]:
+    def add_connection(
+        self,
+        data: dict[str, Any],
+        connection_id: str | None = None,
+        *,
+        team_id: str | None = None,
+    ) -> dict[str, Any]:
         from .blocks import connection_options_json, validate_connection_port, validate_password_env
 
         conn_id = connection_id or "conn_" + uuid.uuid4().hex[:8]
         options = connection_options_json(data.get("options"))
         port = validate_connection_port(data.get("port"))
         password_env = validate_password_env(data.get("password_env"))
+        team = team_id or data.get("team_id") or "default"
         with self.connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO connections (id, name, kind, host, port, database, username, password_env, options, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO connections (id, name, kind, host, port, database, username, password_env, options, team_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     conn_id,
                     data.get("name") or "Без имени",
@@ -834,19 +894,22 @@ class Store:
                     data.get("username") or None,
                     password_env,
                     options,
+                    team,
                     now_iso(),
                 ),
             )
         return self.get_connection(conn_id)  # type: ignore[return-value]
 
-    def update_connection(self, connection_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    def update_connection(
+        self, connection_id: str, data: dict[str, Any], *, team_id: str | None = None
+    ) -> dict[str, Any] | None:
         from .blocks import connection_options_json, validate_connection_port, validate_password_env
 
         options = connection_options_json(data.get("options"))
         with self.connect() as conn:
             cur = conn.execute(
                 "UPDATE connections SET name = ?, kind = ?, host = ?, port = ?, database = ?, "
-                "username = ?, password_env = ?, options = ? WHERE id = ?",
+                "username = ?, password_env = ?, options = ?, team_id = COALESCE(?, team_id) WHERE id = ?",
                 (
                     data.get("name") or "Без имени",
                     data.get("kind") or "sqlite",
@@ -856,6 +919,7 @@ class Store:
                     data.get("username") or None,
                     validate_password_env(data.get("password_env")),
                     options,
+                    team_id,
                     connection_id,
                 ),
             )
@@ -1055,10 +1119,17 @@ class Store:
     # ---------- models ----------
     def add_model(self, data: dict[str, Any]) -> dict[str, Any]:
         model_id = data.get("id") or "model_" + uuid.uuid4().hex[:8]
+        team_id = data.get("team_id")
         with self.connect() as conn:
+            if not team_id and data.get("project_id"):
+                row = conn.execute(
+                    "SELECT team_id FROM projects WHERE id = ?", (data.get("project_id"),)
+                ).fetchone()
+                if row and row["team_id"]:
+                    team_id = row["team_id"]
             conn.execute(
-                "INSERT INTO models (id, project_id, node_id, run_id, name, model_type, task, target, features_json, meta_json, path, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO models (id, project_id, node_id, run_id, name, model_type, task, target, features_json, meta_json, path, team_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     model_id,
                     data.get("project_id"),
@@ -1071,6 +1142,7 @@ class Store:
                     json.dumps(data.get("features", [])),
                     json.dumps(data.get("meta", {})),
                     data["path"],
+                    team_id or "default",
                     now_iso(),
                 ),
             )
@@ -1084,15 +1156,35 @@ class Store:
 
     def get_model(self, model_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            row = conn.execute(
+                "SELECT m.*, t.name AS team_name FROM models m "
+                "LEFT JOIN teams t ON t.id = COALESCE(m.team_id, 'default') WHERE m.id = ?",
+                (model_id,),
+            ).fetchone()
         return self._model_row(row) if row else None
 
-    def list_models(self, project_id: str | None = None) -> list[dict[str, Any]]:
+    def list_models(
+        self, project_id: str | None = None, team_ids: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("m.project_id = ?")
+            params.append(project_id)
+        if team_ids is not None:
+            if not team_ids:
+                return []
+            placeholders = ",".join("?" for _ in team_ids)
+            clauses.append(f"COALESCE(m.team_id, 'default') IN ({placeholders})")
+            params.extend(sorted(team_ids))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self.connect() as conn:
-            if project_id:
-                rows = conn.execute("SELECT * FROM models WHERE project_id = ? ORDER BY created_at DESC, rowid DESC", (project_id,)).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM models ORDER BY created_at DESC, rowid DESC").fetchall()
+            rows = conn.execute(
+                "SELECT m.*, t.name AS team_name FROM models m "
+                "LEFT JOIN teams t ON t.id = COALESCE(m.team_id, 'default')"
+                f"{where} ORDER BY m.created_at DESC, m.rowid DESC",
+                params,
+            ).fetchall()
         return [self._model_row(r) for r in rows]
 
     def rename_model(self, model_id: str, name: str) -> dict[str, Any] | None:
@@ -1145,6 +1237,7 @@ class Store:
                 "features": record.get("features", []),
                 "meta": meta,
                 "path": str(dest),
+                "team_id": record.get("team_id") or "default",
             }
         )
 

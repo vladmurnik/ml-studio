@@ -1842,6 +1842,7 @@ def infer_schemas(
     params: dict[str, Any],
     inputs: dict[str, Any],
     store: Any,
+    team_id: str | None = None,
 ) -> dict[str, Any]:
     """Infer output schemas for a block. ``inputs`` maps port -> schema (list) or ModelInfo."""
     if block_type == "sql_source":
@@ -1851,6 +1852,8 @@ def infer_schemas(
         profile = store.get_connection(connection_id)
         if not profile:
             raise BlockError("Подключение не найдено")
+        if team_id is not None and (profile.get("team_id") or "default") != team_id:
+            raise BlockError("Подключение принадлежит другой команде")
         query = _strip_trailing_sql(params.get("query") or "")
         if not query:
             raise BlockError("SQL-запрос пустой")
@@ -2162,6 +2165,8 @@ def infer_schemas(
         record = store.get_model(model_id)
         if not record:
             raise BlockError("Сохранённая модель не найдена")
+        if team_id is not None and (record.get("team_id") or "default") != team_id:
+            raise BlockError("Сохранённая модель принадлежит другой команде")
         if not os.path.isfile(str(record.get("path") or "")):
             raise BlockError(f"Файл сохранённой модели не найден: {model_id}")
         return {"model": _model_info_from_record(record)}

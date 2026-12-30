@@ -145,6 +145,9 @@ export type Connection = {
   username?: string | null;
   password_env?: string | null;
   options?: string | null;
+  team_id?: string;
+  team_name?: string | null;
+  my_role?: string;
 };
 export type SavedModel = {
   id: string;
@@ -165,6 +168,8 @@ export type SavedModel = {
   hyperparams?: Record<string, unknown>;
   version?: number;
   parent_model_id?: string | null;
+  team_id?: string;
+  team_name?: string | null;
   created_at: string;
 };
 export type Preview = {

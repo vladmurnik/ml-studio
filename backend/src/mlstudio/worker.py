@@ -91,7 +91,9 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
         return 0 if store.get_run(run_id) is not None else 1
 
     try:
-        validation = validate_graph(graph, store)
+        project = store.get_project(project_id)
+        team_id = (project.get("team_id") if project else None) or "default"
+        validation = validate_graph(graph, store, team_id=team_id)
         if not validation["ok"]:
             msgs = "; ".join(e.get("message", "") for e in validation["errors"][:5])
             raise RuntimeError("Граф невалиден: " + msgs)
