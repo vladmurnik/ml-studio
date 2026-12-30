@@ -1,0 +1,88 @@
+/* ---------- splash / centered screens ---------- */
+.center-screen {
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(650px 420px at 50% 30%, var(--g112), transparent 70%),
+    var(--bg);
+  color: var(--muted);
+}
+
+.splash-card {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  background: var(--g32);
+  border: 1px solid var(--border-soft);
+  border-radius: 20px;
+  padding: 30px 26px;
+  box-shadow: 0 24px 70px var(--g5);
+}
+
+.splash-card h2 {
+  margin: 8px 0 0;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.splash-card p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.splash-card .logo-mark {
+  border-radius: 14px;
+}
+
+.splash-icon {
+  width: 50px;
+  height: 50px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  background: var(--g71);
+  border: 1px solid var(--g76);
+  color: var(--k248);
+}
+
+.splash-progress {
+  width: 150px;
+  height: 3px;
+  margin-top: 10px;
+  background: var(--k35);
+  border-radius: 99px;
+  overflow: hidden;
+}
+
+.splash-progress span {
+  display: block;
+  width: 45%;
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  border-radius: inherit;
+  animation: loading-slide 1.2s ease-in-out infinite;
+}
+
+.error-screen {
+  color: var(--k252);
+}
+
+/* ---------- brand ---------- */
+.logo-mark {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 28% 22%, var(--g90), transparent 36%),
+    linear-gradient(135deg, var(--k103) 0%, var(--k127) 52%, var(--k182) 100%);
+  box-shadow: 0 6px 18px var(--g118), inset 0 1px 0 var(--g89);
+}
+

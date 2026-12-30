@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, formatTime, setCsrfToken } from "./api";
-import { useAuth } from "./AuthGate";
+import { api, errorMessage, formatTime, setCsrfToken } from "../../api";
+import { useAuth } from "../../AuthGate";
 
 type SessionInfo = {
   id: string;

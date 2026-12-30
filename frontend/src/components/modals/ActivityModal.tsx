@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, formatTime } from "./api";
+import { api, errorMessage, formatTime } from "../../api";
 
 type ActivityEvent = {
   id: number;

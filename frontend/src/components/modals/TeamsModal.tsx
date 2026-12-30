@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, AuditEvent, DirectoryUser, errorMessage, formatTime, TeamInfo, TeamMember } from "./api";
-import { useAuth } from "./AuthGate";
+import { api, AuditEvent, DirectoryUser, errorMessage, formatTime, TeamInfo, TeamMember } from "../../api";
+import { useAuth } from "../../AuthGate";
 
 type Tab = "teams" | "users" | "audit";
 const ROLE_LABEL: Record<string, string> = { owner: "владелец", editor: "редактор", viewer: "наблюдатель" };

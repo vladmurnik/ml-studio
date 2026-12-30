@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, HostInfo, ProjectSummary, RemoteRunResult, TeamInfo } from "./api";
-import { useAuth } from "./AuthGate";
+import { api, errorMessage, HostInfo, ProjectSummary, RemoteRunResult, TeamInfo } from "../../api";
+import { useAuth } from "../../AuthGate";
 
 const EMPTY_FORM = {
   name: "",

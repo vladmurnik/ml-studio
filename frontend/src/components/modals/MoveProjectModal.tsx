@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, errorMessage, Project, TeamInfo } from "./api";
+import { api, errorMessage, Project, TeamInfo } from "../../api";
 
 export default function MoveProjectModal({
   project,

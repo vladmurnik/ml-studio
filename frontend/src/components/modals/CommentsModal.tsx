@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, formatTime, ProjectComment } from "./api";
+import { api, errorMessage, formatTime, ProjectComment } from "../../api";
 
 export default function CommentsModal({
   projectId,
