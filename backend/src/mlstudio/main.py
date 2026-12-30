@@ -445,6 +445,13 @@ def create_app(store: Store | None = None) -> FastAPI:
         return user.get("role") == "admin"
 
 
+    def _require_session(request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        if not getattr(request.state, "session", None):
+            raise HTTPException(403, "Действие доступно только из сеанса входа, не из API-токена")
+        return user
+
+
     def _audit_event(
         request: Request,
         action: str,
@@ -708,13 +715,13 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.get("/api/auth/sessions", tags=["auth"], summary="Активные сеансы текущего пользователя")
     def auth_sessions(request: Request) -> list[dict[str, Any]]:
-        user = _request_user(request)
+        user = _require_session(request)
         session = getattr(request.state, "session", None) or {}
         return store.list_user_sessions(user["id"], session.get("token_hash"))
 
     @app.post("/api/auth/sessions/revoke-others", tags=["auth"], summary="Завершить все другие сеансы")
     def auth_revoke_other_sessions(request: Request) -> dict[str, Any]:
-        user = _request_user(request)
+        user = _require_session(request)
         session = getattr(request.state, "session", None) or {}
         revoked = store.revoke_other_user_sessions(user["id"], session.get("token_hash"))
         store.add_audit(
@@ -725,7 +732,7 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.delete("/api/auth/sessions/{session_id}", tags=["auth"], summary="Завершить сеанс")
     def auth_revoke_session(session_id: str, request: Request, response: Response) -> dict[str, Any]:
-        user = _request_user(request)
+        user = _require_session(request)
         session = getattr(request.state, "session", None) or {}
         listed = store.list_user_sessions(user["id"], session.get("token_hash"))
         target = next((item for item in listed if item["id"] == session_id), None)
@@ -743,12 +750,12 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.get("/api/auth/tokens", tags=["auth"], summary="Личные API-токены")
     def auth_list_tokens(request: Request) -> list[dict[str, Any]]:
-        user = _request_user(request)
+        user = _require_session(request)
         return store.list_api_tokens(user["id"])
 
     @app.post("/api/auth/tokens", tags=["auth"], summary="Создать личный API-токен")
     def auth_create_token(body: ApiTokenCreate, request: Request) -> dict[str, Any]:
-        user = _request_user(request)
+        user = _require_session(request)
         name = (body.name or "").strip()
         if not name:
             raise HTTPException(400, "Укажите название токена")
@@ -771,7 +778,7 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.delete("/api/auth/tokens/{token_id}", tags=["auth"], summary="Отозвать личный API-токен")
     def auth_revoke_token(token_id: str, request: Request) -> dict[str, Any]:
-        user = _request_user(request)
+        user = _require_session(request)
         if not store.revoke_api_token(user["id"], token_id):
             raise HTTPException(404, "Токен не найден или уже отозван")
         store.add_audit(
@@ -794,7 +801,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     def auth_change_password(body: ChangePasswordBody, request: Request, response: Response) -> dict[str, Any]:
         if not auth_required:
             raise HTTPException(400, "Аутентификация отключена")
-        user = _request_user(request)
+        user = _require_session(request)
         full = store.get_user(user["id"], include_hash=True)
         if not full or not verify_password(body.current_password, full["password_hash"]):
             raise HTTPException(400, "Текущий пароль неверен")
@@ -804,6 +811,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         store.update_user(user["id"], password_hash=hash_password(body.new_password))
         store.delete_user_sessions(user["id"])
+        store.revoke_all_api_tokens(user["id"])
         token, csrf, _ = create_session(
             store, user["id"], ip=client_ip(request.scope),
             user_agent=request.headers.get("user-agent", ""),
@@ -884,6 +892,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
         if body.disabled or password_hash is not None:
             store.delete_user_sessions(user_id)
+            store.revoke_all_api_tokens(user_id)
         store.add_audit(
             admin.get("username"),
             "user.updated",

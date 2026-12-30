@@ -56,6 +56,17 @@ def test_personal_api_tokens_lifecycle_and_scope(tmp_path: Path, monkeypatch):
     cookie_client = TestClient(create_app(store))
     cookie_client.cookies.set("mlstudio_session", token)
     assert cookie_client.get("/api/auth/me").status_code == 401
+    # API tokens cannot manage sessions, passwords or mint more tokens
+    assert script.get("/api/auth/sessions", headers=bearer).status_code == 403
+    assert script.post("/api/auth/sessions/revoke-others", headers=bearer).status_code == 403
+    assert script.get("/api/auth/tokens", headers=bearer).status_code == 403
+    assert script.post("/api/auth/tokens", json={"name": "escalate"}, headers=bearer).status_code == 403
+    assert script.post(
+        "/api/auth/change-password",
+        json={"current_password": PASS, "new_password": "escalated-password-123"},
+        headers=bearer,
+    ).status_code == 403
+    assert hash(script.get("/api/auth/me", headers=bearer).json()["user"]["id"]) == hash(me.json()["user"]["id"])
     # the token is not itself a browser session
     assert len(store.list_user_sessions(me.json()["user"]["id"])) == 0 or all(
         not s["is_current"] for s in store.list_user_sessions(me.json()["user"]["id"])
@@ -90,6 +101,31 @@ def test_personal_api_tokens_lifecycle_and_scope(tmp_path: Path, monkeypatch):
     assert admin.delete(f"/api/auth/tokens/{record['id']}", headers=ah).status_code == 404
     assert script.get("/api/projects", headers=bearer).status_code == 401
     assert any(e["action"] == "auth.api_token_revoked" for e in store.list_audit(200))
+
+    # changing password revokes existing personal API tokens
+    change_token = admin.post("/api/auth/tokens", json={"name": "password-rotate"}, headers=ah)
+    assert change_token.status_code == 200
+    old_password_token = change_token.json()["token"]
+    assert script.get("/api/projects", headers={"Authorization": f"Bearer {old_password_token}"}).status_code == 200
+    # login session already has CSRF token; change password twice back to original so later checks use PASS
+    changed = admin.post(
+        "/api/auth/change-password",
+        json={"current_password": PASS, "new_password": "rotated-long-password-123"},
+        headers=ah,
+    )
+    assert changed.status_code == 200, changed.text
+    new_csrf = changed.json()["csrf_token"]
+    ah = {"X-CSRF-Token": new_csrf}
+    assert script.get("/api/projects", headers={"Authorization": f"Bearer {old_password_token}"}).status_code == 401
+    tokens_after = admin.get("/api/auth/tokens").json()
+    assert any(t["name"] == "password-rotate" and t["revoked_at"] for t in tokens_after)
+    rotated_back = admin.post(
+        "/api/auth/change-password",
+        json={"current_password": "rotated-long-password-123", "new_password": PASS},
+        headers=ah,
+    )
+    assert rotated_back.status_code == 200, rotated_back.text
+    ah = {"X-CSRF-Token": rotated_back.json()["csrf_token"]}
 
     # disabled user's tokens stop working
     second_token = admin.post("/api/auth/tokens", json={"name": "second"}, headers=ah)

@@ -497,6 +497,14 @@ class Store:
             )
             return cur.rowcount > 0
 
+    def revoke_all_api_tokens(self, user_id: str) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (now_iso(), user_id),
+            )
+            return int(cur.rowcount or 0)
+
     def use_api_token(self, token_hash: str) -> dict[str, Any] | None:
         ts = now_iso()
         with self.connect() as conn:
