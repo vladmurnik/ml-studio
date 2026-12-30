@@ -32,6 +32,14 @@ On first launch the server writes a bootstrap token to `data/bootstrap_token` (`
 
 For network access, terminate HTTPS with nginx/Caddy in front of `127.0.0.1:8000`.
 
+Docker:
+
+```sh
+docker compose up --build -d
+```
+
+The image builds the frontend and runs the API with `uvicorn` on port `8000`. Compose mounts `./data` to `/app/data` and uses `/api/health` for the healthcheck.
+
 ## Configuration
 
 | Variable | Default | Purpose |
