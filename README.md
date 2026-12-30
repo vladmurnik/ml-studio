@@ -1,138 +1,113 @@
-[Русский](README.md) | [English](README.en.md)
-
 # ML Studio
 
-Локальный визуальный конструктор ML-пайплайнов: SQL-источники → обработка → модели → метрики → экспорт в самостоятельный Python-скрипт.
+**English** | [Русский](README.ru.md)
 
-MVP: запуск на Linux, браузер. Архитектура модульная, есть командный режим и совместная работа.
+Visual ML pipeline builder: SQL sources → transformations → scikit-learn models → metrics → standalone Python script.
 
-## Скриншоты
+FastAPI backend, React UI, SQLite metadata, Parquet/joblib artifacts. Runs on Linux.
 
-Страница проектов:
+## Screenshots
 
-![Страница проектов ML Studio](docs/screenshots/projects.png)
+![Projects page](docs/screenshots/projects.png)
 
-Редактор: граф, палитра блоков, инспектор и результаты запуска:
+![Pipeline editor](docs/screenshots/editor.png)
 
-![Редактор ML Studio](docs/screenshots/editor.png)
+## Quick start
 
-## Быстрый старт
-
-Требования: Python 3.11+, `uv`, Node.js + npm.
+Requirements: Python 3.11+, [`uv`](https://docs.astral.sh/uv/), Node.js + npm.
 
 ```sh
 ./run.sh
 ```
 
-Открыть http://127.0.0.1:8000.
+Open http://127.0.0.1:8000.
 
-При первом запуске `run.sh`:
-1. создаёт `.venv` и ставит Python-зависимости (`uv sync`);
-2. ставит frontend-зависимости и собирает frontend;
-3. запускает один процесс FastAPI: API + статический frontend.
-
-Доступ по локальной сети:
+`run.sh` creates `.venv`, installs dependencies, builds the frontend and starts one FastAPI process (API + static UI). For LAN access:
 
 ```sh
 HOST=0.0.0.0 PORT=8000 ./run.sh
 ```
 
-Доступ по умолчанию защищён входом (`MLSTUDIO_AUTH_REQUIRED=1`). При первом запуске сервер создаёт bootstrap-токен в `data/bootstrap_token` (права `0600`) и печатает путь в stderr. Откройте UI, введите токен и создайте администратора. Пароли хранятся только как `scrypt`-хеш со случайной солью. Сессия — случайный токен в `HttpOnly; SameSite=Strict` cookie (на HTTPS добавляется `Secure`), в БД хранится SHA-256. Для изменяющих запросов из UI требуется CSRF-заголовок `X-CSRF-Token`; для скриптов поддерживается `Authorization: Bearer <session-token>`, а также личные API-токены (`/api/auth/tokens`, создание в модалке «Аккаунт»): секрет `mlst_...` показывается один раз, в БД хранится только SHA-256, срок действия и отзыв доступны в той же модалке, использование обновляет `last_used_at` и попадает в аудит. API-токен действует от имени пользователя, но не может управлять сеансами, паролем и другими токенами (только обычный сеанс входа); смена пароля и отключение пользователя отзывают его API-токены. Включены лимит попыток входа/настройки, защитные заголовки (CSP, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`) и журнал аудита. В модалке «Аккаунт» пользователь видит свои активные сеансы (IP, браузер, время входа/активности), может завершить отдельный сеанс, завершить все другие сеансы и сменить пароль; смена пароля и отключение пользователя администратором завершают его сессии. Для доступа по сети используйте HTTPS-прокси: TLS-терминацию выполняет nginx/Caddy перед `127.0.0.1:8000`. За прокси включите `MLSTUDIO_TRUST_PROXY=1`, чтобы IP клиента для журнала аудита и лимита входа брался из `X-Forwarded-For`/`X-Real-IP` (по умолчанию заголовкам не доверяем).
+On first launch the server writes a bootstrap token to `data/bootstrap_token` (`0600`) and prints its path. Enter the token in the UI and create an admin account.
 
-Переменные окружения:
+For network access, terminate HTTPS with nginx/Caddy in front of `127.0.0.1:8000`.
 
-- `MLSTUDIO_DATA_DIR` — каталог метаданных, кэша и артефактов (по умолчанию `./data` в корне проекта);
-- `HOST`, `PORT` — адрес и порт сервера;
-- `MLSTUDIO_CORS_ORIGINS` — список разрешённых Origin через запятую (по умолчанию только локальный `http://127.0.0.1:8000` и `http://localhost:8000`);
-- `MLSTUDIO_AUTH_REQUIRED` — `1` (по умолчанию) включает вход и CSRF; `0` оставляет открытый локальный режим для отладки;
-- `MLSTUDIO_BOOTSTRAP_TOKEN` — явный bootstrap-токен вместо файла (удобно для автоматизированного развёртывания);
-- `MLSTUDIO_SESSION_HOURS` — срок жизни сессии в часах (по умолчанию 12);
-- `MLSTUDIO_COOKIE_SECURE` — `1` форсирует `Secure`-cookie, если сервер за обратным прокси.
+## Configuration
 
-## Что уже работает
+| Variable | Default | Purpose |
+|---|---|---|
+| `MLSTUDIO_DATA_DIR` | `./data` | SQLite DB, cache, checkpoints, models, runs |
+| `HOST`, `PORT` | `127.0.0.1`, `8000` | Server address and port |
+| `MLSTUDIO_AUTH_REQUIRED` | `1` | `1` enables login and CSRF; `0` is open local mode |
+| `MLSTUDIO_BOOTSTRAP_TOKEN` | — | Explicit first-run token instead of the file |
+| `MLSTUDIO_SESSION_HOURS` | `12` | Session lifetime |
+| `MLSTUDIO_COOKIE_SECURE` | — | `1` forces `Secure` cookies behind HTTPS |
+| `MLSTUDIO_CORS_ORIGINS` | local origins | Comma-separated allowed origins |
+| `MLSTUDIO_TRUST_PROXY` | — | `1` trusts `X-Forwarded-For`/`X-Real-IP` behind a proxy |
 
-- Проекты: создание, переименование, дублирование графа (`POST /api/projects/{id}/duplicate`), открытие, удаление, перенос в другую команду, поиск по названию/id/владельцу и фильтр по команде на странице проектов. Перенос (`POST /api/projects/{id}/transfer`, кнопка «В команду» у владельца проекта) требует прав владельца в исходной команде и владельца/редактора в целевой; подключения и модели, на которые ссылается граф, переносятся в целевую команду автоматически, если их не использует другой проект исходной команды (иначе 409 со списком мешающих проектов), а подключения/модели чужих команд в графе отклоняются. При первом старте создаётся демо-проект `Demo: churn prediction` с SQLite-базой.
-- Экспорт/импорт проекта в JSON (формат `mlstudio.project`, версия 1). В файл попадают только подключения, используемые SQL-блоками; пароли не экспортируются, только `password_env`. При импорте создаётся новый проект в выбранной в интерфейсе команде (или в команде из `?team_id=`, иначе в первой доступной для редактирования), недостающие подключения восстанавливаются. Сохранённые модели в JSON не переносятся: блок «Сохранённая модель» ссылается на общую библиотеку моделей, поэтому на другой машине нужную модель нужно обучить заново или экспортировать проект в Python-скрипт (туда артефакт встраивается).
-- Редактор графа: палитра блоков по разделам с цветными категориями, сворачиваемыми группами и поиском; canvas с миникартой, статусом валидности и категорийными цветами блоков; параметры, подключение портов, выбор колонок и строк на рёбрах, удаление блоков и связей кнопкой, крестиком на блоке, двойным нажатием по связи или клавишами Delete/Backspace.
-- Команды и совместная работа: команды, участники с ролями владелец/редактор/наблюдатель, владелец проекта, версии графа с конфликтом 409, мягкая блокировка редактирования, журнал аудита (вход, сеансы, API-токены, пользователи, команды, проекты и их экспорт/импорт, запуски, подключения, модели, внешние машины). Подключения и сохранённые модели привязаны к команде: пользователь видит только ресурсы своих команд, наблюдатель может читать ресурсы и вызывать инференс, а создавать, менять, дублировать и удалять их могут владелец/редактор команды (администратор — все команды). Граф проекта может ссылаться только на подключения и модели своей команды; при импорте проекта в команду с чужим id подключения импорт отклоняется. При удалении команды её проекты, подключения и модели переносятся в команду `default`.
-- Внешние машины: реестр в модалке «Машины» (`/api/hosts`), машины привязаны к команде и видны только её участникам; управляет реестром администратор, работать с машиной (проверка, файлы, запуск) могут владелец и редактор команды. SSH только по ключу или агенту, `BatchMode=yes`, строгая проверка ключей машины через `known_hosts` (добавьте вручную `ssh-keyscan -p PORT HOST >> data/known_hosts`). Доступны проверка подключения, список/загрузка/скачивание файлов до 16 МБ в настроенном удалённом каталоге и запуск standalone-скрипта проекта через `python3` (таймаут 30–900 с, вывод до 64 КБ). Произвольные команды и пароли SSH не принимаются; все действия пишутся в аудит.
-- Темы интерфейса: тёмная (по умолчанию), светлая, тёплая и холодная. Переключатель в шапке сохраняет выбор в `localStorage`; тема применяется до отрисовки через `/theme-init.js`, без мигания. Все цвета интерфейса переведены на CSS-переменные.
-- Обсуждение проекта: комментарии участников команды (`/api/projects/{id}/comments`) с автором и временем; наблюдатели тоже могут комментировать, удалять может автор, владелец проекта или администратор. Кнопка «Обсуждение» в шапке редактора.
-- Активность проекта: лента событий команды (`GET /api/projects/{id}/activity`, фильтр по префиксу действия, до 200 событий) — создание/переименование/дублирование/перенос/импорт/экспорт проекта, сохранение графа, комментарии, запуски, отмена и удаление запусков, запуски на внешней машине. Доступна всем участникам команды, включая наблюдателей; IP-адреса в ленту не попадают. Кнопка «Активность» в шапке редактора.
-- Черновики блоков: новый блок из палитры появляется черновиком (пунктирная рамка, бейдж «черновик»). Черновики сохраняются на холсте и в JSON проекта, но не проверяются, не участвуют в запуске и экспорте Python. В инспекторе блок включается в запуск или переводится обратно в черновики; активный блок, подключённый к черновику, получает понятную ошибку проверки. Запустить граф до узла-черновика нельзя.
-- Передача конкретных данных по связи: выбор столбцов чекбоксами; выбор строк — все, первые N, диапазон N со смещением или SQL-фильтр (DuckDB-условие WHERE). Настройки применяются до входа в целевой блок и входят в fingerprint.
-- Проверка схемы при редактировании: SQL-запросы выполняются в обёртке с ограничением до 500 строк (для SQL Server — через `sys.dm_exec_describe_first_result_set` без выполнения запроса), пустые/все-NULL колонки уточняются отдельным probe-запросом; трансформации — через DuckDB `DESCRIBE`.
-- Запуск всего графа, запуск до выбранного узла, отмена, перечитывание SQL-источников.
-- Кэш результатов по fingerprint: неизменённые узлы не пересчитываются.
-- Контрольная точка (Checkpoint): закрепляет снимок всего выше. Пины и снимки изолированы по проекту. Изменение графа выше помечает её устаревшей, но снимок используется до ручного «Пересчитать контрольную точку».
-- Метрики, preview первых строк с профилем колонок (уникальные, пропуски, min/max/avg через DuckDB `SUMMARIZE`) и выгрузкой всей таблицы узла в CSV (`GET /api/projects/{id}/nodes/{node}/preview.csv`, кнопка «Скачать CSV»), история запусков и сравнение метрик по запускам; из таблицы истории можно скачать Python-скрипт запуска (`GET /api/runs/{id}/script`) и открыть лог worker-процесса (`GET /api/runs/{id}/log`); завершённый запуск можно удалить из истории (`DELETE /api/runs/{id}`), активные запуски защищены (409), сохранённые модели и кэш остаются.
-- Экспорт самостоятельного Python-скрипта (DuckDB + pandas + scikit-learn + SQLAlchemy; для серверных БД нужен драйвер выбранной БД: `psycopg`, `pymssql`, `oracledb`, `pymysql`, `clickhouse-sqlalchemy` или `snowflake-sqlalchemy`; для DuckDB-источника дополнительно нужен `duckdb-engine`). Используемые файлы SQLite/DuckDB и артефакты сохранённых моделей встраиваются в скрипт, поэтому его можно переносить отдельно. Экспортированный скрипт принимает необязательный аргумент командной строки — каталог для результатов (по умолчанию `out`).
-- Сохранённые модели (joblib + метаданные) — общая библиотека: блок «Сохранённая модель» применяет их в другом пайплайне; удаление проекта-источника модели её не удаляет.
-- Важность признаков: для обученных моделей с `feature_importances_` или `coef_` в метаданные сохраняется нормализованная важность признаков (сумма 1); она доступна в `GET /api/models/{id}` (`feature_importance`) и показывается в карточке модели.
-- Метамодели: блок «Метамодель (ансамбль)» обучает stacking (метамодель поверх предсказаний базовых моделей, с CV) или voting (голосование/усреднение) из двух и более базовых моделей. Для voting классификации доступна стратегия `auto` / `soft` (требует вероятностей от всех базовых моделей) / `hard`. Требуется одинаковая задача у всех моделей; для stacking метамодель должна решать ту же задачу. Для stacking на обучающих данных считаются OOF-метрики ансамбля (`oof_metrics`: accuracy/f1 или rmse/mae/r2), они хранятся в метаданных, отдаются `GET /api/models/{id}` и показываются в карточке модели. Ансамбль сохраняется в библиотеку моделей и работает с блоками оценки, применения и API как обычная модель.
-- Дообучение: блок «Дообучение модели» принимает модель и новые данные. Режим `partial_fit` продолжает обучение инкрементальных моделей (SGD, MLP, Naive Bayes) порциями (`batch_size`, 0 — весь набор) и за несколько эпох (`epochs`, 1–100), режим `warm_start` включает warm_start и продолжает обучение моделей с этим параметром (MLP, Random Forest и др.), режим `refit` переобучает любую модель с теми же гиперпараметрами на новых данных. Признаки и целевая колонка берутся из метаданных модели; результат сохраняется в библиотеку как новая модель с увеличенной версией (`version`) и ссылкой на родителя (`parent_model_id`) при дообучении сохранённой модели; обе показываются в карточке и API.
-- REST API для сохранённых моделей: `GET /api/models/{id}` возвращает метаданные, признаки, seed, гиперпараметры, метрики, важность признаков и классы; `POST /api/models/{id}/predict` принимает один JSON-объект с признаками, список объектов или `{"records": [...]}` и возвращает `predictions`, а для классификации — `probabilities` (порядок классов в `classes`). В интерфейсе кнопка «Модели и API» показывает библиотеку моделей с поиском по имени/тегу/типу, метрики оценки модели (из связанного блока «Оценка модели» в том же запуске) и экспорт метаданных библиотеки (`GET /api/models/export/json`), пример запроса, готовые сниппеты curl / Python (requests) / JavaScript (fetch) с копированием, историю последних 5 проверок предсказаний в памяти, загрузку CSV/JSONL-файла для пакетного инференса с выгрузкой результата и позволяет проверить эндпоинт, скачать артефакт (`GET /api/models/{id}/download`), переименовать модель, задать описание и теги (`PATCH /api/models/{id}`), дублировать модель вместе с артефактом (`POST /api/models/{id}/duplicate`, кнопка «Дублировать»), либо удалить её вместе с артефактом (`DELETE /api/models/{id}`).
-- Интерактивная документация API: Swagger UI на `/docs`, ReDoc на `/redoc`, схема OpenAPI на `/openapi.json` (эндпоинты сгруппированы по тегам `system`, `projects`, `connections`, `models`, `runs`).
-- Пакетный инференс: `POST /api/models/{id}/predict/csv` принимает CSV или JSONL текстом (`Content-Type: text/csv` / `application/x-ndjson`) либо файлом в multipart-поле `file` (до 10000 строк, до 5 МБ) и возвращает CSV с исходными колонками, `prediction` и для классификации `proba_<класс>`. Пустые/NaN/Inf/нечисловые значения признаков отклоняются с ошибкой 400; в `detail.errors` перечисляются до 20 проблемных строк (`row` с 1, `feature`, `message`).
-- Загруженные модели кэшируются в памяти процесса (LRU до 8 моделей) с проверкой mtime/размера файла; при замене или удалении артефакта модель перечитывается.
-- Подключения: SQLite, DuckDB, PostgreSQL/Redshift (`psycopg`), MySQL/MariaDB (`pymysql`), Microsoft SQL Server (`pymssql`), Oracle (`oracledb`), ClickHouse (`clickhouse-sqlalchemy`) и Snowflake (`snowflake-sqlalchemy`). Подключение привязано к команде (`team_id` в `/api/connections`, выбор команды в диалоге подключений); список `/api/connections` фильтруется по доступным командам. Для SQLite/DuckDB пароль не нужен; для серверных БД укажите переменную окружения `MLSTUDIO_*`. Для серверных БД можно задать дополнительные параметры подключения JSON-объектом (например, `warehouse`/`role` для Snowflake или `service_name`/`sid` для Oracle); ключи, похожие на пароли/токены, запрещены. Пароль не хранится: указывается имя переменной окружения с префиксом `MLSTUDIO_` (например, `MLSTUDIO_DB_PASSWORD`), откуда его читает backend/скрипт. Подключение можно изменить без удаления (`PUT /api/connections/{id}`, кнопка «Изменить» в диалоге подключений) с сохранением id; fingerprint SQL-источника учитывает новый профиль подключения и инвалидирует кэш. Для SQLite/DuckDB в диалоге подключений есть кнопка «Проверить» (`POST /api/connections/{id}/test`): файл открывается только на чтение и проверяется `SELECT 1`.
+## Security
 
-## Блоки
+- Passwords use salted `scrypt`; sessions use random tokens in an `HttpOnly; SameSite=Strict` cookie, stored as SHA-256.
+- UI mutations require `X-CSRF-Token`; scripts can use session or personal API tokens with `Authorization: Bearer`.
+- Personal API tokens (`mlst_...`) are shown once, stored as SHA-256, can expire or be revoked, and cannot manage sessions, passwords or other tokens.
+- Login/setup rate limits, CSP and security headers, audit log with filters and CSV export.
+- Account modal: active sessions, per-session revocation, password change. Password change or user disable revokes sessions and API tokens.
+- Roles: global `admin`/`member`; team `owner`/`editor`/`viewer`. Projects, connections, saved models and external hosts are team-scoped.
+- Projects have optimistic versions (`?version=N`, `409` on conflict) and a 120-second edit lock.
+- External hosts use SSH keys/agent only, `BatchMode=yes`, strict `known_hosts`; no arbitrary shell commands in the UI.
 
-- **Источники данных**: `SQL-запрос`, `Сохранённая модель`.
-- **Подготовка данных**: `Фильтр`, `Вычисляемая колонка`, `Удалить пропуски`, `Заполнить пропуски` (mean/median/mode/constant), `Кодирование категорий` (DENSE_RANK, NULL сохраняется), `Переименование колонок`.
-- **Совмещение и выборка**: `JOIN таблиц`, `Группировка и агрегация`, `Объединение UNION ALL`, `Выборка строк` (random %, первые строки %, диапазон дат), `Сортировка`.
-- **Модели и оценка**: `Разделение Train / Test`, `Обучение модели`, `Метамодель (ансамбль)`, `Дообучение модели`, `Оценка модели`, `Применение модели`.
-- Блок «Применение модели» пишет предсказания в Parquet-выход узла (доступен в preview) и при заполненном поле пути дополнительно сохраняет таблицу в SQLite (таблица из поля `sqlite_table`, по умолчанию `predictions`, перезапись при повторе).
-- **Служебные**: `Контрольная точка` (Checkpoint).
+## Features
 
-Модели (32): регрессия — LinearRegression, Ridge, Lasso, ElasticNet, SGDRegressor, HuberRegressor, BayesianRidge, DecisionTreeRegressor, RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor, HistGradientBoostingRegressor, AdaBoostRegressor, KNeighborsRegressor, SVR, LinearSVR, MLPRegressor; классификация — LogisticRegression, SGDClassifier, DecisionTreeClassifier, RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier, AdaBoostClassifier, KNeighborsClassifier, SVC, LinearSVC, GaussianNB, MLPClassifier, LDA, QDA. Гиперпараметры задаются JSON-объектом.
+- **Projects**: create, rename, duplicate, search, filter by team, delete, move between teams with automatic transfer of unshared connections/models, JSON export/import (`mlstudio.project` v1), standalone Python export.
+- **Editor**: SQL sources → transforms → train/evaluate/apply; draft blocks excluded from validation, runs and export; row/column selection on edges; drafts and runs cached by fingerprint; checkpoints; previews with column profiles and CSV download.
+- **Runs**: whole graph or up to a selected node, cancel, re-read sources, history, metric comparison, run script and worker log download.
+- **Models**: 32 sklearn regressors/classifiers, stacking/voting ensembles, fine-tuning (`partial_fit`, `warm_start`, `refit`), feature importance, saved model library, REST prediction and CSV/JSONL batch inference.
+- **Collaboration**: teams and roles, project comments, project activity feed, audit log, four UI themes (dark, light, warm, cold).
+- **Connections**: SQLite, DuckDB, PostgreSQL/Redshift, MySQL/MariaDB, SQL Server, Oracle, ClickHouse, Snowflake. Database passwords are referenced by `MLSTUDIO_*` environment variable name and never stored.
 
-Метрики: accuracy, precision, recall, F1, ROC-AUC (только бинарная классификация и только если модель умеет `predict_proba`); RMSE, MAE, R². Колонка `<prediction>_proba` добавляется только для моделей с вероятностями (например, `LinearSVC` её не создаёт); для бинарной классификации это вероятность положительного класса, для многоклассовой — максимальная вероятность предсказанного класса.
+### Blocks
 
-## Как устроено исполнение
+- **Sources**: SQL query, saved model.
+- **Preparation**: filter, computed column, drop/fill missing, encode categories, rename columns.
+- **Combine/resample**: join, group and aggregate, union, sample, sort.
+- **ML**: train/test split, train model, ensemble, fine-tune, evaluate, apply.
+- **Utility**: checkpoint.
 
-- Каждый блок компилируется в Python-функцию. Таблицы между узлами — Parquet, модели — joblib + `.meta.json`, метрики — `.metrics.json`.
-- Runtime выполняет те же сгенерированные функции, что попадают в экспорт. Кэш подменяет вызов чтением готового результата.
-- Fingerprint узла = версия блока + параметры + fingerprint входов + выбранные на рёбрах колонки и правила отбора строк.
-- Fingerprint SQL-источника учитывает параметры подключения (тип, хост, порт, базу, пользователя, `password_env`, `options`) — пересоздание подключения с тем же id инвалидирует кэш. «Перечитать источники» добавляет nonce в fingerprint источников, инвалидируя зависимые узлы. Fingerprint узла «Сохранённая модель» учитывает mtime/размер файла модели: замена артефакта инвалидирует кэш модели и зависимых узлов; отсутствие артефакта даёт понятную ошибку валидации.
-- Пайплайн запускается в отдельном процессе-worker (`python -m mlstudio.worker <run_id>`), API получает статусы опросом. При старте сервера запуски `running` (или `queued` с pid) без живого worker-процесса помечаются `failed`, их незавершённые узлы — `failed`, чтобы история не застревала; только что созданный `queued`-запуск без pid остаётся доступным для отмены.
-- Метаданные: SQLite (`data/app.db`). Файлы: `data/cache/`, `data/checkpoints/<project>/<node>/`, `data/artifacts/models/`, `data/runs/<id>/pipeline.py`.
+### Models
 
-## Структура
+Regression: LinearRegression, Ridge, Lasso, ElasticNet, SGDRegressor, HuberRegressor, BayesianRidge, DecisionTreeRegressor, RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor, HistGradientBoostingRegressor, AdaBoostRegressor, KNeighborsRegressor, SVR, LinearSVR, MLPRegressor.
 
-```
-backend/src/mlstudio/
-  blocks.py     описания блоков, параметры, SQL, схемы
-  graph.py      модель графа, валидация, топологическая сортировка
-  planner.py    fingerprint, кэш, checkpoint-план
-  compiler.py   генерация читаемого Python
-  worker.py     выполнение запуска и запись результатов
-  storage.py    SQLite, файлы, демо-данные
-  project_io.py экспорт/импорт проекта в JSON
-  main.py       FastAPI API и раздача frontend
-frontend/src/
-  App.tsx       проекты, редактор, инспектор, результаты, история
-  api.ts        типы и HTTP-клиент
-  styles.css
-backend/tests/test_pipeline.py
-backend/tests/test_project_io.py
-backend/tests/test_encoding.py
-docs/screenshots/
+Classification: LogisticRegression, SGDClassifier, DecisionTreeClassifier, RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier, AdaBoostClassifier, KNeighborsClassifier, SVC, LinearSVC, GaussianNB, MLPClassifier, LDA, QDA.
+
+Metrics: accuracy, precision, recall, F1, ROC-AUC; RMSE, MAE, R².
+
+## API
+
+Interactive docs: `/docs`, `/redoc`, schema at `/openapi.json`.
+
+```sh
+curl -X POST http://127.0.0.1:8000/api/models/<model_id>/predict \
+  -H "Authorization: Bearer mlst_..." \
+  -H "Content-Type: application/json" \
+  -d '{"records": [{"feature1": 1.5, "feature2": 0.2}]}'
 ```
 
-## Тесты
+## Execution and storage
+
+- Each block compiles to Python; tables are Parquet, models are joblib + `.meta.json`, metrics are `.metrics.json`.
+- Runs execute in a worker process (`python -m mlstudio.worker <run_id>`); the API polls status.
+- Metadata: `data/app.db`. Files: `data/cache/`, `data/checkpoints/`, `data/artifacts/models/`, `data/runs/<id>/`.
+- Exported scripts use DuckDB, pandas, scikit-learn and SQLAlchemy. SQLite/DuckDB files and model artifacts are embedded. Server DB sources need the matching driver and network access.
+
+## Tests
 
 ```sh
 uv run pytest -q
+cd frontend && npx tsc --noEmit && npm run build
 ```
 
-Покрыты: демо-пайплайн, кэш, инвалидация (включая смену профиля подключения и параметров рёбер), checkpoint (stale/refresh, изоляция по проектам), применение сохранённой модели и её встраивание в экспорт, API, preview, экспорт и запуск экспортированного скрипта, JSON-экспорт/импорт проектов, безопасность подключений, кодирование категорий, отбор строк и колонок на рёбрах, DuckDB-источник и пустые выборки, сортировка/переименование, SVC/LinearSVC и вероятности, расширенный список БД, метамодели stacking/voting (включая soft/hard стратегии), дообучение partial_fit/refit и защита от новых классов, REST API инференса моделей, пакетный CSV/JSONL-инференс, версии моделей при дообучении, переименование, описание/теги, важность признаков, OOF-метрики stacking, stacking-регрессия, инвалидация кэша при замене модели-источника, сохранение предсказаний в SQLite, удаление и LRU-кэш загруженных моделей.
+## Limitations
 
-## Ограничения MVP и планы
-
-- Команды и роли: глобальные роли `admin`/`member`, роли в команде `owner`/`editor`/`viewer`. Проекты, подключения и сохранённые модели принадлежат команде; проекты также имеют владельца. Оптимистическая версия графа (`?version=N`, ответ 409 при устаревшей версии) и мягкая блокировка редактирования на 120 с (продлевается, пока редактор открыт). Наблюдатель читает проекты, подключения, модели и запуски и может вызывать инференс, но не меняет граф, подключения, модели и не запускает пайплайны. Управление командами, пользователями и журналом аудита — в модалке «Команды» (администратор и владелец команды). Журнал `/api/audit` поддерживает фильтры `q`, `actor`, `action` и выгрузку CSV (`/api/audit/export.csv` с теми же фильтрами). В аудит пишутся создание/переименование/дублирование/удаление/импорт/экспорт проекта, сохранение графа (версия и число узлов/рёбер), запуск/отмена/удаление запуска, изменение/дублирование/удаление модели.
-- Признаки моделей — числовые/логические; для категорий есть блок `Кодирование категорий` (DENSE_RANK). One-hot и произвольный Python-блок в планах. Коды категорий зависят от данных: для нового набора данных они могут не совпасть с обучающими.
-- Нет CV/подбора гиперпараметров, serving по API, расписаний, мониторинга дрейфа.
-- Единый бинарник и Windows — позже; сейчас один `run.sh` на Linux.
-- Серверные БД в экспортированном скрипте требуют доступного драйвера и сетевого доступа к БД; для DuckDB-источника нужен `duckdb-engine`. Файлы SQLite/DuckDB и модели встраиваются автоматически.
+- Model features must be numeric/boolean; encode categories first. Category codes depend on the training data.
+- No CV/hyperparameter tuning, schedules, drift monitoring or built-in TLS.
+- Linux only (`run.sh`).
