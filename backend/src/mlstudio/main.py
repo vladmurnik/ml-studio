@@ -445,6 +445,22 @@ def create_app(store: Store | None = None) -> FastAPI:
         return user.get("role") == "admin"
 
 
+    def _audit_event(
+        request: Request,
+        action: str,
+        target: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        user = getattr(request.state, "user", None) or {}
+        store.add_audit(
+            user.get("username"),
+            action,
+            target=target,
+            detail=detail,
+            ip=client_ip(request.scope),
+        )
+
+
     def _team_role(request: Request, team_id: str, allowed: tuple[str, ...] | None = None) -> str:
         user = _request_user(request)
         if _is_admin(user):
@@ -1300,6 +1316,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         _team_role(request, team_id, ("owner", "editor"))
         name = body.name.strip() or "Новый проект"
         project = store.create_project(name, team_id=team_id, owner_id=user["id"])
+        _audit_event(request, "project.created", project["id"], f"{name} team={team_id}")
         return {"project": _project_view(project, request), "validation": validate_project(project)}
 
     @app.get("/api/projects/{project_id}", tags=["projects"], summary="Получить проект и валидацию")
@@ -1329,13 +1346,20 @@ def create_app(store: Store | None = None) -> FastAPI:
                 f"Проект изменён другим участником (актуальная версия {current.get('version', 1)}). Обновите страницу.",
             )
         validation = validate_project(updated)
+        _audit_event(
+            request, "project.graph_updated", project_id,
+            f"version={updated.get('version')} nodes={len(graph.nodes)} edges={len(graph.edges)}",
+        )
         return {"project": _project_view(updated, request), "validation": validation}
 
     @app.patch("/api/projects/{project_id}", tags=["projects"], summary="Переименовать проект")
     def rename_project(project_id: str, body: RenameBody, request: Request) -> dict[str, Any]:
         project = project_or_404(project_id)
         _require_project_role(request, project)
-        project = store.rename_project(project_id, body.name.strip() or "Проект")
+        new_name = body.name.strip() or "Проект"
+        previous_name = project.get("name", "")
+        project = store.rename_project(project_id, new_name)
+        _audit_event(request, "project.renamed", project_id, f"{previous_name} -> {new_name}")
         return {"project": _project_view(project, request)}  # type: ignore[arg-type]
 
     @app.post("/api/projects/{project_id}/duplicate", tags=["projects"], summary="Дублировать проект")
@@ -1344,6 +1368,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         _require_project_role(request, project)
         user = _request_user(request)
         project = store.duplicate_project(project_id, body.name if body else None, owner_id=user["id"])
+        _audit_event(request, "project.duplicated", project["id"], f"source={project_id}")
         return {"project": _project_view(project, request), "validation": validate_project(project)}  # type: ignore[arg-type]
 
     @app.delete("/api/projects/{project_id}", tags=["projects"], summary="Удалить проект")
@@ -1351,6 +1376,10 @@ def create_app(store: Store | None = None) -> FastAPI:
         project = project_or_404(project_id)
         _require_project_role(request, project, ("owner",))
         store.delete_project(project_id)
+        _audit_event(
+            request, "project.deleted", project_id,
+            f"{project.get('name', '')} team={project.get('team_id') or 'default'}",
+        )
         return {"ok": True}
 
     @app.post("/api/projects/{project_id}/lock", tags=["projects"], summary="Занять блокировку редактирования")
@@ -1398,6 +1427,10 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         project = result.get("project") or {}
         if project.get("id"):
+            _audit_event(
+                request, "project.imported", project["id"],
+                f"{project.get('name', '')} team={target_team}",
+            )
             result["project"] = _project_view(project_or_404(project["id"]), request)
         return result
 
@@ -1592,6 +1625,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(404, str(exc)) from exc
         if not created:
             raise HTTPException(404, "Модель не найдена")
+        _audit_event(request, "model.duplicated", created["id"], f"source={model_id} name={created['name']}")
         return {"model": {"id": created["id"], "name": created["name"]}}
 
     @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание и теги")
@@ -1634,6 +1668,8 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(400, "Нет полей для обновления")
         updated = store.get_model(model_id)
         meta = (updated or {}).get("meta") or {}
+        changed = ",".join(sorted(fields & {"name", "description", "tags"}))
+        _audit_event(request, "model.updated", model_id, f"fields={changed} name={(updated or {}).get('name', '')}")
         return {
             "ok": True,
             "id": model_id,
@@ -1646,8 +1682,10 @@ def create_app(store: Store | None = None) -> FastAPI:
     def delete_model(model_id: str, request: Request) -> dict[str, Any]:
         _require_contributor(request)
         _model_for_user(request, model_id, ("owner", "editor"))
+        record = store.get_model(model_id) or {}
         if not store.delete_model(model_id):
             raise HTTPException(404, "Модель не найдена")
+        _audit_event(request, "model.deleted", model_id, f"name={record.get('name', '')}")
         return {"ok": True}
 
     @app.post(
@@ -1771,6 +1809,10 @@ def create_app(store: Store | None = None) -> FastAPI:
             refresh_checkpoints=body.refresh_checkpoints,
         )
         run_id = run["id"]
+        _audit_event(
+            request, "run.started", run_id,
+            f"project={project_id} target={body.target_node_id or 'all'} refresh_sources={bool(body.refresh_sources)} refresh_checkpoints={bool(body.refresh_checkpoints)}",
+        )
         run_dir = store.run_dir(run_id)
         log_path = run_dir / "worker.log"
         env = os.environ.copy()
@@ -1820,6 +1862,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                 except Exception:
                     pass
         store.update_run(run_id, status="cancelled", finished_at=now_iso(), error="Остановлено пользователем")
+        _audit_event(request, "run.cancelled", run_id, f"project={run['project_id']}")
         for nid, node in run["nodes"].items():
             if node["status"] in ("pending", "running"):
                 store.update_run_node(run_id, nid, status="cancelled")
@@ -1865,6 +1908,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(409, str(exc)) from exc
         if not deleted:
             raise HTTPException(404, "Запуск не найден")
+        _audit_event(request, "run.deleted", run_id, f"project={run['project_id']}")
         return {"ok": True}
 
     @app.get("/api/projects/{project_id}/runs", tags=["runs"], summary="История запусков")
@@ -2006,6 +2050,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         if not validation["ok"]:
             raise HTTPException(400, {"message": "Граф невалиден", "errors": validation["errors"]})
         code = compile_graph(graph, validation, store)["code"]
+        _audit_event(request, "project.exported_python", project_id, f"bytes={len(code.encode('utf-8'))}")
         filename = f"ml_pipeline_{project_id}.py"
         return Response(
             content=code,
@@ -2022,6 +2067,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         if structural:
             raise HTTPException(400, {"message": "Граф структурно невалиден", "errors": structural})
         document = export_project_document(store, project)
+        _audit_event(request, "project.exported_json", project_id, f"version={document.get('version')}")
         filename = f"mlstudio_project_{project_id}.json"
         return JSONResponse(
             content=document,
