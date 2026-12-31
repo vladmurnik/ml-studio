@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, AuditEvent, DirectoryUser, errorMessage, formatTime, TeamInfo, TeamMember } from "../../api";
+import { api, AuditEvent, DirectoryUser, errorMessage, formatTime, TeamInfo, TeamInvite, TeamMember } from "../../api";
 import { useAuth } from "../../AuthGate";
+import { useI18n } from "../../i18n";
 
 type Tab = "teams" | "users" | "audit";
-const ROLE_LABEL: Record<string, string> = { owner: "владелец", editor: "редактор", viewer: "наблюдатель" };
-
 export default function TeamsModal({ onClose, onChanged }: { onClose: () => void; onChanged?: () => void }) {
+  const { t, plural, roleLabel } = useI18n();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const [tab, setTab] = useState<Tab>("teams");
@@ -29,6 +29,13 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
   const [auditQuery, setAuditQuery] = useState("");
   const [auditActor, setAuditActor] = useState("");
   const [auditAction, setAuditAction] = useState("");
+  const [invites, setInvites] = useState<TeamInvite[]>([]);
+  const [invitesError, setInvitesError] = useState("");
+  const [inviteRole, setInviteRole] = useState("editor");
+  const [inviteDays, setInviteDays] = useState("7");
+  const [createdInviteToken, setCreatedInviteToken] = useState("");
+  const [inviteCopyStatus, setInviteCopyStatus] = useState("");
+  const [invitesLoading, setInvitesLoading] = useState(false);
 
   const loadTeams = useCallback(async () => {
     const list = await api<TeamInfo[]>("/api/teams");
@@ -111,40 +118,90 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
   const currentTeam = teams.find((t) => t.id === selectedTeam);
   const canManage = isAdmin || currentTeam?.my_role === "owner";
 
+  const loadInvites = useCallback(async (teamId: string) => {
+    if (!teamId) {
+      setInvites([]);
+      return;
+    }
+    setInvitesLoading(true);
+    try {
+      setInvites(await api<TeamInvite[]>(`/api/teams/${teamId}/invites`));
+      setInvitesError("");
+    } catch (e) {
+      setInvites([]);
+      setInvitesError(errorMessage(e));
+    } finally {
+      setInvitesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setCreatedInviteToken("");
+    setInviteCopyStatus("");
+    if (!canManage || !selectedTeam) {
+      setInvites([]);
+      setInvitesError("");
+      return;
+    }
+    loadInvites(selectedTeam);
+  }, [canManage, selectedTeam, loadInvites]);
+
+  const inviteLink = createdInviteToken
+    ? `${window.location.origin}/?invite=${encodeURIComponent(createdInviteToken)}`
+    : "";
+
+  const copyInviteLink = async () => {
+    if (!inviteLink) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error(t("common.clipboardUnavailable"));
+      await navigator.clipboard.writeText(inviteLink);
+      setInviteCopyStatus(t("teams.inviteCopied"));
+    } catch (e) {
+      setInviteCopyStatus(t("common.copyFailed", { msg: errorMessage(e) }));
+    }
+  };
+
+  const inviteState = (inv: TeamInvite) => {
+    if (inv.revoked_at) return t("teams.inviteRevoked");
+    if (inv.used_at) return t("teams.inviteUsed");
+    if (inv.expires_at && new Date(inv.expires_at).getTime() < Date.now()) return t("teams.inviteExpired");
+    return t("teams.inviteActive");
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal wide teams-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Команды и доступ</h3>
-            <p className="modal-subtitle">Участники, роли и журнал действий администратора.</p>
+            <h3>{t("teams.title")}</h3>
+            <p className="modal-subtitle">{t("teams.subtitle")}</p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>
             ×
           </button>
         </div>
         <div className="tabs-row">
-          <button className={tab === "teams" ? "tab active" : "tab"} onClick={() => setTab("teams")}>Команды</button>
-          {isAdmin && <button className={tab === "users" ? "tab active" : "tab"} onClick={() => setTab("users")}>Пользователи</button>}
-          {isAdmin && <button className={tab === "audit" ? "tab active" : "tab"} onClick={() => { setTab("audit"); }}>Аудит</button>}
+          <button className={tab === "teams" ? "tab active" : "tab"} onClick={() => setTab("teams")}>{t("teams.tabTeams")}</button>
+          {isAdmin && <button className={tab === "users" ? "tab active" : "tab"} onClick={() => setTab("users")}>{t("teams.tabUsers")}</button>}
+          {isAdmin && <button className={tab === "audit" ? "tab active" : "tab"} onClick={() => { setTab("audit"); }}>{t("teams.tabAudit")}</button>}
         </div>
         {(error || notice) && <div className={`box ${error ? "error" : "ok"}`}>{error || notice}</div>}
 
         {tab === "teams" && (
           <div className="teams-layout">
             <div className="teams-side">
-              <div className="section-title">Команды</div>
+              <div className="section-title">{t("teams.tabTeams")}</div>
               <div className="team-list">
-                {teams.map((t) => (
+                {teams.map((team) => (
                   <button
-                    key={t.id}
-                    className={`team-item ${t.id === selectedTeam ? "selected" : ""}`}
-                    onClick={() => setSelectedTeam(t.id)}
+                    key={team.id}
+                    className={`team-item ${team.id === selectedTeam ? "selected" : ""}`}
+                    onClick={() => setSelectedTeam(team.id)}
                   >
-                    <span className="team-item-name">{t.name}</span>
+                    <span className="team-item-name">{team.name}</span>
                     <span className="team-item-meta">
-                      {ROLE_LABEL[t.my_role || ""] || t.my_role}
-                      {typeof t.member_count === "number" ? ` · ${t.member_count} чел.` : ""}
+                      {roleLabel(team.my_role || "") || team.my_role}
+                      {typeof team.member_count === "number" ? ` · ${plural("people", team.member_count)}` : ""}
                     </span>
                   </button>
                 ))}
@@ -154,7 +211,7 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                   <input
                     value={newTeam}
                     onChange={(e) => setNewTeam(e.target.value)}
-                    placeholder="Название новой команды"
+                    placeholder={t("teams.createPlaceholder")}
                   />
                   <button
                     className="small primary"
@@ -166,14 +223,14 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                           body: JSON.stringify({ name: newTeam }),
                         });
                         setNewTeam("");
-                        setNotice(`Команда «${created.name}» создана`);
+                        setNotice(t("teams.created", { name: created.name }));
                         await loadTeams();
                         setSelectedTeam(created.id);
                         onChanged?.();
                       })
                     }
                   >
-                    Создать
+                    {t("teams.create")}
                   </button>
                 </div>
               )}
@@ -186,8 +243,8 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                     <div>
                       <div className="section-title">{currentTeam.name}</div>
                       <div className="muted small">
-                        Ваша роль: {ROLE_LABEL[currentTeam.my_role || ""] || currentTeam.my_role}
-                        {typeof currentTeam.project_count === "number" ? ` · проектов: ${currentTeam.project_count}` : ""}
+                        {t("teams.yourRole", { role: roleLabel(currentTeam.my_role || "") || currentTeam.my_role || "" })}
+                        {typeof currentTeam.project_count === "number" ? t("teams.projectsSuffix", { count: currentTeam.project_count }) : ""}
                       </div>
                     </div>
                     {isAdmin && currentTeam.id !== "default" && (
@@ -195,16 +252,16 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                         className="small danger"
                         disabled={busy}
                         onClick={() => {
-                          if (!window.confirm(`Удалить команду «${currentTeam.name}»? Проекты перейдут в «Общую команду».`)) return;
+                          if (!window.confirm(t("teams.deleteConfirm", { name: currentTeam.name }))) return;
                           run(async () => {
                             await api(`/api/teams/${currentTeam.id}`, { method: "DELETE" });
                             setSelectedTeam("default");
-                            setNotice("Команда удалена");
+                            setNotice(t("teams.deleted"));
                             await refreshAll();
                           });
                         }}
                       >
-                        Удалить команду
+                        {t("teams.deleteTeam")}
                       </button>
                     )}
                   </div>
@@ -230,26 +287,26 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                               })
                             }
                           >
-                            <option value="owner">владелец</option>
-                            <option value="editor">редактор</option>
-                            <option value="viewer">наблюдатель</option>
+                            <option value="owner">{roleLabel("owner")}</option>
+                            <option value="editor">{roleLabel("editor")}</option>
+                            <option value="viewer">{roleLabel("viewer")}</option>
                           </select>
                         ) : (
-                          <span className="muted small">{ROLE_LABEL[m.role] || m.role}</span>
+                          <span className="muted small">{roleLabel(m.role) || m.role}</span>
                         )}
                         {canManage && (
                           <button
                             className="ghost small danger-text"
                             disabled={busy}
                             onClick={() => {
-                              if (!window.confirm(`Удалить ${m.username} из команды?`)) return;
+                              if (!window.confirm(t("teams.removeConfirm", { name: m.username }))) return;
                               run(async () => {
                                 await api(`/api/teams/${selectedTeam}/members/${m.user_id}`, { method: "DELETE" });
                                 await refreshAll();
                               });
                             }}
                           >
-                            Убрать
+                            {t("teams.remove")}
                           </button>
                         )}
                       </div>
@@ -258,7 +315,7 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                   {canManage && (
                     <div className="member-add">
                       <select value={addUser} onChange={(e) => setAddUser(e.target.value)}>
-                        <option value="">Выберите пользователя…</option>
+                        <option value="">{t("teams.selectUser")}</option>
                         {directory
                           .filter((u) => !members.some((m) => m.user_id === u.id))
                           .map((u) => (
@@ -266,9 +323,9 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                           ))}
                       </select>
                       <select value={addRole} onChange={(e) => setAddRole(e.target.value)}>
-                        <option value="editor">редактор</option>
-                        <option value="viewer">наблюдатель</option>
-                        <option value="owner">владелец</option>
+                        <option value="editor">{roleLabel("editor")}</option>
+                        <option value="viewer">{roleLabel("viewer")}</option>
+                        <option value="owner">{roleLabel("owner")}</option>
                       </select>
                       <button
                         className="small primary"
@@ -283,13 +340,109 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                           })
                         }
                       >
-                        Добавить
+                        {t("teams.add")}
                       </button>
+                    </div>
+                  )}
+                  {canManage && (
+                    <div className="invite-section">
+                      <div className="section-title">{t("teams.invitesTitle")}</div>
+                      <div className="muted small">{t("teams.invitesHint")}</div>
+                      {invitesError && <div className="box error">{invitesError}</div>}
+                      <div className="invite-create">
+                        <select
+                          value={inviteRole}
+                          onChange={(e) => setInviteRole(e.target.value)}
+                          aria-label={t("teams.inviteRole")}
+                        >
+                          <option value="editor">{roleLabel("editor")}</option>
+                          <option value="viewer">{roleLabel("viewer")}</option>
+                          <option value="owner">{roleLabel("owner")}</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={inviteDays}
+                          onChange={(e) => setInviteDays(e.target.value)}
+                          aria-label={t("teams.inviteDays")}
+                        />
+                        <button
+                          className="small primary"
+                          disabled={busy || !Number(inviteDays) || Number(inviteDays) < 1 || Number(inviteDays) > 365}
+                          onClick={() => {
+                            run(async () => {
+                              const res = await api<{ token: string; invite: TeamInvite; id: string }>(
+                                `/api/teams/${selectedTeam}/invites`,
+                                {
+                                  method: "POST",
+                                  body: JSON.stringify({ role: inviteRole, expires_in_days: Number(inviteDays) || 7 }),
+                                }
+                              );
+                              setCreatedInviteToken(res.token);
+                              setInviteCopyStatus("");
+                              setNotice(t("teams.inviteCreated"));
+                              await loadInvites(selectedTeam);
+                            });
+                          }}
+                        >
+                          {t("teams.inviteCreate")}
+                        </button>
+                      </div>
+                      {createdInviteToken && (
+                        <div className="token-created">
+                          <div className="muted small">{t("teams.inviteLinkHint")}</div>
+                          <div className="token-created-row">
+                            <input
+                              readOnly
+                              value={inviteLink}
+                              onFocus={(e) => e.target.select()}
+                              aria-label={t("teams.inviteLinkAria")}
+                            />
+                            <button type="button" className="primary small" onClick={copyInviteLink}>
+                              {t("account.copy")}
+                            </button>
+                          </div>
+                          {inviteCopyStatus && <div className="muted small">{inviteCopyStatus}</div>}
+                        </div>
+                      )}
+                      <div className="member-list">
+                        {invitesLoading && <div className="muted small">{t("common.loading")}</div>}
+                        {!invitesLoading && !invites.length && (
+                          <div className="muted small">{t("teams.invitesEmpty")}</div>
+                        )}
+                        {invites.map((inv) => (
+                          <div className="member-row" key={inv.id}>
+                            <div className="member-who">
+                              <span className={`role-badge role-${inv.role}`}>{roleLabel(inv.role) || inv.role}</span>
+                              <span className="muted small">{formatTime(inv.created_at)}</span>
+                              <span className="muted small">{inviteState(inv)}</span>
+                            </div>
+                            <span className="muted small">{t("teams.inviteExpires", { time: formatTime(inv.expires_at) })}</span>
+                            {!inv.revoked_at && !inv.used_at && (
+                              <button
+                                className="ghost small danger-text"
+                                disabled={busy}
+                                onClick={() => {
+                                  if (!window.confirm(t("teams.inviteRevokeConfirm"))) return;
+                                  run(async () => {
+                                    await api(`/api/teams/${selectedTeam}/invites/${inv.id}`, { method: "DELETE" });
+                                    setNotice(t("teams.inviteRevokedNotice"));
+                                    await loadInvites(selectedTeam);
+                                  });
+                                }}
+                              >
+                                {t("teams.inviteRevoke")}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </>
               ) : (
-                <div className="muted">Выберите команду.</div>
+                <div className="muted">{t("teams.selectTeam")}</div>
               )}
             </div>
           </div>
@@ -297,35 +450,35 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
 
         {tab === "users" && isAdmin && (
           <div className="users-tab">
-            <div className="section-title">Новый пользователь</div>
+            <div className="section-title">{t("teams.newUser")}</div>
             <div className="form-grid">
               <label className="field">
-                <span className="field-label">Логин</span>
+                <span className="field-label">{t("auth.username")}</span>
                 <input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="developer" />
               </label>
               <label className="field">
-                <span className="field-label">Пароль (минимум 10 символов)</span>
+                <span className="field-label">{t("teams.passwordLabel")}</span>
                 <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" />
               </label>
               <label className="field">
-                <span className="field-label">Глобальная роль</span>
+                <span className="field-label">{t("teams.globalRole")}</span>
                 <select value={newGlobalRole} onChange={(e) => setNewGlobalRole(e.target.value)}>
-                  <option value="member">участник</option>
-                  <option value="admin">администратор</option>
+                  <option value="member">{t("teams.roleMember")}</option>
+                  <option value="admin">{t("teams.roleAdmin")}</option>
                 </select>
               </label>
               <label className="field">
-                <span className="field-label">Команда</span>
+                <span className="field-label">{t("common.team")}</span>
                 <select value={newUserTeam} onChange={(e) => setNewUserTeam(e.target.value)}>
-                  {teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
                 </select>
               </label>
               <label className="field">
-                <span className="field-label">Роль в команде</span>
+                <span className="field-label">{t("teams.teamRole")}</span>
                 <select value={newTeamRole} onChange={(e) => setNewTeamRole(e.target.value)}>
-                  <option value="editor">редактор</option>
-                  <option value="viewer">наблюдатель</option>
-                  <option value="owner">владелец</option>
+                  <option value="editor">{roleLabel("editor")}</option>
+                  <option value="viewer">{roleLabel("viewer")}</option>
+                  <option value="owner">{roleLabel("owner")}</option>
                 </select>
               </label>
             </div>
@@ -346,15 +499,15 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                   });
                   setNewUsername("");
                   setNewPassword("");
-                  setNotice("Пользователь создан");
+                  setNotice(t("teams.userCreated"));
                   await refreshAll();
                 })
               }
             >
-              Создать пользователя
+              {t("teams.createUser")}
             </button>
 
-            <div className="section-title">Пользователи</div>
+            <div className="section-title">{t("teams.users")}</div>
             <div className="member-list">
               {users.map((u) => (
                 <div className="member-row" key={u.id}>
@@ -362,7 +515,7 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                     <span className="user-avatar small">{u.username.slice(0, 1).toUpperCase()}</span>
                     <span>{u.username}</span>
                     {u.role === "admin" && <span className="role-badge">admin</span>}
-                    {u.disabled && <span className="pill">отключён</span>}
+                    {u.disabled && <span className="pill">{t("teams.disabled")}</span>}
                   </div>
                   <button
                     className="ghost small"
@@ -377,7 +530,7 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                       })
                     }
                   >
-                    {u.disabled ? "Включить" : "Отключить"}
+                    {u.disabled ? t("teams.enable") : t("teams.disable")}
                   </button>
                 </div>
               ))}
@@ -388,11 +541,11 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
         {tab === "audit" && isAdmin && (
           <div className="audit-tab">
             <div className="section-heading">
-              <div className="section-title">Последние действия</div>
+              <div className="section-title">{t("teams.auditTitle")}</div>
               <div className="audit-tools">
-                <button className="ghost small" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>Обновить</button>
+                <button className="ghost small" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>{t("common.refresh")}</button>
                 <a className="audit-export" href={`/api/audit/export.csv?${auditParams().replace("limit=200&", "")}`} download>
-                  Скачать CSV
+                  {t("common.downloadCsv")}
                 </a>
               </div>
             </div>
@@ -400,28 +553,28 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
               <input
                 value={auditQuery}
                 onChange={(e) => setAuditQuery(e.target.value)}
-                placeholder="Поиск по цели, деталям, IP…"
+                placeholder={t("teams.auditSearchPlaceholder")}
                 onKeyDown={(e) => { if (e.key === "Enter") loadAudit().catch((err) => setError(errorMessage(err))); }}
               />
               <input
                 value={auditActor}
                 onChange={(e) => setAuditActor(e.target.value)}
-                placeholder="Автор"
+                placeholder={t("teams.auditActorPlaceholder")}
                 onKeyDown={(e) => { if (e.key === "Enter") loadAudit().catch((err) => setError(errorMessage(err))); }}
               />
               <select value={auditAction} onChange={(e) => setAuditAction(e.target.value)}>
-                <option value="">Все действия</option>
-                <option value="auth.">Вход и пароли</option>
-                <option value="user.">Пользователи</option>
-                <option value="team.">Команды</option>
-                <option value="project.">Проекты</option>
-                <option value="host.">Машины</option>
+                <option value="">{t("teams.auditAllActions")}</option>
+                <option value="auth.">{t("teams.auditAuth")}</option>
+                <option value="user.">{t("teams.tabUsers")}</option>
+                <option value="team.">{t("teams.tabTeams")}</option>
+                <option value="project.">{t("teams.auditProjects")}</option>
+                <option value="host.">{t("common.hosts")}</option>
                 <option value="api.post">API POST</option>
                 <option value="api.put">API PUT</option>
                 <option value="api.patch">API PATCH</option>
                 <option value="api.delete">API DELETE</option>
               </select>
-              <button className="small primary" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>Найти</button>
+              <button className="small primary" onClick={() => loadAudit().catch((e) => setError(errorMessage(e)))}>{t("teams.auditFind")}</button>
             </div>
             <div className="audit-list">
               {audit.map((e) => (
@@ -432,7 +585,7 @@ export default function TeamsModal({ onClose, onChanged }: { onClose: () => void
                   <span className="audit-target" title={`${e.target || ""} ${e.detail || ""}`}>{e.target}{e.detail ? ` · ${e.detail}` : ""}</span>
                 </div>
               ))}
-              {!audit.length && <div className="muted">Записей пока нет.</div>}
+              {!audit.length && <div className="muted">{t("teams.auditEmpty")}</div>}
             </div>
           </div>
         )}

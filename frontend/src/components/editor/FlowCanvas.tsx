@@ -11,16 +11,18 @@ import {
 } from "@xyflow/react";
 import { BlockDef, Validation } from "../../api";
 import { Icon } from "../ui";
-import { categoryMeta, plural, statusLabel } from "../../lib/graph";
+import { categoryMeta, edgeLabel } from "../../lib/graph";
+import { useI18n } from "../../i18n";
 
 const DeleteBlockContext = createContext<(nodeId: string) => void>(() => {});
 
 function BlockNode({ id, data, selected }: any) {
+  const { t, statusLabel, blockLabel, categoryLabel, portLabel } = useI18n();
   const def: BlockDef | undefined = data.def;
   const status = data.status || "";
   const onDelete = useContext(DeleteBlockContext);
   if (!def) {
-    return <div className="block-node">Неизвестный блок: {data.blockType}</div>;
+    return <div className="block-node">{t("canvas.unknownBlock", { type: data.blockType })}</div>;
   }
   const cat = categoryMeta(def.category);
   const draft = Boolean(data.draft);
@@ -29,10 +31,10 @@ function BlockNode({ id, data, selected }: any) {
       <div className="block-head">
         <span className="block-cat">
           <span className="cat-dot" />
-          {def.category}
+          {categoryLabel(def.category)}
         </span>
         <div className="block-head-right">
-          {draft && <span className="draft-badge">черновик</span>}
+          {draft && <span className="draft-badge">{t("canvas.draft")}</span>}
           {!draft && status && (
             <span className={`node-status ${status}`}>
               <span className="status-dot" />
@@ -42,8 +44,8 @@ function BlockNode({ id, data, selected }: any) {
           <button
             type="button"
             className="block-delete"
-            title="Удалить блок"
-            aria-label="Удалить блок"
+            title={t("canvas.deleteBlock")}
+            aria-label={t("canvas.deleteBlock")}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
@@ -58,9 +60,9 @@ function BlockNode({ id, data, selected }: any) {
         <span className="block-icon">
           <Icon name={cat.icon} size={15} />
         </span>
-        <div className="block-title">{def.label}</div>
+        <div className="block-title">{blockLabel(def)}</div>
       </div>
-      {data.stale && <div className="block-stale">контрольная точка устарела</div>}
+      {data.stale && <div className="block-stale">{t("canvas.stale")}</div>}
       {data.error && (
         <div className="block-error" title={data.error}>
           {data.error}
@@ -71,15 +73,15 @@ function BlockNode({ id, data, selected }: any) {
           {def.inputs.map((p) => (
             <div className="port-row" key={p.name}>
               <Handle type="target" position={Position.Left} id={p.name} className="port-handle" />
-              <span>{p.label}</span>
+              <span>{portLabel(def.type, p)}</span>
             </div>
           ))}
-          {def.inputs.length === 0 && <span className="port-none">нет входов</span>}
+          {def.inputs.length === 0 && <span className="port-none">{t("canvas.noInputs")}</span>}
         </div>
         <div className="ports-col right">
           {def.outputs.map((p) => (
             <div className="port-row" key={p.name}>
-              <span>{p.label}</span>
+              <span>{portLabel(def.type, p)}</span>
               <Handle type="source" position={Position.Right} id={p.name} className="port-handle" />
             </div>
           ))}
@@ -124,28 +126,30 @@ export default function FlowCanvas({
   isValidConnection: (conn: any) => boolean;
   deleteNodeById: (nodeId: string) => void;
 }) {
+  const { t, plural } = useI18n();
+  const localizedEdges = edges.map((e) => (e.data ? { ...e, label: edgeLabel(e.data) ?? e.label } : e));
   return (
           <div className="canvas-wrap">
             <div className="canvas-meta">
               <span className={`canvas-validity ${validation ? (validation.ok ? "ok" : "bad") : ""}`}>
                 <Icon name={validation?.ok ? "check" : "alert"} size={14} />
-                {validation ? (validation.ok ? "Граф валиден" : "Есть ошибки") : "Проверка…"}
+                {validation ? (validation.ok ? t("canvas.valid") : t("canvas.errors")) : t("canvas.checking")}
               </span>
               <span className="canvas-meta-sep" />
-              <span>{plural(nodes.length, "блок", "блока", "блоков")}</span>
+              <span>{plural("blocks", nodes.length)}</span>
               <span className="canvas-meta-sep" />
-              <span>{plural(edges.length, "связь", "связи", "связей")}</span>
+              <span>{plural("edges", edges.length)}</span>
               {nodes.some((n: any) => n.data?.draft) && (
                 <>
                   <span className="canvas-meta-sep" />
-                  <span className="muted">{nodes.filter((n: any) => n.data?.draft).length} черн.</span>
+                  <span className="muted">{t("canvas.drafts", { count: nodes.filter((n: any) => n.data?.draft).length })}</span>
                 </>
               )}
             </div>
             <DeleteBlockContext.Provider value={deleteNodeById}>
               <ReactFlow
                 nodes={nodes}
-                edges={edges}
+                edges={localizedEdges}
                 onNodesChange={onNodesChange}
                 onEdgesChange={onEdgesChange}
                 onBeforeDelete={onBeforeDelete}

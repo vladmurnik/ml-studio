@@ -1436,3 +1436,23 @@
   margin-left: auto;
 }
 
+/* Draft restore & version conflict */
+.draft-banner {
+  flex-wrap: wrap;
+}
+.draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.conflict-modal {
+  width: min(480px, 94vw);
+}
+.conflict-modal p {
+  margin: 0 0 14px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+

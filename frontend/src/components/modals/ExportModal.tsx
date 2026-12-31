@@ -1,5 +1,6 @@
 import { errorMessage } from "../../api";
 import { Icon } from "../ui";
+import { useI18n } from "../../i18n";
 
 export default function ExportModal({
   projectId,
@@ -16,34 +17,35 @@ export default function ExportModal({
   setExportCopyStatus: (value: string) => void;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   return (
         <div className="modal-backdrop" onClick={onClose}>
           <div className="modal wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <div>
-                <h3>Экспорт Python</h3>
-                <p className="modal-subtitle">Тот же код, который выполняет runtime. Запускается без ML Studio.</p>
+                <h3>{t("export.title")}</h3>
+                <p className="modal-subtitle">{t("export.subtitle")}</p>
               </div>
               <div className="modal-actions">
                 {exportCopyStatus && <span className="muted small">{exportCopyStatus}</span>}
                 <button
-                  disabled={exportCode === "Загрузка…" || exportFailed}
+                  disabled={exportCode === t("common.loading") || exportFailed}
                   onClick={async () => {
                     try {
-                      if (!navigator.clipboard?.writeText) throw new Error("буфер обмена недоступен");
+                      if (!navigator.clipboard?.writeText) throw new Error(t("common.clipboardUnavailable"));
                       await navigator.clipboard.writeText(exportCode);
-                      setExportCopyStatus("Код скопирован");
+                      setExportCopyStatus(t("export.copyCode"));
                     } catch (e) {
-                      setExportCopyStatus("Не удалось скопировать: " + errorMessage(e));
+                      setExportCopyStatus(t("common.copyFailed", { msg: errorMessage(e) }));
                     }
                   }}
                 >
                   <Icon name="layers" size={14} />
-                  Копировать
+                  {t("export.copy")}
                 </button>
                 <button
                   className="primary"
-                  disabled={exportCode === "Загрузка…" || exportFailed}
+                  disabled={exportCode === t("common.loading") || exportFailed}
                   onClick={() => {
                     const blob = new Blob([exportCode], { type: "text/x-python" });
                     const url = URL.createObjectURL(blob);
@@ -54,9 +56,9 @@ export default function ExportModal({
                     setTimeout(() => URL.revokeObjectURL(url), 0);
                   }}
                 >
-                  Скачать .py
+                  {t("export.downloadPy")}
                 </button>
-                <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
+                <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>
                   <Icon name="close" size={16} />
                 </button>
               </div>

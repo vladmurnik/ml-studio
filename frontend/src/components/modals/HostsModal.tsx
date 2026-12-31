@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, HostInfo, ProjectSummary, RemoteRunResult, TeamInfo } from "../../api";
+import { api, errorMessage, formatTime, HostInfo, HostRun, ProjectSummary, RemoteRunResult, TeamInfo } from "../../api";
 import { useAuth } from "../../AuthGate";
+import { useI18n } from "../../i18n";
 
 const EMPTY_FORM = {
   name: "",
@@ -20,8 +21,17 @@ export default function HostsModal({
   onClose: () => void;
   defaultProjectId?: string | null;
 }) {
+  const { t, statusLabel } = useI18n();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
+  const [tab, setTab] = useState<"machines" | "runs">("machines");
+  const [runs, setRuns] = useState<HostRun[]>([]);
+  const [runsStatus, setRunsStatus] = useState("");
+  const [runsError, setRunsError] = useState("");
+  const [runsLoading, setRunsLoading] = useState(false);
+  const [runsRefresh, setRunsRefresh] = useState(0);
+  const [selectedRunId, setSelectedRunId] = useState("");
+  const [runsBusy, setRunsBusy] = useState(false);
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [teams, setTeams] = useState<TeamInfo[]>([]);
@@ -79,6 +89,68 @@ export default function HostsModal({
   }, [loadHosts, defaultProjectId]);
 
   const selected = hosts.find((h) => h.id === selectedId) || null;
+  const canContribute = isAdmin || selected?.my_role !== "viewer";
+
+  useEffect(() => {
+    if (tab !== "runs" || !selectedId) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const load = async () => {
+      if (stopped) return;
+      setRunsLoading(true);
+      setRunsError("");
+      try {
+        const params = new URLSearchParams({ limit: "100" });
+        if (runsStatus) params.set("status", runsStatus);
+        const list = await api<HostRun[]>(`/api/hosts/${selectedId}/runs?${params.toString()}`);
+        if (stopped) return;
+        setRuns(list);
+        setSelectedRunId((cur) => (list.some((r) => r.id === cur) ? cur : ""));
+        if (list.some((r) => ["queued", "running"].includes(r.status))) {
+          timer = window.setTimeout(load, 2500);
+        }
+      } catch (e) {
+        if (!stopped) setRunsError(errorMessage(e));
+      } finally {
+        if (!stopped) setRunsLoading(false);
+      }
+    };
+    load();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [tab, selectedId, runsStatus, runsRefresh]);
+
+  const selectedRun = runs.find((r) => r.id === selectedRunId) || null;
+
+  const cancelHostRun = async (run: HostRun) => {
+    setRunsBusy(true);
+    setRunsError("");
+    try {
+      await api<{ ok: boolean; run?: HostRun }>(`/api/hosts/${run.host_id}/runs/${run.id}/cancel`, { method: "POST" });
+      setRunsRefresh((n) => n + 1);
+    } catch (e) {
+      setRunsError(errorMessage(e));
+    } finally {
+      setRunsBusy(false);
+    }
+  };
+
+  const deleteHostRun = async (run: HostRun) => {
+    if (!window.confirm(t("hosts.runsDeleteConfirm"))) return;
+    setRunsBusy(true);
+    setRunsError("");
+    try {
+      await api(`/api/hosts/${run.host_id}/runs/${run.id}`, { method: "DELETE" });
+      if (selectedRunId === run.id) setSelectedRunId("");
+      setRunsRefresh((n) => n + 1);
+    } catch (e) {
+      setRunsError(errorMessage(e));
+    } finally {
+      setRunsBusy(false);
+    }
+  };
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -123,11 +195,11 @@ export default function HostsModal({
       };
       if (editingId) {
         await api(`/api/hosts/${editingId}`, { method: "PUT", body: JSON.stringify(payload) });
-        setNotice("Машина обновлена");
+        setNotice(t("hosts.updated"));
       } else {
         const created = await api<HostInfo>("/api/hosts", { method: "POST", body: JSON.stringify(payload) });
         setSelectedId(created.id);
-        setNotice("Машина добавлена");
+        setNotice(t("hosts.added"));
       }
       setShowForm(false);
       await loadHosts();
@@ -137,28 +209,28 @@ export default function HostsModal({
     run(async () => {
       if (!selectedId) return;
       const res = await api<{ ok: boolean; exit_code: number; stderr: string }>(`/api/hosts/${selectedId}/test`, { method: "POST" });
-      if (res.ok) setNotice("SSH-подключение работает");
-      else setError(`SSH не отвечает (код ${res.exit_code}): ${res.stderr.trim()}`);
+      if (res.ok) setNotice(t("hosts.sshOk"));
+      else setError(t("hosts.sshFail", { code: res.exit_code, stderr: res.stderr.trim() }));
     });
 
   const uploadFile = (file: File) =>
     run(async () => {
       if (!selectedId) return;
-      if (file.size > 16 * 1024 * 1024) throw new Error("Файл больше 16 МБ");
+      if (file.size > 16 * 1024 * 1024) throw new Error(t("hosts.fileTooLarge"));
       const content = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
           const text = String(reader.result || "");
           resolve(text.includes(",") ? text.slice(text.indexOf(",") + 1) : text);
         };
-        reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+        reader.onerror = () => reject(new Error(t("hosts.fileReadFailed")));
         reader.readAsDataURL(file);
       });
       await api(`/api/hosts/${selectedId}/files`, {
         method: "POST",
         body: JSON.stringify({ filename: file.name, content_base64: content }),
       });
-      setNotice(`Файл ${file.name} загружен на машину`);
+      setNotice(t("hosts.fileUploaded", { name: file.name }));
       await loadFiles(selectedId);
     });
 
@@ -171,6 +243,7 @@ export default function HostsModal({
         body: JSON.stringify({ project_id: projectId, timeout_seconds: 600 }),
       });
       setResult(res);
+      setRunsRefresh((n) => n + 1);
       await loadFiles(selectedId);
     });
 
@@ -187,18 +260,113 @@ export default function HostsModal({
       <div className="modal wide teams-modal hosts-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Внешние машины</h3>
+            <h3>{t("hosts.title")}</h3>
             <p className="modal-subtitle">
-              SSH-подключение только по ключу или агенту с проверкой known_hosts. Произвольные shell-команды не выполняются.
+              {t("hosts.subtitle")}
             </p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>×</button>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>×</button>
         </div>
         {(error || notice) && <div className={`box ${error ? "error" : "ok"}`}>{error || notice}</div>}
+        <div className="tabs-row">
+          <button className={tab === "machines" ? "tab active" : "tab"} onClick={() => setTab("machines")}>
+            {t("hosts.tabMachines")}
+          </button>
+          <button className={tab === "runs" ? "tab active" : "tab"} onClick={() => setTab("runs")}>
+            {t("hosts.tabRuns")}
+          </button>
+        </div>
 
+        {tab === "runs" ? (
+          <div className="host-runs">
+            <div className="host-runs-toolbar">
+              <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)} aria-label={t("hosts.name")}>
+                {hosts.map((h) => (
+                  <option key={h.id} value={h.id}>{h.name}</option>
+                ))}
+              </select>
+              <select value={runsStatus} onChange={(e) => setRunsStatus(e.target.value)} aria-label={t("hosts.runStatus")}>
+                <option value="">{t("hosts.runStatusAll")}</option>
+                <option value="queued">{statusLabel("queued")}</option>
+                <option value="running">{statusLabel("running")}</option>
+                <option value="success">{statusLabel("success")}</option>
+                <option value="failed">{statusLabel("failed")}</option>
+                <option value="cancelled">{statusLabel("cancelled")}</option>
+              </select>
+              <button className="ghost small" onClick={() => setRunsRefresh((n) => n + 1)} disabled={runsLoading}>
+                {t("common.refresh")}
+              </button>
+            </div>
+            <div className="muted small">{t("hosts.runsHint")}</div>
+            {runsError && <div className="box error">{runsError}</div>}
+            {!selectedId && <div className="muted small">{t("hosts.selectOrAdd")}</div>}
+            {selectedId && runsLoading && !runs.length && <div className="muted small">{t("common.loading")}</div>}
+            {selectedId && !runsLoading && !runs.length && <div className="muted small">{t("hosts.runsEmpty")}</div>}
+            {runs.length > 0 && (
+              <div className="host-runs-list">
+                {runs.map((run) => {
+                  const active = ["queued", "running"].includes(run.status);
+                  return (
+                    <div key={run.id} className={`host-run-row${selectedRunId === run.id ? " selected" : ""}`}>
+                      <button
+                        type="button"
+                        className="host-run-main"
+                        onClick={() => setSelectedRunId(selectedRunId === run.id ? "" : run.id)}
+                      >
+                        <span className={`node-status ${run.status}`}>{statusLabel(run.status)}</span>
+                        <span className="host-run-script">{run.filename || t("hosts.scriptFallback")}</span>
+                        <span className="muted small">{formatTime(run.created_at)}</span>
+                        {run.exit_code !== null && run.exit_code !== undefined && (
+                          <span className="muted small">{t("hosts.exitCode")} {run.exit_code}</span>
+                        )}
+                      </button>
+                      {canContribute && (
+                        <div className="host-run-actions">
+                          {active ? (
+                            <button className="ghost small" disabled={runsBusy} onClick={() => cancelHostRun(run)}>
+                              {t("hosts.cancelRun")}
+                            </button>
+                          ) : (
+                            <button className="ghost danger-text small" disabled={runsBusy} onClick={() => deleteHostRun(run)}>
+                              {t("common.delete")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {selectedRun && (
+              <div className="host-run-detail">
+                <div className="host-run-detail-head">
+                  <strong>{selectedRun.filename || selectedRun.id}</strong>
+                  <span className="muted small">{selectedRun.id}</span>
+                </div>
+                <div className="muted small">
+                  {t("hosts.runDetailMeta", {
+                    created: formatTime(selectedRun.created_at),
+                    started: formatTime(selectedRun.started_at),
+                    finished: formatTime(selectedRun.finished_at),
+                    timeout: selectedRun.timeout_seconds ?? "—",
+                  })}
+                </div>
+                {selectedRun.project_id && (
+                  <div className="muted small">{t("hosts.projectIdLabel")}: {selectedRun.project_id}</div>
+                )}
+                {selectedRun.stdout && <pre className="remote-output">{selectedRun.stdout}</pre>}
+                {selectedRun.stderr && <pre className="remote-output error-text">{selectedRun.stderr}</pre>}
+                {!selectedRun.stdout && !selectedRun.stderr && (
+                  <div className="muted small">{t("hosts.noOutput")}</div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
         <div className="teams-layout">
           <div className="teams-side">
-            <div className="section-title">Машины</div>
+            <div className="section-title">{t("hosts.machines")}</div>
             <div className="team-list">
               {hosts.map((h) => (
                 <button
@@ -211,45 +379,45 @@ export default function HostsModal({
                   {h.team_name && <span className="team-item-meta">{h.team_name}</span>}
                 </button>
               ))}
-              {!hosts.length && <div className="muted small">Машины ещё не добавлены.</div>}
+              {!hosts.length && <div className="muted small">{t("hosts.empty")}</div>}
             </div>
             {isAdmin && (
-              <button className="small primary" onClick={openCreate} disabled={busy}>Добавить машину</button>
+              <button className="small primary" onClick={openCreate} disabled={busy}>{t("hosts.add")}</button>
             )}
             {showForm && (
               <div className="host-form">
-                <label className="field"><span className="field-label">Имя</span>
+                <label className="field"><span className="field-label">{t("hosts.name")}</span>
                   <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="GPU trainer" />
                 </label>
-                <label className="field"><span className="field-label">Хост</span>
+                <label className="field"><span className="field-label">{t("hosts.host")}</span>
                   <input value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} placeholder="gpu.example.org" />
                 </label>
                 <div className="host-form-row">
-                  <label className="field"><span className="field-label">Порт</span>
+                  <label className="field"><span className="field-label">{t("hosts.port")}</span>
                     <input value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} />
                   </label>
-                  <label className="field"><span className="field-label">Пользователь</span>
+                  <label className="field"><span className="field-label">{t("hosts.username")}</span>
                     <input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} placeholder="ml" />
                   </label>
                 </div>
-                <label className="field"><span className="field-label">Ключ (необязательно)</span>
+                <label className="field"><span className="field-label">{t("hosts.key")}</span>
                   <input value={form.identity_file} onChange={(e) => setForm({ ...form, identity_file: e.target.value })} placeholder="/home/ml/.ssh/id_ed25519" />
                 </label>
-                <label className="field"><span className="field-label">Удалённый каталог</span>
+                <label className="field"><span className="field-label">{t("hosts.remoteDir")}</span>
                   <input value={form.remote_dir} onChange={(e) => setForm({ ...form, remote_dir: e.target.value })} placeholder="/srv/mlstudio" />
                 </label>
-                <label className="field"><span className="field-label">Описание</span>
+                <label className="field"><span className="field-label">{t("hosts.description")}</span>
                   <input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
                 </label>
-                <label className="field"><span className="field-label">Команда</span>
+                <label className="field"><span className="field-label">{t("common.team")}</span>
                   <select value={form.team_id} onChange={(e) => setForm({ ...form, team_id: e.target.value })}>
                     {teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                   </select>
                 </label>
                 <div className="modal-actions">
-                  <button className="ghost small" onClick={() => setShowForm(false)} disabled={busy}>Отмена</button>
+                  <button className="ghost small" onClick={() => setShowForm(false)} disabled={busy}>{t("common.cancel")}</button>
                   <button className="primary small" onClick={saveHost} disabled={busy || !form.name.trim() || !form.host.trim() || !form.username.trim() || !form.remote_dir.trim()}>
-                    Сохранить
+                    {t("common.save")}
                   </button>
                 </div>
               </div>
@@ -263,50 +431,50 @@ export default function HostsModal({
                   <div>
                     <div className="section-title">{selected.name}</div>
                     <div className="muted small">
-                      {selected.username}@{selected.host}:{selected.port} · каталог {selected.remote_dir}
-                      {selected.team_name ? ` · команда ${selected.team_name}` : ""}
+                      {selected.username}@{selected.host}:{selected.port}{t("hosts.dirSuffix", { dir: selected.remote_dir })}
+                      {selected.team_name ? t("hosts.teamSuffix", { team: selected.team_name }) : ""}
                     </div>
                     {selected.description && <div className="muted small">{selected.description}</div>}
                   </div>
                   <div className="host-actions">
-                    <button className="small" onClick={testHost} disabled={busy}>Проверить SSH</button>
-                    {isAdmin && <button className="ghost small" onClick={() => openEdit(selected)} disabled={busy}>Изменить</button>}
+                    <button className="small" onClick={testHost} disabled={busy}>{t("hosts.testSsh")}</button>
+                    {isAdmin && <button className="ghost small" onClick={() => openEdit(selected)} disabled={busy}>{t("common.edit")}</button>}
                     {isAdmin && (
                       <button
                         className="small danger"
                         disabled={busy}
                         onClick={() => {
-                          if (!window.confirm(`Удалить машину «${selected.name}» из реестра?`)) return;
+                          if (!window.confirm(t("hosts.deleteConfirm", { name: selected.name }))) return;
                           run(async () => {
                             await api(`/api/hosts/${selected.id}`, { method: "DELETE" });
                             await loadHosts();
-                            setNotice("Машина удалена");
+                            setNotice(t("hosts.deleted"));
                           });
                         }}
                       >
-                        Удалить
+                        {t("common.delete")}
                       </button>
                     )}
                   </div>
                 </div>
 
                 <div className="host-section">
-                  <div className="section-title">Запуск standalone-скрипта проекта</div>
+                  <div className="section-title">{t("hosts.runSection")}</div>
                   <p className="muted small">
-                    ML Studio сам сформирует скрипт из графа, загрузит его в удалённый каталог и запустит python3. На машине нужны python3 и библиотеки скрипта.
+                    {t("hosts.runHint")}
                   </p>
                   <div className="member-add">
                     <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
-                      <option value="">Выберите проект…</option>
+                      <option value="">{t("hosts.selectProject")}</option>
                       {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                     </select>
-                    <button className="primary small" onClick={runRemote} disabled={busy || !projectId}>Загрузить и запустить</button>
+                    <button className="primary small" onClick={runRemote} disabled={busy || !projectId}>{t("hosts.uploadRun")}</button>
                   </div>
                   {result && (
                     <div className="remote-result">
                       <div className="remote-result-head">
-                        <span>Код выхода: <b>{result.exit_code}</b></span>
-                        <span className="muted small">{result.script} · {result.duration_seconds} с</span>
+                        <span>{t("hosts.exitCode")} <b>{result.exit_code}</b></span>
+                        <span className="muted small">{t("hosts.durationSeconds", { script: result.script, seconds: result.duration_seconds })}</span>
                       </div>
                       {result.stdout && <pre className="remote-output">{result.stdout}</pre>}
                       {result.stderr && <pre className="remote-output error-text">{result.stderr}</pre>}
@@ -316,8 +484,8 @@ export default function HostsModal({
 
                 <div className="host-section">
                   <div className="section-heading">
-                    <div className="section-title">Файлы в {selected.remote_dir}</div>
-                    <button className="ghost small" onClick={() => loadFiles(selected.id)} disabled={busy}>Обновить</button>
+                    <div className="section-title">{t("hosts.filesIn", { dir: selected.remote_dir })}</div>
+                    <button className="ghost small" onClick={() => loadFiles(selected.id)} disabled={busy}>{t("common.refresh")}</button>
                   </div>
                   <div className="member-add">
                     <input
@@ -329,27 +497,28 @@ export default function HostsModal({
                         if (file) uploadFile(file).catch(() => {});
                       }}
                     />
-                    <span className="muted small">до 16 МБ</span>
+                    <span className="muted small">{t("hosts.upTo16")}</span>
                   </div>
                   <div className="member-list">
                     {files.map((name) => (
                       <div className="member-row" key={name}>
                         <span>{name}</span>
-                        <button className="ghost small" onClick={() => download(name)}>Скачать</button>
+                        <button className="ghost small" onClick={() => download(name)}>{t("common.download")}</button>
                       </div>
                     ))}
-                    {!files.length && <div className="muted small">Файлов нет или список ещё не загружен.</div>}
+                    {!files.length && <div className="muted small">{t("hosts.filesEmpty")}</div>}
                   </div>
                 </div>
                 <p className="muted small">
-                  Перед первым подключением добавьте ключ машины на сервер вручную: <code>ssh-keyscan -p {selected.port} {selected.host} &gt;&gt; data/known_hosts</code>.
+                  {t("hosts.knownHostsHint")}<code>ssh-keyscan -p {selected.port} {selected.host} &gt;&gt; data/known_hosts</code>.
                 </p>
               </>
             ) : (
-              <div className="muted">Выберите машину или добавьте новую.</div>
+              <div className="muted">{t("hosts.selectOrAdd")}</div>
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

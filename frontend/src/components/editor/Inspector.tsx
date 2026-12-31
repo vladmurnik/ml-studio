@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { BlockDef, Connection as DbConnection, FieldDef, SavedModel, Schema, Validation } from "../../api";
+import { BlockDef, Connection as DbConnection, DatasetInfo, FieldDef, SavedModel, Schema, Validation } from "../../api";
 import { Icon } from "../ui";
 import { categoryMeta, edgeRowsOf } from "../../lib/graph";
+import { tGlobal, useI18n } from "../../i18n";
 
 function schemaSummary(schema: Schema | undefined) {
   if (!schema) return null;
@@ -20,13 +21,13 @@ function schemaSummary(schema: Schema | undefined) {
   return (
     <div className="schema-model">
       <div>
-        <span className="muted">Модель:</span> {schema.model_type} ({schema.task})
+        <span className="muted">{tGlobal("inspector.model")}</span> {schema.model_type} ({schema.task})
       </div>
       <div>
-        <span className="muted">Target:</span> {schema.target}
+        <span className="muted">{tGlobal("inspector.target")}</span> {schema.target}
       </div>
       <div>
-        <span className="muted">Признаки:</span> {schema.features.join(", ")}
+        <span className="muted">{tGlobal("inspector.features")}</span> {schema.features.join(", ")}
       </div>
     </div>
   );
@@ -38,6 +39,9 @@ function NodeInspector({
   validation,
   connections,
   models,
+  datasets,
+  datasetsLoading,
+  datasetsError,
   onParam,
   onToggleDraft,
   onRunToNode,
@@ -50,6 +54,9 @@ function NodeInspector({
   validation: Validation | null;
   connections: DbConnection[];
   models: SavedModel[];
+  datasets: DatasetInfo[];
+  datasetsLoading: boolean;
+  datasetsError: string;
   onParam: (key: string, value: any) => void;
   onToggleDraft: () => void;
   onRunToNode: () => void;
@@ -57,6 +64,7 @@ function NodeInspector({
   onDelete: () => void;
   running: boolean;
 }) {
+  const { t, blockLabel, blockDescription, portLabel } = useI18n();
   const schemaByPort = validation?.schemas?.[node.id] || {};
   const cat = categoryMeta(def.category);
   return (
@@ -67,48 +75,52 @@ function NodeInspector({
             <Icon name={cat.icon} size={18} />
           </span>
           <div>
-            <h3>{def.label}</h3>
-            <p className="muted small">{def.description}</p>
+            <h3>{blockLabel(def)}</h3>
+            <p className="muted small">{blockDescription(def)}</p>
           </div>
         </div>
         <button
           type="button"
           className="ghost small inspector-delete"
-          title="Удалить выбранный блок (Delete)"
+          title={t("inspector.deleteTitle")}
           onClick={onDelete}
           disabled={running}
         >
           <Icon name="trash" size={14} />
-          Удалить
+          {t("inspector.delete")}
         </button>
       </div>
       <div className="node-id muted small">ID · {node.id}</div>
       {node.data.draft ? (
         <div className="box draft-box">
-          <div><strong>Черновик.</strong> Блок хранится на холсте, но не проверяется, не участвует в запуске и не попадает в экспорт.</div>
+          <div><strong>{t("inspector.draftStrong")}</strong> {t("inspector.draftText")}</div>
           <button type="button" className="small primary" onClick={onToggleDraft} disabled={running}>
-            Включить в запуск
+            {t("inspector.includeRun")}
           </button>
         </div>
       ) : (
         <button type="button" className="ghost small draft-toggle" onClick={onToggleDraft} disabled={running}>
-          Перевести в черновики
+          {t("inspector.makeDraft")}
         </button>
       )}
       {!node.data.draft && node.data.error && <div className="box error">{node.data.error}</div>}
       {!node.data.draft && node.data.stale && (
-        <div className="box warn">Контрольная точка устарела: вход изменился, но пока используется закреплённый снимок.</div>
+        <div className="box warn">{t("inspector.staleWarn")}</div>
       )}
 
-      <div className="section-title">Параметры</div>
-      {def.fields.length === 0 && <div className="muted small">У блока нет параметров.</div>}
+      <div className="section-title">{t("inspector.params")}</div>
+      {def.fields.length === 0 && <div className="muted small">{t("inspector.noParams")}</div>}
       {def.fields.map((f) => (
         <FieldInput
           key={`${node.id}:${f.key}`}
+          blockType={def.type}
           field={f}
           value={node.data.params[f.key]}
           connections={connections}
           models={models}
+          datasets={datasets}
+          datasetsLoading={datasetsLoading}
+          datasetsError={datasetsError}
           onChange={(v) => onParam(f.key, v)}
         />
       ))}
@@ -116,22 +128,22 @@ function NodeInspector({
       {!node.data.draft && (
         <div className="run-to-node">
           <button className="primary small" onClick={onRunToNode} disabled={running}>
-            Запустить до этого узла
+            {t("inspector.runToNode")}
           </button>
           {def.type === "checkpoint" && (
             <button className="small" onClick={onRefreshCheckpoint} disabled={running}>
-              Пересчитать контрольную точку
+              {t("inspector.refreshCheckpoint")}
             </button>
           )}
         </div>
       )}
-      <div className="muted small">Блок также можно удалить клавишей Delete или Backspace на холсте.</div>
+      <div className="muted small">{t("inspector.deleteHint")}</div>
 
-      <div className="section-title">Выходные схемы</div>
+      <div className="section-title">{t("inspector.outputSchemas")}</div>
       {def.outputs.map((p) => (
         <div className="schema-block" key={p.name}>
-          <div className="schema-port">{p.label}</div>
-          {schemaByPort[p.name] ? schemaSummary(schemaByPort[p.name]) : <div className="muted small">Нет схемы</div>}
+          <div className="schema-port">{portLabel(def.type, p)}</div>
+          {schemaByPort[p.name] ? schemaSummary(schemaByPort[p.name]) : <div className="muted small">{t("inspector.noSchema")}</div>}
         </div>
       ))}
     </div>
@@ -139,40 +151,77 @@ function NodeInspector({
 }
 
 function FieldInput({
+  blockType,
   field,
   value,
   connections,
   models,
+  datasets,
+  datasetsLoading,
+  datasetsError,
   onChange,
 }: {
+  blockType: string;
   field: FieldDef;
   value: any;
   connections: DbConnection[];
   models: SavedModel[];
+  datasets: DatasetInfo[];
+  datasetsLoading: boolean;
+  datasetsError: string;
   onChange: (v: any) => void;
 }) {
+  const { t, fieldLabel, fieldPlaceholder, optionLabel } = useI18n();
+  const placeholder = fieldPlaceholder(blockType, field);
+  const isDataset = field.type === "dataset" || (blockType === "file_source" && field.key === "dataset_id");
+  const currentDataset = String(value ?? "");
+  const datasetExists = datasets.some((dataset) => dataset.id === currentDataset);
+  const datasetUnavailable = isDataset && Boolean(currentDataset) && !datasetExists;
+  const datasetMissing = datasetUnavailable && !datasetsLoading && !datasetsError;
   return (
     <label className="field">
-      <span className="field-label">{field.label}</span>
-      {field.type === "textarea" || field.type === "json" ? (
+      <span className="field-label">{fieldLabel(blockType, field)}</span>
+      {isDataset ? (
+        <>
+          <select value={currentDataset} onChange={(e) => onChange(e.target.value)}>
+            <option value="">{t("datasets.inspectorSelect")}</option>
+            {datasetUnavailable && (
+              <option value={currentDataset}>
+                {currentDataset} — {t("datasets.inspectorMissing")}
+              </option>
+            )}
+            {datasets.map((dataset) => (
+              <option key={dataset.id} value={dataset.id}>
+                {dataset.name ? `${dataset.name} (${dataset.id})` : dataset.id} · {String(dataset.format || "").toUpperCase()} · {dataset.rows}
+              </option>
+            ))}
+          </select>
+          {datasetsLoading && <span className="muted small">{t("datasets.inspectorLoading")}</span>}
+          {!datasetsLoading && datasetsError && <span className="error-text small">{datasetsError}</span>}
+          {!datasetsLoading && !datasetsError && !datasets.length && (
+            <span className="muted small">{t("datasets.inspectorEmpty")}</span>
+          )}
+          {datasetMissing && <span className="box warn small">{t("datasets.inspectorMissing")}</span>}
+        </>
+      ) : field.type === "textarea" || field.type === "json" ? (
         <textarea
           className={field.type === "json" ? "mono" : ""}
           rows={field.type === "json" ? 3 : 4}
           value={value ?? ""}
-          placeholder={field.placeholder}
+          placeholder={placeholder}
           onChange={(e) => onChange(e.target.value)}
         />
       ) : field.type === "select" ? (
         <select value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
           {(field.options || []).map((o) => (
             <option key={o.value} value={o.value}>
-              {o.label}
+              {optionLabel(blockType, field, o)}
             </option>
           ))}
         </select>
       ) : field.type === "connection" ? (
         <select value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
-          <option value="">— выберите подключение —</option>
+          <option value="">{t("inspector.selectConnection")}</option>
           {connections.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name} ({c.kind})
@@ -181,7 +230,7 @@ function FieldInput({
         </select>
       ) : field.type === "model" ? (
         <select value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
-          <option value="">— выберите модель —</option>
+          <option value="">{t("inspector.selectModel")}</option>
           {models.map((m) => (
             <option key={m.id} value={m.id}>
               {m.id} · {m.name}
@@ -208,18 +257,18 @@ function FieldInput({
                   onChange(next.join(","));
                 }}
               >
-                {o.label}
+                {optionLabel(blockType, field, o)}
               </button>
             );
           })}
         </div>
       ) : field.type === "number" ? (
-        <NumberField value={value} placeholder={field.placeholder} onChange={onChange} />
+        <NumberField value={value} placeholder={placeholder} onChange={onChange} />
       ) : (
         <input
           type="text"
           value={value ?? ""}
-          placeholder={field.placeholder}
+          placeholder={placeholder}
           onChange={(e) => onChange(e.target.value)}
         />
       )}
@@ -285,6 +334,7 @@ function EdgeInspector({
   onRows: (patch: Record<string, any>) => void;
   onDelete: () => void;
 }) {
+  const { t, blockLabel } = useI18n();
   const srcNode = nodes.find((n) => n.id === edge.source);
   const dstNode = nodes.find((n) => n.id === edge.target);
   const srcHandle = edge.sourceHandle || "out";
@@ -347,33 +397,33 @@ function EdgeInspector({
     <div className="inspector-content">
       <div className="inspector-head">
         <div>
-          <h3>Связь</h3>
+          <h3>{t("inspector.edgeTitle")}</h3>
           <p className="muted small">
-            {srcNode?.data?.def?.label || edge.source} → {dstNode?.data?.def?.label || edge.target}
+            {srcNode?.data?.def ? blockLabel(srcNode.data.def) : edge.source} → {dstNode?.data?.def ? blockLabel(dstNode.data.def) : edge.target}
           </p>
         </div>
         <button
           type="button"
           className="danger small inspector-delete"
-          title="Удалить выбранную связь (Delete)"
+          title={t("inspector.deleteEdgeTitle")}
           onClick={onDelete}
         >
-          Удалить связь
+          {t("inspector.deleteEdge")}
         </button>
       </div>
       <div className="muted small">
         {edge.sourceHandle} → {edge.targetHandle}
       </div>
       <div className="hint-row">
-        <span>Удалить связь можно двойным нажатием по ней на холсте или клавишей Delete.</span>
+        <span>{t("inspector.edgeDeleteHint")}</span>
       </div>
       {edge.data?.error && <div className="box error">{edge.data.error}</div>}
       {isTable && (
         <>
-          <div className="section-title">Строки, которые идут дальше</div>
+          <div className="section-title">{t("inspector.rowsTitle")}</div>
           <div className="form-grid edge-rows-grid">
             <label className="field">
-              <span className="field-label">Режим выбора строк</span>
+              <span className="field-label">{t("inspector.rowsMode")}</span>
               <select
                 value={rows.rows_mode}
                 onChange={(e) => {
@@ -391,15 +441,15 @@ function EdgeInspector({
                   }
                 }}
               >
-                <option value="all">Все строки</option>
-                <option value="first">Первые N строк</option>
-                <option value="range">Диапазон: N строк со смещением</option>
-                <option value="filter">Фильтр SQL-условием</option>
+                <option value="all">{t("inspector.rowsAll")}</option>
+                <option value="first">{t("inspector.rowsFirst")}</option>
+                <option value="range">{t("inspector.rowsRange")}</option>
+                <option value="filter">{t("inspector.rowsFilter")}</option>
               </select>
             </label>
             {(rows.rows_mode === "first" || rows.rows_mode === "range") && (
               <label className="field">
-                <span className="field-label">Сколько строк</span>
+                <span className="field-label">{t("inspector.rowsCount")}</span>
                 <input
                   type="number"
                   min={1}
@@ -413,7 +463,7 @@ function EdgeInspector({
             )}
             {rows.rows_mode === "range" && (
               <label className="field">
-                <span className="field-label">Смещение (пропустить строк)</span>
+                <span className="field-label">{t("inspector.rowsOffset")}</span>
                 <input
                   type="number"
                   min={0}
@@ -428,7 +478,7 @@ function EdgeInspector({
             )}
             {rows.rows_mode === "filter" && (
               <label className="field span-2">
-                <span className="field-label">SQL-условие WHERE (DuckDB)</span>
+                <span className="field-label">{t("inspector.rowsWhere")}</span>
                 <input
                   value={filterDraft}
                   onChange={(e) => setFilterDraft(e.target.value)}
@@ -443,12 +493,12 @@ function EdgeInspector({
           </div>
           {rows.rows_mode === "filter" && (
             <div className="muted small edge-script-hint">
-              Можно использовать функции DuckDB: <code>amount &gt; 100</code>, <code>lower(region) = 'north'</code>, <code>amount BETWEEN 10 AND 50</code>.
+              {t("inspector.rowsWhereHint")} <code>amount &gt; 100</code>, <code>lower(region) = 'north'</code>, <code>amount BETWEEN 10 AND 50</code>.
             </div>
           )}
         </>
       )}
-      <div className="section-title">Колонки, которые идут дальше</div>
+      <div className="section-title">{t("inspector.downstreamColumns")}</div>
       {isTable && allCols.length > 0 ? (
         <>
           <div className="edge-columns">
@@ -466,13 +516,13 @@ function EdgeInspector({
             ))}
           </div>
           <button className="small" onClick={() => onColumns(null)} disabled={isAll}>
-            Все колонки
+            {t("inspector.allColumns")}
           </button>
         </>
       ) : isTable ? (
-        <div className="muted small">Схема источника пока недоступна: исправьте ошибки в блоке-источнике.</div>
+        <div className="muted small">{t("inspector.sourceSchemaUnavailable")}</div>
       ) : (
-        <div className="muted small">Для порта модели выбор колонок не применяется.</div>
+        <div className="muted small">{t("inspector.modelPortNoColumns")}</div>
       )}
     </div>
   );
@@ -485,6 +535,9 @@ export default function Inspector({
   validation,
   connections,
   models,
+  datasets,
+  datasetsLoading,
+  datasetsError,
   running,
   onParam,
   onToggleDraft,
@@ -500,6 +553,9 @@ export default function Inspector({
   validation: Validation | null;
   connections: DbConnection[];
   models: SavedModel[];
+  datasets: DatasetInfo[];
+  datasetsLoading: boolean;
+  datasetsError: string;
   running: boolean;
   onParam: (key: string, value: any) => void;
   onToggleDraft: (nodeId: string) => void;
@@ -509,6 +565,7 @@ export default function Inspector({
   onUpdateEdge: (edge: any, patch: Record<string, any>) => void;
   onDeleteEdge: (edgeId: string) => void;
 }) {
+  const { t } = useI18n();
   const selectedDef: BlockDef | undefined = selectedNode?.data?.def;
   return (
     <aside className="inspector">
@@ -519,6 +576,9 @@ export default function Inspector({
           validation={validation}
           connections={connections}
           models={models}
+          datasets={datasets}
+          datasetsLoading={datasetsLoading}
+          datasetsError={datasetsError}
           onParam={onParam}
           onToggleDraft={() => onToggleDraft(selectedNode.id)}
           onRunToNode={() => onRunToNode(selectedNode.id)}
@@ -538,23 +598,23 @@ export default function Inspector({
       ) : (
         <div className="inspector-empty">
           <div className="inspector-empty-icon"><Icon name="workflow" size={24} /></div>
-          <h3>Инспектор</h3>
-          <p className="muted">Выберите блок или связь на холсте, чтобы настроить параметры.</p>
+          <h3>{t("inspector.title")}</h3>
+          <p className="muted">{t("inspector.emptyText")}</p>
           <div className="hint-list">
-            <div><span>1</span> Выберите блок</div>
-            <div><span>2</span> Настройте параметры или колонки на связи</div>
-            <div><span>3</span> Запустите граф и смотрите метрики</div>
+            <div><span>1</span> {t("inspector.step1")}</div>
+            <div><span>2</span> {t("inspector.step2")}</div>
+            <div><span>3</span> {t("inspector.step3")}</div>
           </div>
           <p className="muted small">
-            Соединяйте блоки за порты. Удалить блок можно крестиком, кнопкой в инспекторе или клавишей Delete.
+            {t("inspector.emptyHint")}
           </p>
         </div>
       )}
 
           <div className={`validation-box ${validation ? (validation.ok ? "ok" : "bad") : ""}`}>
-            <div className="section-title">Проверка графа</div>
+            <div className="section-title">{t("inspector.graphValidation")}</div>
             {validation?.ok && (
-              <div className="ok-text"><Icon name="check" size={15} /> Граф валиден</div>
+              <div className="ok-text"><Icon name="check" size={15} /> {t("inspector.valid")}</div>
             )}
             {validation && !validation.ok && (
               <div className="error-list">

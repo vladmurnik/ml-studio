@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage, formatTime, ProjectComment } from "../../api";
+import { useI18n } from "../../i18n";
 
 export default function CommentsModal({
   projectId,
@@ -14,6 +15,7 @@ export default function CommentsModal({
   canModerate: boolean;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [comments, setComments] = useState<ProjectComment[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -50,7 +52,7 @@ export default function CommentsModal({
   };
 
   const remove = async (id: number) => {
-    if (!window.confirm("Удалить комментарий?")) return;
+    if (!window.confirm(t("comments.deleteConfirm"))) return;
     setBusy(true);
     setError("");
     try {
@@ -68,15 +70,15 @@ export default function CommentsModal({
       <div className="modal comments-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Обсуждение проекта</h3>
-            <p className="modal-subtitle">{projectName} · комментарии видны участникам команды</p>
+            <h3>{t("comments.title")}</h3>
+            <p className="modal-subtitle">{t("comments.subtitle", { project: projectName })}</p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>×</button>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>×</button>
         </div>
         {error && <div className="box error">{error}</div>}
         <div className="comments-list">
-          {loading && <div className="muted small">Загрузка…</div>}
-          {!loading && !comments.length && <div className="muted small">Комментариев пока нет. Начните обсуждение.</div>}
+          {loading && <div className="muted small">{t("common.loading")}</div>}
+          {!loading && !comments.length && <div className="muted small">{t("comments.empty")}</div>}
           {comments.map((c) => {
             const mine = Boolean(currentUserId && c.user_id === currentUserId);
             return (
@@ -87,7 +89,7 @@ export default function CommentsModal({
                   <span className="comment-time">{formatTime(c.created_at)}</span>
                   {(mine || canModerate) && (
                     <button className="ghost small danger-text comment-delete" disabled={busy} onClick={() => remove(c.id)}>
-                      Удалить
+                      {t("common.delete")}
                     </button>
                   )}
                 </div>
@@ -101,15 +103,15 @@ export default function CommentsModal({
             value={text}
             rows={3}
             maxLength={2000}
-            placeholder="Напишите комментарий…"
+            placeholder={t("comments.placeholder")}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send();
             }}
           />
           <div className="comment-compose-foot">
-            <span className="muted small">{text.length} / 2000 · Ctrl+Enter — отправить</span>
-            <button className="primary small" disabled={busy || !text.trim()} onClick={send}>Отправить</button>
+            <span className="muted small">{t("comments.hint", { count: text.length })}</span>
+            <button className="primary small" disabled={busy || !text.trim()} onClick={send}>{t("comments.send")}</button>
           </div>
         </div>
       </div>

@@ -3,8 +3,11 @@ import {
   api,
   BlockDef,
   Connection as DbConnection,
+  DatasetInfo,
   DbKind,
   errorMessage,
+  Graph,
+  listDatasets,
   Preview,
   Project,
   readError,
@@ -26,8 +29,11 @@ import ActivityModal from "../components/modals/ActivityModal";
 import ConnectionsModal from "../components/modals/ConnectionsModal";
 import ModelsModal from "../components/modals/ModelsModal";
 import ExportModal from "../components/modals/ExportModal";
+import ExperimentsModal from "../components/modals/ExperimentsModal";
+import SchedulesModal from "../components/modals/SchedulesModal";
 import { useEditorGraph } from "../hooks/useEditorGraph";
-import { decorateEdges, decorateNodes, toFlowEdge, toFlowNode } from "../lib/graph";
+import { decorateEdges, decorateNodes, toApiGraph, toFlowEdge, toFlowNode } from "../lib/graph";
+import { blockLabel, localizeWarning, useI18n } from "../i18n";
 
 export default function EditorPage({
   projectId,
@@ -39,6 +45,8 @@ export default function EditorPage({
   onRefreshData,
   onOpenTeams,
   onOpenHosts,
+  onOpenDatasets,
+  datasetsVersion,
 }: {
   projectId: string;
   blocks: BlockDef[];
@@ -49,10 +57,20 @@ export default function EditorPage({
   onRefreshData: () => Promise<void>;
   onOpenTeams: () => void;
   onOpenHosts: () => void;
+  onOpenDatasets: () => void;
+  datasetsVersion: number;
 }) {
+  const { t, lang, roleLabel } = useI18n();
   const { user: currentUser } = useAuth();
   const [project, setProject] = useState<Project | null>(null);
   const projectTeam = project?.team_id || "default";
+  const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
+  const [datasetsLoading, setDatasetsLoading] = useState(true);
+  const [datasetsFailed, setDatasetsFailed] = useState(false);
+  const projectDatasets = useMemo(
+    () => datasets.filter((dataset) => (dataset.team_id || "default") === projectTeam),
+    [datasets, projectTeam]
+  );
   const projectConnections = useMemo(
     () => connections.filter((c) => !c.team_id || c.team_id === projectTeam),
     [connections, projectTeam]
@@ -79,9 +97,13 @@ export default function EditorPage({
   const [renameValue, setRenameValue] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
   const [exportJsonBusy, setExportJsonBusy] = useState(false);
+  const [exportJsonWarnings, setExportJsonWarnings] = useState<string[]>([]);
   const [loadingProject, setLoadingProject] = useState(true);
   const [exportCopyStatus, setExportCopyStatus] = useState("");
   const [exportFailed, setExportFailed] = useState(false);
+  const [experimentsOpen, setExperimentsOpen] = useState(false);
+  const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [pendingDraft, setPendingDraft] = useState<Graph | null>(null);
   const pollRef = useRef<number | null>(null);
   const startingRef = useRef(false);
   const runRef = useRef<Run | null>(null);
@@ -91,7 +113,7 @@ export default function EditorPage({
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
   const readOnly = myRole === "viewer" || Boolean(editorBlocked);
-  const readOnlyReason = myRole === "viewer" ? "Ваша роль — наблюдатель: изменения и запуск недоступны." : editorBlocked;
+  const readOnlyReason = myRole === "viewer" ? t("editor.viewerReason") : editorBlocked;
 
   const {
     defs,
@@ -112,6 +134,15 @@ export default function EditorPage({
     selectedEdge,
     dirty,
     setDirty,
+    conflict,
+    overwriteConflict,
+    reloadFromServer,
+    undo,
+    redo,
+    historyFlags,
+    resetHistory,
+    restoreDraft,
+    discardDraft,
     preview,
     setPreview,
     previewError,
@@ -148,6 +179,16 @@ export default function EditorPage({
     projectVersionRef,
   });
 
+  const scheduleTargetNodes = useMemo(
+    () =>
+      nodes.map((n: any) => ({
+        id: n.id,
+        label: blockLabel(lang, n.data?.def || { type: n.data?.blockType || "", label: n.data?.blockType || n.id }),
+        draft: Boolean(n.data?.draft),
+      })),
+    [nodes, lang]
+  );
+
   const loadHistory = useCallback(async () => {
     try {
       const h = await api<RunSummary[]>(`/api/projects/${projectId}/runs`);
@@ -157,6 +198,23 @@ export default function EditorPage({
       return [];
     }
   }, [projectId]);
+
+  const loadDatasets = useCallback(async () => {
+    setDatasetsLoading(true);
+    try {
+      const list = await listDatasets();
+      setDatasets(list);
+      setDatasetsFailed(false);
+    } catch {
+      setDatasetsFailed(true);
+    } finally {
+      setDatasetsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDatasets();
+  }, [loadDatasets, projectId, project?.team_id, datasetsVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -173,6 +231,7 @@ export default function EditorPage({
       setExportCode("");
       setExportCopyStatus("");
       setExportFailed(false);
+      setExportJsonWarnings([]);
       setConnectionsOpen(false);
       try {
         const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
@@ -184,11 +243,38 @@ export default function EditorPage({
         const flowNodes = res.project.graph.nodes.map((n) => toFlowNode(n, defs));
         const flowEdges = res.project.graph.edges.map(toFlowEdge);
         const dec = decorateNodes(flowNodes, res.validation, null);
+        const decEdges = decorateEdges(flowEdges, res.validation);
         setNodes(dec.nodes);
-        setEdges(decorateEdges(flowEdges, res.validation));
+        setEdges(decEdges);
         setSelectedNodeId(null);
         setSelectedEdgeId(null);
         setDirty(false);
+        resetHistory(dec.nodes, decEdges);
+        setPendingDraft(null);
+        try {
+          const rawDraft = localStorage.getItem(`mlstudio_draft_${projectId}`);
+          if (rawDraft) {
+            const parsed = JSON.parse(rawDraft);
+            const draftGraph: Graph | undefined = parsed?.graph;
+            if (draftGraph && Array.isArray(draftGraph.nodes) && Array.isArray(draftGraph.edges)) {
+              const draftNormalized = JSON.stringify({
+                nodes: draftGraph.nodes,
+                edges: draftGraph.edges,
+              });
+              const serverNormalized = JSON.stringify({
+                nodes: res.project.graph.nodes,
+                edges: res.project.graph.edges,
+              });
+              if (draftNormalized === serverNormalized) {
+                discardDraft();
+              } else {
+                setPendingDraft(draftGraph);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed draft
+        }
         runRef.current = null;
         setRun(null);
         setActiveRunId(null);
@@ -251,13 +337,14 @@ export default function EditorPage({
         );
         if (!stopped) {
           if (res.lock && currentUser && res.lock.user_id !== currentUser.id) {
-            setEditorBlocked(`Проект сейчас редактирует ${res.lock.username}`);
+            setEditorBlocked(t("editor.lockedBy", { username: res.lock.username }));
           } else {
             setEditorBlocked("");
           }
         }
       } catch (e) {
-        if (!stopped && /редактирует/.test(errorMessage(e))) {
+        const apiErr = e as { status?: number; code?: string };
+        if (!stopped && (apiErr.status === 409 || apiErr.code === "PROJECT_LOCKED")) {
           setEditorBlocked(errorMessage(e));
         }
       }
@@ -274,12 +361,47 @@ export default function EditorPage({
   useEffect(() => {
     if (!dirty) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      try {
+        localStorage.setItem(
+          `mlstudio_draft_${projectId}`,
+          JSON.stringify({ savedAt: Date.now(), graph: toApiGraph(nodes, edges) })
+        );
+      } catch {
+        // storage may be unavailable
+      }
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty]);
+  }, [dirty, nodes, edges, projectId]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if (key === "y") {
+        e.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [undo, redo]);
   useEffect(() => {
     if (!activeRunId) return;
     if (run && run.id === activeRunId && !["queued", "running"].includes(run.status)) {
@@ -300,7 +422,7 @@ export default function EditorPage({
           setRunning(false);
           loadHistory();
           if (r.status === "success") onRefreshData().catch(() => {});
-          if (r.status === "failed") setError(`Запуск не удался: ${r.error || "ошибка"}`);
+          if (r.status === "failed") setError(t("editor.runFailed", { error: r.error || t("editor.errorFallback") }));
         }
       } catch (e) {
         if (!stopped) {
@@ -358,7 +480,7 @@ export default function EditorPage({
   const startRun = useCallback(
     async (targetNodeId?: string, refreshCheckpoints?: string[]) => {
       if (readOnly) {
-        setNotice(readOnlyReason || "Режим только просмотра");
+        setNotice(readOnlyReason || t("editor.readOnly"));
         return;
       }
       if (running || startingRef.current) return;
@@ -371,7 +493,7 @@ export default function EditorPage({
         await saveChainRef.current;
         const current = validationRef.current ?? saved;
         if (!current.ok) {
-          setNotice("Запуск отменён: исправьте ошибки проверки графа");
+          setNotice(t("editor.runCancelled"));
           return;
         }
         const res = await api<{ run_id: string }>(`/api/projects/${projectId}/run`, {
@@ -414,7 +536,7 @@ export default function EditorPage({
   }, [activeRunId, handleRunUpdate]);
   const openExport = async () => {
     setExportOpen(true);
-    setExportCode("Загрузка…");
+    setExportCode(t("common.loading"));
     setExportCopyStatus("");
     setExportFailed(false);
     const saved = readOnly ? null : await saveWith(nodes, edges, true);
@@ -423,9 +545,9 @@ export default function EditorPage({
     if (!current || !current.ok) {
       const details = current
         ? current.errors.map((e) => e.message).join("\n# ")
-        : "не удалось сохранить граф";
+        : t("editor.exportSaveFailed");
       setExportFailed(true);
-      setExportCode("# Экспорт невозможен: исправьте ошибки проверки графа.\n# " + details);
+      setExportCode(t("editor.exportImpossible") + details);
       return;
     }
     try {
@@ -434,7 +556,7 @@ export default function EditorPage({
       setExportCode(await res.text());
     } catch (e) {
       setExportFailed(true);
-      setExportCode("# Ошибка экспорта: " + errorMessage(e));
+      setExportCode(t("editor.exportError") + errorMessage(e));
     }
   };
 
@@ -443,26 +565,38 @@ export default function EditorPage({
     setExportJsonBusy(true);
     setError("");
     setNotice("");
+    setExportJsonWarnings([]);
     try {
       const saved = readOnly ? null : await saveWith(nodes, edges, true);
       if (!readOnly && !saved) return;
       if (saved) await saveChainRef.current;
       const current = readOnly ? validationRef.current : validationRef.current ?? saved;
       if (current && !current.ok) {
-        setError("Экспорт JSON невозможен: " + current.errors.map((e) => e.message).join("; "));
+        setError(t("editor.exportJsonImpossible", { msg: current.errors.map((e) => e.message).join("; ") }));
         return;
       }
       const res = await fetch(`/api/projects/${projectId}/export/json`);
       if (!res.ok) throw new Error(await readError(res));
-      const blob = await res.blob();
+      const text = await res.text();
+      let warnings: string[] = [];
+      try {
+        const document = JSON.parse(text);
+        if (Array.isArray(document?.warnings)) {
+          warnings = document.warnings.filter((item: unknown): item is string => typeof item === "string");
+        }
+      } catch {
+        // Keep raw response as a downloadable document.
+      }
+      const blob = new Blob([text], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
       a.download = `mlstudio_project_${projectId}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);
+      setExportJsonWarnings(warnings);
     } catch (e) {
-      setError("Ошибка экспорта JSON: " + errorMessage(e));
+      setError(t("editor.exportJsonError", { msg: errorMessage(e) }));
     } finally {
       setExportJsonBusy(false);
     }
@@ -480,12 +614,12 @@ export default function EditorPage({
 
   const submitRename = async () => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || t("editor.readOnly"));
       return;
     }
     const nextName = renameValue.trim();
     if (!nextName) {
-      setError("Название проекта не может быть пустым");
+      setError(t("editor.renameEmpty"));
       return;
     }
     if (nextName === project?.name) {
@@ -504,7 +638,7 @@ export default function EditorPage({
       projectVersionRef.current = res.project.version ?? projectVersionRef.current + 1;
       setRenaming(false);
       setRenameValue("");
-      setNotice("Проект переименован");
+      setNotice(t("editor.renamed"));
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -517,10 +651,11 @@ export default function EditorPage({
     setExportOpen(false);
     setConnectionsOpen(false);
     setModelsOpen(false);
+    setExperimentsOpen(false);
   };
 
   if (loadingProject) {
-    return <div className="center-screen">Загрузка проекта…</div>;
+    return <div className="center-screen">{t("editor.loadingProject")}</div>;
   }
   const selectedDef: BlockDef | undefined = selectedNode?.data?.def;
 
@@ -531,12 +666,22 @@ export default function EditorPage({
           <button
             className="ghost back-button"
             onClick={() => {
-              if (dirty && !window.confirm("Есть несохранённые изменения. Выйти без сохранения?")) return;
+              if (dirty) {
+                try {
+                  localStorage.setItem(
+                    `mlstudio_draft_${projectId}`,
+                    JSON.stringify({ savedAt: Date.now(), graph: toApiGraph(nodes, edges) })
+                  );
+                } catch {
+                  // storage may be unavailable
+                }
+                if (!window.confirm(t("editor.unsavedConfirm"))) return;
+              }
               onBack();
             }}
           >
             <Icon name="arrowRight" size={15} className="icon-back" />
-            Проекты
+            {t("editor.back")}
           </button>
           <span className="topbar-divider" />
           <LogoMark size={28} />
@@ -556,7 +701,7 @@ export default function EditorPage({
                   onKeyDown={(e) => {
                     if (e.key === "Escape") cancelRename();
                   }}
-                  aria-label="Новое название проекта"
+                  aria-label={t("editor.renameAria")}
                   disabled={renameBusy}
                 />
                 <button type="submit" className="small primary" disabled={renameBusy || !renameValue.trim()}>
@@ -568,12 +713,12 @@ export default function EditorPage({
               </form>
             ) : (
               <>
-                <strong>{project?.name || "Проект"}</strong>
+                <strong>{project?.name || t("editor.projectFallback")}</strong>
                 <button
                   type="button"
                   className="ghost icon-button"
-                  title="Переименовать проект"
-                  aria-label="Переименовать проект"
+                  title={t("editor.renameTitle")}
+                  aria-label={t("editor.renameTitle")}
                   onClick={startRename}
                   disabled={!project || readOnly}
                 >
@@ -585,32 +730,52 @@ export default function EditorPage({
             {project?.owner_username && <span className="project-owner muted small">{project.owner_username}</span>}
             {project?.my_role && project.my_role !== "owner" && (
               <span className={`role-badge role-${project.my_role}`}>
-                {project.my_role === "editor" ? "редактор" : "наблюдатель"}
+                {project.my_role === "editor" ? roleLabel("editor") : roleLabel("viewer")}
               </span>
             )}
-            {dirty && <span className="dirty-badge">не сохранено</span>}
+            {dirty && <span className="dirty-badge">{t("editor.unsavedBadge")}</span>}
           </div>
         </div>
         <div className="top-actions">
-          <label className="check-label refresh-toggle" title="Заново выполнить SQL-источники и зависящие от них узлы">
+          <label className="check-label refresh-toggle" title={t("editor.refreshSourcesTitle")}>
             <input
               type="checkbox"
               checked={refreshSources}
               onChange={(e) => setRefreshSources(e.target.checked)}
             />
-            Перечитать источники
+            {t("editor.refreshSources")}
           </label>
+          <button
+            type="button"
+            className="ghost icon-button"
+            onClick={undo}
+            disabled={!historyFlags.canUndo || running || readOnly}
+            title={t("editor.undoTitle")}
+            aria-label={t("editor.undoTitle")}
+          >
+            <Icon name="undo" size={15} />
+          </button>
+          <button
+            type="button"
+            className="ghost icon-button"
+            onClick={redo}
+            disabled={!historyFlags.canRedo || running || readOnly}
+            title={t("editor.redoTitle")}
+            aria-label={t("editor.redoTitle")}
+          >
+            <Icon name="redo" size={15} />
+          </button>
           <button onClick={() => saveGraph(false)} disabled={running || readOnly}>
             <Icon name="save" size={14} />
-            Сохранить{dirty ? " *" : ""}
+            {t("editor.save")}{dirty ? " *" : ""}
           </button>
           <button className="primary run-button" onClick={() => startRun()} disabled={running || readOnly}>
             <Icon name="play" size={14} />
-            {running ? "Выполняется…" : "Запустить"}
+            {running ? t("editor.running") : t("editor.run")}
           </button>
           {running && (
             <button className="danger" onClick={cancelRun}>
-              Стоп
+              {t("editor.stop")}
             </button>
           )}
           <span className="topbar-divider" />
@@ -621,22 +786,30 @@ export default function EditorPage({
             }}
           >
             <Icon name="history" size={14} />
-            История
+            {t("editor.history")}
+          </button>
+          <button onClick={() => setExperimentsOpen(true)} disabled={!project}>
+            <Icon name="chart" size={14} />
+            {t("editor.experiments")}
+          </button>
+          <button onClick={() => setSchedulesOpen(true)} disabled={!project}>
+            <Icon name="calendar" size={14} />
+            {t("editor.schedules")}
           </button>
           <button onClick={() => setCommentsOpen(true)} disabled={!project}>
             <Icon name="message" size={14} />
-            Обсуждение
+            {t("editor.comments")}
           </button>
           <button onClick={() => setActivityOpen(true)} disabled={!project}>
-            Активность
+            {t("editor.activity")}
           </button>
           <button onClick={openExport}>
             <Icon name="code" size={14} />
-            Экспорт Python
+            {t("editor.exportPython")}
           </button>
           <button onClick={exportJson} disabled={exportJsonBusy}>
             <Icon name="braces" size={14} />
-            {exportJsonBusy ? "Экспорт…" : "Экспорт JSON"}
+            {exportJsonBusy ? t("editor.exporting") : t("editor.exportJson")}
           </button>
           <button
             onClick={() => {
@@ -645,17 +818,20 @@ export default function EditorPage({
             }}
           >
             <Icon name="cpu" size={14} />
-            Модели и API
+            {t("editor.modelsApi")}
           </button>
           <button onClick={() => setConnectionsOpen(true)}>
             <Icon name="database" size={14} />
-            Подключения
+            {t("editor.connections")}
           </button>
           <button onClick={onOpenTeams}>
-            Команды
+            {t("editor.teams")}
           </button>
           <button onClick={onOpenHosts}>
-            Машины
+            {t("editor.hosts")}
+          </button>
+          <button onClick={onOpenDatasets}>
+            {t("editor.datasets")}
           </button>
           <ThemeSwitcher compact />
           <UserChip compact />
@@ -673,12 +849,59 @@ export default function EditorPage({
           </button>
         </div>
       )}
+      {exportJsonWarnings.length > 0 && (
+        <div className="banner warn export-warnings">
+          <span className="banner-content">
+            <Icon name="alert" size={15} />
+            <span>
+              <strong>{t("editor.exportJsonWarningsTitle")}</strong>
+              <ul className="warning-list">
+                {exportJsonWarnings.map((warning, index) => (
+                  <li key={index}>{localizeWarning(lang, warning)}</li>
+                ))}
+              </ul>
+            </span>
+          </span>
+          <button className="banner-close" onClick={() => setExportJsonWarnings([])}>
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      )}
       {readOnly && (
         <div className="banner warn readonly-banner">
           <span className="banner-content">
             <Icon name="alert" size={15} />
-            {readOnlyReason || "Режим только просмотра"}
+            {readOnlyReason || t("editor.readOnly")}
           </span>
+        </div>
+      )}
+      {pendingDraft && (
+        <div className="banner warn draft-banner">
+          <span className="banner-content">
+            <Icon name="alert" size={15} />
+            {t("draft.found")}
+          </span>
+          <div className="draft-actions">
+            <button
+              className="small primary"
+              onClick={() => {
+                restoreDraft(pendingDraft);
+                setPendingDraft(null);
+                setNotice(t("draft.restored"));
+              }}
+            >
+              {t("draft.restore")}
+            </button>
+            <button
+              className="small ghost"
+              onClick={() => {
+                discardDraft();
+                setPendingDraft(null);
+              }}
+            >
+              {t("draft.discard")}
+            </button>
+          </div>
         </div>
       )}
 
@@ -730,7 +953,7 @@ export default function EditorPage({
             onConnect={onConnect}
             onBeforeDelete={async () => {
               if (running) {
-                setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы изменить граф");
+                setNotice(t("editor.runInProgressGraph"));
                 return false;
               }
               return true;
@@ -768,6 +991,7 @@ export default function EditorPage({
               setHistoryOpen(true);
               loadHistory();
             }}
+            onDatasetSaved={loadDatasets}
           />
         </main>
 
@@ -778,6 +1002,9 @@ export default function EditorPage({
           validation={validation}
           connections={projectConnections}
           models={projectModels}
+          datasets={projectDatasets}
+          datasetsLoading={datasetsLoading}
+          datasetsError={datasetsFailed ? t("datasets.loadError") : ""}
           running={running}
           onParam={updateParam}
           onToggleDraft={toggleDraft}
@@ -797,7 +1024,7 @@ export default function EditorPage({
           onReload={loadHistory}
           onClose={closeModal}
           onDelete={async (id) => {
-            if (!window.confirm("Удалить запуск из истории? Сохранённые модели и кэш останутся.")) return;
+            if (!window.confirm(t("editor.deleteRunConfirm"))) return;
             try {
               await api(`/api/runs/${id}`, { method: "DELETE" });
               if (activeRunId === id) {
@@ -854,6 +1081,57 @@ export default function EditorPage({
           onClose={closeModal}
           onRefresh={onRefreshData}
         />
+      )}
+
+      {experimentsOpen && project && (
+        <ExperimentsModal
+          projectId={projectId}
+          projectName={project.name}
+          onClose={() => setExperimentsOpen(false)}
+        />
+      )}
+
+      {schedulesOpen && project && (
+        <SchedulesModal
+          projectId={projectId}
+          projectRole={myRole}
+          nodes={scheduleTargetNodes}
+          onClose={() => setSchedulesOpen(false)}
+        />
+      )}
+
+      {conflict && (
+        <div className="modal-backdrop">
+          <div className="modal conflict-modal">
+            <div className="modal-head">
+              <h3>{t("conflict.title")}</h3>
+            </div>
+            <div className="box error">{conflict}</div>
+            <p className="muted small">{t("conflict.text")}</p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => {
+                  setPendingDraft(null);
+                  reloadFromServer();
+                }}
+              >
+                {t("conflict.reload")}
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={() => {
+                  setPendingDraft(null);
+                  overwriteConflict();
+                }}
+              >
+                {t("conflict.overwrite")}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

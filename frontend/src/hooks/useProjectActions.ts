@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { api, errorMessage, Project, ProjectSummary, TeamInfo, Validation } from "../api";
+import { api, errorMessage, Project, ProjectImportResult, ProjectSummary, TeamInfo, Validation } from "../api";
 import { useAuth } from "../AuthGate";
+import { tGlobal } from "../i18n";
+import { PROJECT_TEMPLATES, type ProjectTemplateId } from "../lib/templates";
 
 export function useProjectActions({
   projects,
@@ -17,6 +19,7 @@ export function useProjectActions({
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importWarnings, setImportWarnings] = useState<{ projectId: string; warnings: string[] } | null>(null);
   const [err, setErr] = useState(initialError);
   const [teams, setTeams] = useState<TeamInfo[]>([]);
   const [teamId, setTeamId] = useState("default");
@@ -54,11 +57,11 @@ export function useProjectActions({
       try {
         payload = JSON.parse(text);
       } catch (e) {
-        setErr("Некорректный JSON: " + errorMessage(e));
+        setErr(tGlobal("projects.importInvalidJson", { msg: errorMessage(e) }));
         return;
       }
       const importParams = teamId ? `?team_id=${encodeURIComponent(teamId)}` : "";
-      const res = await api<{ project: Project; validation: Validation; connections_added: number }>(
+      const res = await api<ProjectImportResult>(
         `/api/projects/import${importParams}`,
         {
           method: "POST",
@@ -66,7 +69,12 @@ export function useProjectActions({
         }
       );
       await onReload();
-      onOpen(res.project.id);
+      const warnings = res.warnings || [];
+      if (warnings.length) {
+        setImportWarnings({ projectId: res.project.id, warnings });
+      } else {
+        onOpen(res.project.id);
+      }
     } catch (e) {
       setErr(errorMessage(e));
     } finally {
@@ -74,15 +82,22 @@ export function useProjectActions({
     }
   }
 
-  async function createProject() {
-    const title = name.trim() || "Новый проект";
+  async function createProject(templateId: ProjectTemplateId = "blank") {
+    const title = name.trim() || tGlobal("projects.defaultName");
     setBusy(true);
     setErr("");
     try {
-      const res = await api<{ project: Project }>("/api/projects", {
+      const res = await api<{ project: Project; validation?: Validation }>("/api/projects", {
         method: "POST",
         body: JSON.stringify({ name: title, team_id: teamId || undefined }),
       });
+      const template = PROJECT_TEMPLATES.find((item) => item.id === templateId);
+      if (template && template.id !== "blank") {
+        await api(`/api/projects/${res.project.id}/graph?version=${res.project.version ?? 1}`, {
+          method: "PUT",
+          body: JSON.stringify(template.graph),
+        });
+      }
       await onReload();
       onOpen(res.project.id);
     } catch (e) {
@@ -96,7 +111,7 @@ export function useProjectActions({
     try {
       await api(`/api/projects/${id}/duplicate`, {
         method: "POST",
-        body: JSON.stringify({ name: `${title} (копия)` }),
+        body: JSON.stringify({ name: tGlobal("projects.copySuffix", { title }) }),
       });
       await onReload();
     } catch (e) {
@@ -105,7 +120,7 @@ export function useProjectActions({
   }
 
   async function removeProject(id: string, title: string) {
-    if (!window.confirm(`Удалить проект «${title}»?`)) return;
+    if (!window.confirm(tGlobal("projects.deleteConfirm", { title }))) return;
     try {
       await api(`/api/projects/${id}`, { method: "DELETE" });
       await onReload();
@@ -119,6 +134,8 @@ export function useProjectActions({
     setName,
     busy,
     importing,
+    importWarnings,
+    clearImportWarnings: () => setImportWarnings(null),
     err,
     teams,
     teamId,

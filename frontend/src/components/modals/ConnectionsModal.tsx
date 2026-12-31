@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, Connection as DbConnection, errorMessage, DbKind, TeamInfo } from "../../api";
 import { Icon } from "../ui";
+import { useI18n } from "../../i18n";
 
 export default function ConnectionsModal({
   connections,
@@ -13,6 +14,7 @@ export default function ConnectionsModal({
   onClose: () => void;
   onRefresh: () => Promise<void>;
 }) {
+  const { t } = useI18n();
   const kinds: DbKind[] = dbKinds.length
     ? dbKinds
     : [
@@ -122,7 +124,7 @@ export default function ConnectionsModal({
   }
 
   async function remove(id: string, label: string) {
-    if (!window.confirm(`Удалить подключение «${label}»?`)) return;
+    if (!window.confirm(t("connections.deleteConfirm", { label }))) return;
     try {
       await api(`/api/connections/${id}`, { method: "DELETE" });
       await onRefresh();
@@ -136,12 +138,12 @@ export default function ConnectionsModal({
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Подключения к базам данных</h3>
+            <h3>{t("connections.title")}</h3>
             <p className="modal-subtitle">
-              SQLite, DuckDB, PostgreSQL/Redshift, MySQL/MariaDB, SQL Server, Oracle, ClickHouse и Snowflake. Пароль читается из переменной окружения.
+              {t("connections.subtitle")}
             </p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>
             <Icon name="close" size={16} />
           </button>
         </div>
@@ -153,10 +155,10 @@ export default function ConnectionsModal({
                 <div className="muted small">
                   {c.kind} · {c.database}
                   {c.host ? ` · ${c.host}${c.port ? ":" + c.port : ""}` : ""}
-                  {c.password_env ? ` · пароль из $${c.password_env}` : ""}
-                  {c.options ? ` · параметры: ${c.options}` : ""}
-                  {c.team_name ? ` · команда ${c.team_name}` : ""}
-                  {c.my_role === "viewer" ? " · только чтение" : ""}
+                  {c.password_env ? t("connections.metaPassword", { var: c.password_env }) : ""}
+                  {c.options ? t("connections.metaOptions", { options: c.options }) : ""}
+                  {c.team_name ? t("connections.metaTeam", { team: c.team_name }) : ""}
+                  {c.my_role === "viewer" ? t("connections.readOnlySuffix") : ""}
                 </div>
                 {testResults[c.id] && (
                   <div className={`connection-test ${testResults[c.id].ok ? "ok" : "err"}`}>
@@ -167,28 +169,28 @@ export default function ConnectionsModal({
               <div className="connection-actions">
                 {(c.kind === "sqlite" || c.kind === "duckdb") && (
                   <button className="ghost small" onClick={() => testConnection(c.id)}>
-                    Проверить
+                    {t("connections.test")}
                   </button>
                 )}
                 <button className="ghost small" onClick={() => startEdit(c)}>
-                  Изменить
+                  {t("common.edit")}
                 </button>
                 <button className="ghost danger-text small" onClick={() => remove(c.id, c.name)}>
-                  Удалить
+                  {t("common.delete")}
                 </button>
               </div>
             </div>
           ))}
         </div>
-        <div className="section-title">{editingId ? "Изменение подключения" : "Новое подключение"}</div>
+        <div className="section-title">{editingId ? t("connections.editingTitle") : t("connections.newTitle")}</div>
         {err && <div className="box error">{err}</div>}
         <div className="form-grid">
           <label className="field">
-            <span className="field-label">Название</span>
+            <span className="field-label">{t("connections.name")}</span>
             <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Prod PostgreSQL" />
           </label>
           <label className="field">
-            <span className="field-label">Тип</span>
+            <span className="field-label">{t("connections.type")}</span>
             <select value={kind} onChange={(e) => { setKind(e.target.value); setPort(""); }}>
               {kinds.map((k) => (
                 <option value={k.kind} key={k.kind}>{k.label}</option>
@@ -196,19 +198,19 @@ export default function ConnectionsModal({
             </select>
           </label>
           <label className="field span-2">
-            <span className="field-label">Команда</span>
+            <span className="field-label">{t("common.team")}</span>
             <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
-              {teams.map((t) => (
-                <option key={t.id} value={t.id} disabled={t.my_role !== "owner" && t.my_role !== "editor"}>
-                  {t.name}
-                  {t.my_role === "viewer" ? " (только чтение)" : ""}
+              {teams.map((team) => (
+                <option key={team.id} value={team.id} disabled={team.my_role !== "owner" && team.my_role !== "editor"}>
+                  {team.name}
+                  {team.my_role === "viewer" ? t("connections.teamReadOnlySuffix") : ""}
                 </option>
               ))}
               {!teams.length && <option value={teamId || "default"}>{teamId || "default"}</option>}
             </select>
           </label>
           <label className="field span-2">
-            <span className="field-label">{isFile ? `Путь к файлу ${kindInfo?.label || kind}` : "База данных / service name"}</span>
+            <span className="field-label">{isFile ? t("connections.filePath", { kind: kindInfo?.label || kind }) : t("connections.database")}</span>
             <input value={database} onChange={(e) => setDatabase(e.target.value)} placeholder={kind === "sqlite" ? "/path/to/db.sqlite" : kind === "duckdb" ? "/path/to/db.duckdb" : "database_name"} />
           </label>
           {!isFile && (
@@ -222,15 +224,15 @@ export default function ConnectionsModal({
                 <input type="number" value={port} onChange={(e) => setPort(e.target.value)} placeholder={kindInfo?.default_port ? String(kindInfo.default_port) : ""} />
               </label>
               <label className="field">
-                <span className="field-label">Пользователь</span>
+                <span className="field-label">{t("connections.username")}</span>
                 <input value={username} onChange={(e) => setUsername(e.target.value)} />
               </label>
               <label className="field">
-                <span className="field-label">Переменная окружения с паролем</span>
+                <span className="field-label">{t("connections.passwordEnv")}</span>
                 <input value={passwordEnv} onChange={(e) => setPasswordEnv(e.target.value)} placeholder="MLSTUDIO_DB_PASSWORD" />
               </label>
               <label className="field span-2">
-                <span className="field-label">Доп. параметры подключения (JSON, необязательно)</span>
+                <span className="field-label">{t("connections.options")}</span>
                 <input
                   value={options}
                   onChange={(e) => setOptions(e.target.value)}
@@ -243,11 +245,11 @@ export default function ConnectionsModal({
         <div className="modal-actions" style={{ marginTop: 12 }}>
           {editingId && (
             <button className="ghost" onClick={resetForm} disabled={busy}>
-              Отмена
+              {t("common.cancel")}
             </button>
           )}
           <button className="primary" onClick={add} disabled={busy || (!!teams.length && !editableTeams.some((t) => t.id === teamId))}>
-            {editingId ? "Сохранить изменения" : "Добавить подключение"}
+            {editingId ? t("connections.save") : t("connections.add")}
           </button>
         </div>
       </div>

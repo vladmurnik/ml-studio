@@ -1,38 +1,22 @@
 import { MarkerType } from "@xyflow/react";
 import { BlockDef, Graph, GraphEdge, GraphNode, Run, Validation } from "../api";
+import { categoryKeyFor, getLang, statusLabelFor, tGlobal, translatePlural } from "../i18n";
 
 const CATEGORY_META: Record<string, { key: string; icon: string }> = {
-  "Источники данных": { key: "sources", icon: "database" },
-  "Подготовка данных": { key: "prep", icon: "sliders" },
-  "Совмещение и выборка": { key: "combine", icon: "merge" },
-  "Модели и оценка": { key: "model", icon: "cpu" },
-  "Служебные": { key: "utility", icon: "flag" },
+  sources: { key: "sources", icon: "database" },
+  prep: { key: "prep", icon: "sliders" },
+  combine: { key: "combine", icon: "merge" },
+  model: { key: "model", icon: "cpu" },
+  utility: { key: "utility", icon: "flag" },
 };
 
 export function categoryMeta(category: string) {
-  return CATEGORY_META[category] || { key: "default", icon: "workflow" };
-}
-
-export function plural(count: number, one: string, few: string, many: string): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return `${count} ${one}`;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} ${few}`;
-  return `${count} ${many}`;
+  const key = categoryKeyFor(category);
+  return CATEGORY_META[key] || { key: "default", icon: "workflow" };
 }
 
 export function statusLabel(status: string): string {
-  const map: Record<string, string> = {
-    pending: "ожидает",
-    queued: "в очереди",
-    running: "выполняется",
-    success: "готово",
-    cached: "из кэша",
-    failed: "ошибка",
-    skipped: "пропущен",
-    cancelled: "остановлен",
-  };
-  return map[status] || status;
+  return statusLabelFor(getLang(), status);
 }
 
 export function toFlowNode(n: GraphNode, defs: Record<string, BlockDef>) {
@@ -59,10 +43,7 @@ export function formatCell(v: unknown): string {
 }
 
 export function columnsLabel(count: number): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  const word = mod10 === 1 && mod100 !== 11 ? "колонка" : mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) ? "колонки" : "колонок";
-  return `${count} ${word}`;
+  return translatePlural(getLang(), "columns", count);
 }
 
 export function edgeRowsOf(data: any) {
@@ -78,9 +59,9 @@ export function edgeLabel(data: any): string | undefined {
   const parts: string[] = [];
   if (Array.isArray(data?.columns) && data.columns.length) parts.push(columnsLabel(data.columns.length));
   const rows = edgeRowsOf(data);
-  if (rows.rows_mode === "first" && rows.row_limit) parts.push(`первые ${rows.row_limit}`);
-  else if (rows.rows_mode === "range" && rows.row_limit) parts.push(`${rows.row_limit} с ${rows.row_offset || 0}`);
-  else if (rows.rows_mode === "filter") parts.push("фильтр строк");
+  if (rows.rows_mode === "first" && rows.row_limit) parts.push(tGlobal("edge.firstRows", { count: rows.row_limit }));
+  else if (rows.rows_mode === "range" && rows.row_limit) parts.push(tGlobal("edge.rangeRows", { count: rows.row_limit, offset: rows.row_offset || 0 }));
+  else if (rows.rows_mode === "filter") parts.push(tGlobal("edge.filterRows"));
   return parts.length ? parts.join(" · ") : undefined;
 }
 
@@ -143,7 +124,7 @@ export function decorateNodes(nodesArg: any[], validation: Validation | null, ru
   return {
     nodes: nodesArg.map((n) => {
       const rn = n.data.draft ? undefined : run?.nodes?.[n.id];
-      const runError = rn?.status === "failed" ? rn.error || "Ошибка запуска" : undefined;
+      const runError = rn?.status === "failed" ? rn.error || tGlobal("error.runFailed") : undefined;
       const validationError = n.data.draft ? undefined : errorsByNode[n.id]?.join("; ");
       return {
         ...n,

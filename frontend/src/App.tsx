@@ -1,12 +1,16 @@
 import { useState } from "react";
 import { useProjects } from "./hooks/useProjects";
+import { useI18n } from "./i18n";
 import { Icon, LogoMark } from "./components/ui";
 import TeamsModal from "./components/modals/TeamsModal";
 import HostsModal from "./components/modals/HostsModal";
+import DatasetsModal from "./components/modals/DatasetsModal";
+import BatchJobsModal from "./components/modals/BatchJobsModal";
 import ProjectsPage from "./pages/ProjectsPage";
 import EditorPage from "./pages/EditorPage";
 
 export default function App() {
+  const { t } = useI18n();
   const {
     blocks,
     connections,
@@ -23,13 +27,16 @@ export default function App() {
   } = useProjects();
   const [teamsOpen, setTeamsOpen] = useState(false);
   const [hostsOpen, setHostsOpen] = useState(false);
+  const [datasetsOpen, setDatasetsOpen] = useState(false);
+  const [batchJobsOpen, setBatchJobsOpen] = useState(false);
+  const [datasetsVersion, setDatasetsVersion] = useState(0);
 
   if (fatal && !blocks.length) {
     return (
       <div className="center-screen error-screen">
         <div className="splash-card">
           <div className="splash-icon error"><Icon name="alert" size={26} /></div>
-          <h2>Нет связи с API</h2>
+          <h2>{t("app.noApi")}</h2>
           <p>{fatal}</p>
         </div>
       </div>
@@ -41,7 +48,7 @@ export default function App() {
         <div className="splash-card">
           <LogoMark size={48} />
           <h2>ML Studio</h2>
-          <p>Загрузка рабочего пространства…</p>
+          <p>{t("app.loading")}</p>
           <div className="splash-progress"><span /></div>
         </div>
       </div>
@@ -60,6 +67,8 @@ export default function App() {
           onRefreshData={refreshBase}
           onOpenTeams={() => setTeamsOpen(true)}
           onOpenHosts={() => setHostsOpen(true)}
+          onOpenDatasets={() => setDatasetsOpen(true)}
+          datasetsVersion={datasetsVersion}
         />
       ) : (
         <ProjectsPage
@@ -67,6 +76,8 @@ export default function App() {
           onOpen={openProject}
           onOpenTeams={() => setTeamsOpen(true)}
           onOpenHosts={() => setHostsOpen(true)}
+          onOpenDatasets={() => setDatasetsOpen(true)}
+          onOpenBatchJobs={() => setBatchJobsOpen(true)}
           onReload={async () => {
             await Promise.all([loadProjects(), refreshBase()]);
           }}
@@ -85,6 +96,18 @@ export default function App() {
         <HostsModal
           onClose={() => setHostsOpen(false)}
           defaultProjectId={projectId}
+        />
+      )}
+      {datasetsOpen && (
+        <DatasetsModal
+          onClose={() => setDatasetsOpen(false)}
+          onChanged={() => setDatasetsVersion((value) => value + 1)}
+        />
+      )}
+      {batchJobsOpen && (
+        <BatchJobsModal
+          onClose={() => setBatchJobsOpen(false)}
+          onChanged={() => setDatasetsVersion((value) => value + 1)}
         />
       )}
     </>

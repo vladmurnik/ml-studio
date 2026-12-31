@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, errorMessage, Project, TeamInfo } from "../../api";
+import { useI18n } from "../../i18n";
 
 export default function MoveProjectModal({
   project,
@@ -12,6 +13,7 @@ export default function MoveProjectModal({
   onClose: () => void;
   onDone: () => Promise<void> | void;
 }) {
+  const { t } = useI18n();
   const sourceTeam = project.team_id || "default";
   const targets = teams.filter(
     (t) => t.id !== sourceTeam && (t.my_role === "owner" || t.my_role === "editor")
@@ -44,22 +46,22 @@ export default function MoveProjectModal({
       <div className="modal move-project-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Перенести проект</h3>
+            <h3>{t("move.title")}</h3>
             <p className="modal-subtitle">
-              {project.name}{project.team_name ? ` · сейчас в команде «${project.team_name}»` : ""}
+              {project.name}{project.team_name ? t("move.currentTeam", { team: project.team_name }) : ""}
             </p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>×</button>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>×</button>
         </div>
         {error && <div className="box error">{error}</div>}
         {!targets.length ? (
           <div className="muted small">
-            Нет других команд, где вы можете создавать проекты. Вступите в команду с ролью редактора или владельца.
+            {t("move.noTargets")}
           </div>
         ) : (
           <>
             <label className="field">
-              <span className="field-label">Целевая команда</span>
+              <span className="field-label">{t("move.targetTeam")}</span>
               <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
                 {targets.map((t) => (
                   <option key={t.id} value={t.id}>{t.name}</option>
@@ -67,14 +69,12 @@ export default function MoveProjectModal({
               </select>
             </label>
             <p className="muted small">
-              Подключения и сохранённые модели, на которые ссылается граф, перейдут в целевую команду
-              автоматически, если их не использует другой проект исходной команды. При конфликте перенос
-              будет отклонён с указанием мешающих проектов.
+              {t("move.hint")}
             </p>
             <div className="modal-actions">
-              <button className="ghost" type="button" onClick={onClose} disabled={busy}>Отмена</button>
+              <button className="ghost" type="button" onClick={onClose} disabled={busy}>{t("common.cancel")}</button>
               <button className="primary" type="button" onClick={submit} disabled={busy || !teamId}>
-                {busy ? "Перенос…" : "Перенести проект"}
+                {busy ? t("move.busy") : t("move.submit")}
               </button>
             </div>
           </>

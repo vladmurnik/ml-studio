@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
+import { useI18n } from "./i18n";
 
 export type ThemeId = "dark" | "light" | "warm" | "cold";
-export const THEMES: { id: ThemeId; label: string }[] = [
-  { id: "dark", label: "Тёмная" },
-  { id: "light", label: "Светлая" },
-  { id: "warm", label: "Тёплая" },
-  { id: "cold", label: "Холодная" },
+export const THEMES: { id: ThemeId }[] = [
+  { id: "dark" },
+  { id: "light" },
+  { id: "warm" },
+  { id: "cold" },
 ];
 const STORAGE_KEY = "mlstudio-theme";
 
@@ -24,6 +25,7 @@ export function applyTheme(theme: ThemeId) {
 }
 
 export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
+  const { t } = useI18n();
   const [theme, setTheme] = useState<ThemeId>(() => currentTheme());
   useEffect(() => {
     const onChange = (event: Event) => {
@@ -34,10 +36,10 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
     return () => window.removeEventListener("mlstudio-theme-change", onChange);
   }, []);
   return (
-    <label className={`theme-switcher ${compact ? "compact" : ""}`} title="Тема интерфейса">
+    <label className={`theme-switcher ${compact ? "compact" : ""}`} title={t("theme.label")}>
       <span className="theme-dot" aria-hidden="true" />
       <select
-        aria-label="Тема интерфейса"
+        aria-label={t("theme.label")}
         value={theme}
         onChange={(e) => {
           const next = e.target.value as ThemeId;
@@ -46,8 +48,8 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
           window.dispatchEvent(new CustomEvent("mlstudio-theme-change", { detail: next }));
         }}
       >
-        {THEMES.map((t) => (
-          <option key={t.id} value={t.id}>{t.label}</option>
+        {THEMES.map((item) => (
+          <option key={item.id} value={item.id}>{t(`theme.${item.id}`)}</option>
         ))}
       </select>
     </label>

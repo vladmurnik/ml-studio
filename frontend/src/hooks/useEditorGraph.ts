@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -8,8 +9,9 @@ import {
   type SetStateAction,
 } from "react";
 import { type Connection, MarkerType, useEdgesState, useNodesState } from "@xyflow/react";
-import { api, BlockDef, Preview, Project, Run, Validation, errorMessage } from "../api";
-import { decorateEdges, decorateNodes, edgeLabel, toApiGraph } from "../lib/graph";
+import { api, ApiError, BlockDef, Graph, Preview, Project, Run, Validation, errorMessage } from "../api";
+import { decorateEdges, decorateNodes, edgeLabel, toApiGraph, toFlowEdge, toFlowNode } from "../lib/graph";
+import { tGlobal } from "../i18n";
 
 export function useEditorGraph({
   projectId,
@@ -45,6 +47,15 @@ export function useEditorGraph({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [conflict, setConflict] = useState("");
+  const conflictRef = useRef(false);
+  const [historyFlags, setHistoryFlags] = useState({ canUndo: false, canRedo: false });
+  const undoStackRef = useRef<Graph[]>([]);
+  const redoStackRef = useRef<Graph[]>([]);
+  const pendingBaseRef = useRef<Graph | null>(null);
+  const prevGraphRef = useRef<Graph>({ nodes: [], edges: [] });
+  const lastGraphKeyRef = useRef("");
+  const historyTimerRef = useRef<number | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
@@ -67,12 +78,18 @@ export function useEditorGraph({
       throw e;
     }
   }, [projectId, setNodes, setEdges]);
+  const resolveConflict = useCallback(() => {
+    conflictRef.current = false;
+    setConflict("");
+  }, []);
+
   const saveWith = useCallback(
     async (nodesArg: any[], edgesArg: any[], quiet = false): Promise<Validation | null> => {
       if (readOnly) {
-        if (!quiet) setNotice("Режим только просмотра: сохранение недоступно");
+        if (!quiet) setNotice(tGlobal("editor.readOnlySave"));
         return null;
       }
+      if (conflictRef.current) return null;
       const seq = ++saveSeqRef.current;
       const rev = graphRevRef.current;
       const graph = toApiGraph(nodesArg, edgesArg);
@@ -103,10 +120,20 @@ export function useEditorGraph({
           setNodes(dec.nodes);
           setEdges(decorateEdges(edgesArg, res.validation));
           setDirty(false);
+          try {
+            localStorage.removeItem(`mlstudio_draft_${projectId}`);
+          } catch {
+            // storage may be unavailable
+          }
           setError("");
-          if (!quiet) setNotice(res.validation.ok ? "Сохранено" : "Сохранено, но есть ошибки проверки");
+          if (!quiet) setNotice(res.validation.ok ? tGlobal("hook.saved") : tGlobal("hook.savedWithErrors"));
           return res.validation;
         } catch (e) {
+          if (e instanceof ApiError && e.status === 409) {
+            conflictRef.current = true;
+            setConflict(errorMessage(e));
+            return null;
+          }
           if (seq === saveSeqRef.current && rev === graphRevRef.current) {
             setError(errorMessage(e));
           }
@@ -119,13 +146,208 @@ export function useEditorGraph({
     [projectId, setEdges, setNodes, readOnly]
   );
 
+  const syncHistory = useCallback(() => {
+    setHistoryFlags({
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+    });
+  }, []);
+
+  const resetHistory = useCallback(
+    (nodesArg: any[], edgesArg: any[]) => {
+      if (historyTimerRef.current) {
+        window.clearTimeout(historyTimerRef.current);
+        historyTimerRef.current = null;
+      }
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      pendingBaseRef.current = null;
+      const graph = toApiGraph(nodesArg, edgesArg);
+      prevGraphRef.current = graph;
+      lastGraphKeyRef.current = JSON.stringify(graph);
+      syncHistory();
+    },
+    [syncHistory]
+  );
+
+  useEffect(() => {
+    const current = toApiGraph(nodes, edges);
+    const key = JSON.stringify(current);
+    if (key === lastGraphKeyRef.current) return;
+    const previous = prevGraphRef.current;
+    lastGraphKeyRef.current = key;
+    prevGraphRef.current = current;
+    if (!pendingBaseRef.current) pendingBaseRef.current = previous;
+    if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
+    historyTimerRef.current = window.setTimeout(() => {
+      historyTimerRef.current = null;
+      const base = pendingBaseRef.current;
+      if (!base) return;
+      pendingBaseRef.current = null;
+      undoStackRef.current = [...undoStackRef.current.slice(-49), base];
+      redoStackRef.current = [];
+      syncHistory();
+    }, 450);
+  }, [nodes, edges, syncHistory]);
+
+  const applyHistoryGraph = useCallback(
+    (graph: Graph) => {
+      const flowNodes = graph.nodes.map((n) => toFlowNode(n, defs));
+      const flowEdges = graph.edges.map((e) => toFlowEdge(e));
+      const dec = decorateNodes(flowNodes, validationRef.current, runRef.current);
+      const decEdges = decorateEdges(flowEdges, validationRef.current);
+      const nextGraph = toApiGraph(flowNodes, flowEdges);
+      prevGraphRef.current = nextGraph;
+      lastGraphKeyRef.current = JSON.stringify(nextGraph);
+      graphRevRef.current += 1;
+      setNodes(dec.nodes);
+      setEdges(decEdges);
+      setDirty(true);
+      saveWith(dec.nodes, decEdges, true);
+    },
+    [defs, saveWith, setNodes, setEdges]
+  );
+
+  const undo = useCallback(() => {
+    if (readOnly || running || conflictRef.current) return;
+    if (historyTimerRef.current) {
+      window.clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
+    const base = pendingBaseRef.current;
+    if (base) {
+      pendingBaseRef.current = null;
+      undoStackRef.current = [...undoStackRef.current.slice(-49), base];
+      redoStackRef.current = [];
+    }
+    const stack = undoStackRef.current;
+    if (!stack.length) {
+      syncHistory();
+      return;
+    }
+    const target = stack[stack.length - 1];
+    undoStackRef.current = stack.slice(0, -1);
+    redoStackRef.current = [...redoStackRef.current.slice(-49), prevGraphRef.current];
+    applyHistoryGraph(target);
+    syncHistory();
+  }, [readOnly, running, applyHistoryGraph, syncHistory]);
+
+  const redo = useCallback(() => {
+    if (readOnly || running || conflictRef.current) return;
+    if (historyTimerRef.current) {
+      window.clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
+    const base = pendingBaseRef.current;
+    if (base) {
+      pendingBaseRef.current = null;
+      undoStackRef.current = [...undoStackRef.current.slice(-49), base];
+      redoStackRef.current = [];
+      syncHistory();
+      return;
+    }
+    const stack = redoStackRef.current;
+    if (!stack.length) return;
+    const target = stack[stack.length - 1];
+    redoStackRef.current = stack.slice(0, -1);
+    undoStackRef.current = [...undoStackRef.current.slice(-49), prevGraphRef.current];
+    applyHistoryGraph(target);
+    syncHistory();
+  }, [readOnly, running, applyHistoryGraph, syncHistory]);
+
   const saveGraph = useCallback(async (quiet = true) => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || tGlobal("editor.readOnly"));
       return null;
     }
     return saveWith(nodes, edges, quiet);
   }, [saveWith, nodes, edges, readOnly, readOnlyReason]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const graph = toApiGraph(nodes, edges);
+        localStorage.setItem(
+          `mlstudio_draft_${projectId}`,
+          JSON.stringify({ savedAt: Date.now(), graph })
+        );
+      } catch {
+        // storage may be unavailable or full
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [nodes, edges, dirty, projectId]);
+
+  const discardDraft = useCallback(() => {
+    try {
+      localStorage.removeItem(`mlstudio_draft_${projectId}`);
+    } catch {
+      // ignore
+    }
+  }, [projectId]);
+
+  const restoreDraft = useCallback(
+    (graph: Graph) => {
+      const flowNodes = (graph.nodes || []).map((n) => toFlowNode(n, defs));
+      const flowEdges = (graph.edges || []).map((e) => toFlowEdge(e));
+      const dec = decorateNodes(flowNodes, validationRef.current, runRef.current);
+      const decEdges = decorateEdges(flowEdges, validationRef.current);
+      const nextGraph = toApiGraph(flowNodes, flowEdges);
+      resetHistory(dec.nodes, decEdges);
+      prevGraphRef.current = nextGraph;
+      lastGraphKeyRef.current = JSON.stringify(nextGraph);
+      graphRevRef.current += 1;
+      setNodes(dec.nodes);
+      setEdges(decEdges);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setDirty(true);
+    },
+    [defs, resetHistory, setNodes, setEdges]
+  );
+
+  const overwriteConflict = useCallback(async () => {
+    try {
+      const fresh = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
+      projectVersionRef.current = fresh.project.version ?? projectVersionRef.current;
+      conflictRef.current = false;
+      setConflict("");
+      return await saveWith(nodes, edges, false);
+    } catch (e) {
+      setError(errorMessage(e));
+      return null;
+    }
+  }, [projectId, nodes, edges, saveWith, setError]);
+
+  const reloadFromServer = useCallback(async () => {
+    try {
+      const res = await api<{ project: Project; validation: Validation }>(`/api/projects/${projectId}`);
+      projectVersionRef.current = res.project.version ?? 1;
+      setProject(res.project);
+      validationRef.current = res.validation;
+      setValidation(res.validation);
+      const flowNodes = (res.project.graph?.nodes || []).map((n) => toFlowNode(n, defs));
+      const flowEdges = (res.project.graph?.edges || []).map((e) => toFlowEdge(e));
+      const dec = decorateNodes(flowNodes, res.validation, runRef.current);
+      const decEdges = decorateEdges(flowEdges, res.validation);
+      graphRevRef.current += 1;
+      setNodes(dec.nodes);
+      setEdges(decEdges);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setDirty(false);
+      resetHistory(dec.nodes, decEdges);
+      discardDraft();
+      conflictRef.current = false;
+      setConflict("");
+      setError("");
+      return res.validation;
+    } catch (e) {
+      setError(errorMessage(e));
+      return null;
+    }
+  }, [projectId, defs, setProject, setNodes, setEdges, resetHistory, discardDraft, setError]);
   const handleRunUpdate = useCallback(
     (r: Run) => {
       runRef.current = r;
@@ -133,7 +355,7 @@ export function useEditorGraph({
       setNodes((ns: any[]) =>
         ns.map((n) => {
           const rn = n.data.draft ? undefined : r.nodes?.[n.id];
-          const runError = rn?.status === "failed" ? rn.error || "Ошибка запуска" : undefined;
+          const runError = rn?.status === "failed" ? rn.error || tGlobal("error.runFailed") : undefined;
           return {
             ...n,
             data: {
@@ -150,7 +372,7 @@ export function useEditorGraph({
   );
   const addBlock = (def: BlockDef) => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || tGlobal("editor.readOnly"));
       return;
     }
     const id = `${def.type}_${Math.random().toString(36).slice(2, 7)}`;
@@ -171,7 +393,7 @@ export function useEditorGraph({
   const toggleDraft = useCallback(
     (nodeId: string) => {
       if (readOnly) {
-        setNotice(readOnlyReason || "Режим только просмотра");
+        setNotice(readOnlyReason || tGlobal("editor.readOnly"));
         return;
       }
       const next = nodes.map((n: any) =>
@@ -187,7 +409,7 @@ export function useEditorGraph({
 
   const onConnect = (conn: Connection) => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || tGlobal("editor.readOnly"));
       return;
     }
     if (!conn.source || !conn.target || !conn.sourceHandle || !conn.targetHandle) return;
@@ -225,11 +447,11 @@ export function useEditorGraph({
 
   const onDelete = ({ nodes: deletedNodes = [], edges: deletedEdges = [] }: any) => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || tGlobal("editor.readOnly"));
       return;
     }
     if (running) {
-      setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы изменить граф");
+      setNotice(tGlobal("editor.runInProgressGraph"));
       return;
     }
     const nodeIds = new Set(deletedNodes.map((n: any) => n.id));
@@ -252,7 +474,7 @@ export function useEditorGraph({
   const deleteNodeById = useCallback(
     (nodeId: string) => {
       if (running) {
-        setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы удалить блок");
+        setNotice(tGlobal("hook.runInProgressDeleteBlock"));
         return;
       }
       const node = nodes.find((n: any) => n.id === nodeId);
@@ -264,7 +486,7 @@ export function useEditorGraph({
 
   const updateParam = (key: string, value: any) => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || tGlobal("editor.readOnly"));
       return;
     }
     if (!selectedNodeId) return;
@@ -281,7 +503,7 @@ export function useEditorGraph({
 
   const updateEdgeData = (edge: any, patch: Record<string, any>) => {
     if (readOnly) {
-      setNotice(readOnlyReason || "Режим только просмотра");
+      setNotice(readOnlyReason || tGlobal("editor.readOnly"));
       return;
     }
     const nextEdges = edges.map((e) => {
@@ -301,7 +523,7 @@ export function useEditorGraph({
   const deleteEdgeById = useCallback(
     (edgeId: string) => {
       if (running) {
-        setNotice("Идёт запуск: дождитесь завершения или остановите его, чтобы удалить связь");
+        setNotice(tGlobal("hook.runInProgressDeleteEdge"));
         return;
       }
       const edge = edges.find((e: any) => e.id === edgeId);
@@ -330,6 +552,16 @@ export function useEditorGraph({
     selectedEdge,
     dirty,
     setDirty,
+    conflict,
+    resolveConflict,
+    overwriteConflict,
+    reloadFromServer,
+    undo,
+    redo,
+    historyFlags,
+    resetHistory,
+    restoreDraft,
+    discardDraft,
     preview,
     setPreview,
     previewError,

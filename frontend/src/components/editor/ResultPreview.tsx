@@ -1,6 +1,8 @@
-import { BlockDef, Preview, Run, metricValue } from "../../api";
+import { useEffect, useState } from "react";
+import { ApiError, BlockDef, errorMessage, Preview, Run, metricValue, saveDatasetFromRun } from "../../api";
 import { Icon } from "../ui";
-import { formatCell, plural, statusLabel } from "../../lib/graph";
+import { formatCell } from "../../lib/graph";
+import { isNoResultMessage, useI18n } from "../../i18n";
 
 export default function ResultPreview({
   projectId,
@@ -11,6 +13,7 @@ export default function ResultPreview({
   selectedDef,
   run,
   onOpenHistory,
+  onDatasetSaved,
 }: {
   projectId: string;
   preview: Preview | null;
@@ -20,46 +23,90 @@ export default function ResultPreview({
   selectedDef?: BlockDef;
   run: Run | null;
   onOpenHistory: () => void;
+  onDatasetSaved?: () => void;
 }) {
+  const { t, plural, statusLabel, blockLabel } = useI18n();
+  const [saveBusy, setSaveBusy] = useState(false);
+  const [saveNotice, setSaveNotice] = useState("");
+  const [saveError, setSaveError] = useState("");
   const metrics = preview?.metrics || (selectedNode && run?.nodes?.[selectedNode.id]?.metrics) || null;
   const nodeRun = selectedNode ? run?.nodes?.[selectedNode.id] : null;
+  const runId = preview?.run_id || run?.id || "";
+  const canSaveDataset = Boolean(selectedNode && preview?.kind === "table" && runId);
+
+  useEffect(() => {
+    setSaveNotice("");
+    setSaveError("");
+  }, [selectedNode?.id, preview?.run_id]);
+
+  const saveAsDataset = async () => {
+    if (!selectedNode || !preview || !runId) return;
+    const suggested = `${selectedNode.id}_${runId.slice(0, 8)}`;
+    const input = window.prompt(t("datasets.fromRunPrompt"), suggested);
+    if (input === null) return;
+    setSaveBusy(true);
+    setSaveNotice("");
+    setSaveError("");
+    try {
+      const created = await saveDatasetFromRun({
+        project_id: projectId,
+        run_id: runId,
+        node_id: selectedNode.id,
+        ...(input.trim() ? { name: input.trim() } : {}),
+      });
+      setSaveNotice(t("datasets.fromRunSaved", { name: created.name || created.id }));
+      onDatasetSaved?.();
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.status === 413) setSaveError(t("datasets.errorTooLarge"));
+        else if (e.status === 403) setSaveError(t("datasets.errorForbidden"));
+        else if (e.status === 404) setSaveError(t("datasets.errorRunMissing"));
+        else if (e.status === 400) setSaveError(t("datasets.errorNoParquet"));
+        else setSaveError(errorMessage(e));
+      } else {
+        setSaveError(errorMessage(e));
+      }
+    } finally {
+      setSaveBusy(false);
+    }
+  };
   return (
     <section className="result-panel">
       <div className="result-head">
         <div className="result-title">
           <span className="result-icon"><Icon name="chart" size={15} /></span>
           <span className="result-heading-text">
-            Результат{selectedDef ? `: ${selectedDef.label}` : ""}
+            {t("result.title")}{selectedDef ? `: ${blockLabel(selectedDef)}` : ""}
           </span>
           {preview?.run_id && <span className="result-run meta-chip">{preview.run_id}</span>}
-          {preview?.stale && <span className="badge warn">checkpoint устарел</span>}
+          {preview?.stale && <span className="badge warn">{t("result.stale")}</span>}
           {nodeRun?.status && <span className={`node-status ${nodeRun.status}`}>{statusLabel(nodeRun.status)}</span>}
         </div>
         <button className="ghost small" onClick={onOpenHistory}>
           <Icon name="history" size={14} />
-          История
+          {t("result.history")}
         </button>
       </div>
       {!selectedNode && (
         <div className="result-empty result-empty-rich">
           <div className="result-empty-icon"><Icon name="chart" size={22} /></div>
           <div>
-            <strong>Здесь появится результат</strong>
-            <span>Выберите блок, чтобы увидеть метрики, схему и первые строки данных.</span>
+            <strong>{t("result.emptyStrong")}</strong>
+            <span>{t("result.emptyText")}</span>
           </div>
         </div>
       )}
       {selectedNode && previewLoading && (
-        <div className="result-empty muted result-loading"><span className="spinner" /> Загрузка результата…</div>
+        <div className="result-empty muted result-loading"><span className="spinner" /> {t("result.loading")}</div>
       )}
       {selectedNode && !previewLoading && previewError && (
         <div className={nodeRun?.status === "failed" ? "result-empty error-text" : "result-empty muted"}>
           {nodeRun?.status === "failed"
-            ? nodeRun.error || "Ошибка выполнения узла"
+            ? nodeRun.error || t("result.nodeFailed")
             : nodeRun?.status === "running" || nodeRun?.status === "pending"
-            ? "Узел ещё выполняется…"
-            : previewError.includes("Нет результатов") || previewError.includes("нет результата")
-            ? "Результата пока нет. Запустите граф или этот узел."
+            ? t("result.nodeRunning")
+            : isNoResultMessage(previewError)
+            ? t("result.noResultYet")
             : previewError}
         </div>
       )}
@@ -78,9 +125,9 @@ export default function ResultPreview({
           {preview.kind === "table" && preview.columns && (
             <div className="preview-wrap">
               <div className="preview-meta">
-                <span className="meta-chip"><Icon name="layers" size={12} /> {plural(preview.total_rows, "строка", "строки", "строк")}</span>
-                <span className="meta-chip">показаны первые {preview.rows?.length || 0}</span>
-                <span className="meta-chip">порт {preview.port}</span>
+                <span className="meta-chip"><Icon name="layers" size={12} /> {plural("rows", preview.total_rows)}</span>
+                <span className="meta-chip">{t("result.shown", { count: preview.rows?.length || 0 })}</span>
+                <span className="meta-chip">{t("result.port", { port: preview.port ?? "" })}</span>
                 <a
                   className="ghost-link small"
                   href={`/api/projects/${projectId}/nodes/${selectedNode.id}/preview.csv${
@@ -88,9 +135,22 @@ export default function ResultPreview({
                   }`}
                   download
                 >
-                  Скачать CSV
+                  {t("result.downloadCsv")}
                 </a>
+                {canSaveDataset && (
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={saveAsDataset}
+                    disabled={saveBusy}
+                  >
+                    <Icon name="save" size={13} />
+                    {saveBusy ? t("datasets.saving") : t("datasets.saveFromRun")}
+                  </button>
+                )}
               </div>
+              {saveNotice && <div className="box ok">{saveNotice}</div>}
+              {saveError && <div className="box error">{saveError}</div>}
               <div className="table-scroll">
                 <table className="preview-table">
                   <thead>
@@ -117,18 +177,18 @@ export default function ResultPreview({
               </div>
               {(preview.summary || []).length > 0 && (
                 <details className="preview-summary">
-                  <summary>Профиль колонок</summary>
+                  <summary>{t("result.columnProfile")}</summary>
                   <div className="table-scroll">
                     <table className="preview-table">
                       <thead>
                         <tr>
-                          <th>Колонка</th>
-                          <th>Тип</th>
-                          <th>Уникальных</th>
-                          <th>Пропуски</th>
-                          <th>Мин</th>
-                          <th>Макс</th>
-                          <th>Среднее</th>
+                          <th>{t("result.colColumn")}</th>
+                          <th>{t("result.colType")}</th>
+                          <th>{t("result.colUnique")}</th>
+                          <th>{t("result.colNulls")}</th>
+                          <th>{t("result.colMin")}</th>
+                          <th>{t("result.colMax")}</th>
+                          <th>{t("result.colAvg")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -152,18 +212,18 @@ export default function ResultPreview({
           )}
           {preview.kind === "model" && (
             <div className="model-preview">
-              <div className="model-preview-title"><span className="block-icon"><Icon name="cpu" size={15} /></span> Обученная модель</div>
+              <div className="model-preview-title"><span className="block-icon"><Icon name="cpu" size={15} /></span> {t("result.trainedModel")}</div>
               {preview.meta && (
                 <div className="kv">
-                  <div><span className="muted">Тип:</span> {preview.meta.model_type}</div>
-                  <div><span className="muted">Задача:</span> {preview.meta.task}</div>
-                  <div><span className="muted">Target:</span> {preview.meta.target}</div>
-                  <div><span className="muted">Признаки:</span> {(preview.meta.features || []).join(", ")}</div>
+                  <div><span className="muted">{t("result.type")}</span> {preview.meta.model_type}</div>
+                  <div><span className="muted">{t("result.task")}</span> {preview.meta.task === "classification" || preview.meta.task === "regression" ? t(`task.${preview.meta.task}`) : preview.meta.task}</div>
+                  <div><span className="muted">{t("result.target")}</span> {preview.meta.target}</div>
+                  <div><span className="muted">{t("result.features")}</span> {(preview.meta.features || []).join(", ")}</div>
                 </div>
               )}
             </div>
           )}
-          {preview.kind === "none" && <div className="muted">У узла нет табличного результата.</div>}
+          {preview.kind === "none" && <div className="muted">{t("result.noTable")}</div>}
         </div>
       )}
     </section>

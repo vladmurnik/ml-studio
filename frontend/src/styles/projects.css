@@ -581,3 +581,110 @@
   font-size: 11px;
 }
 
+/* Dashboard */
+.dashboard-section {
+  margin-top: 28px;
+}
+
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.dashboard-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--k53);
+  border-radius: 14px;
+  background: linear-gradient(160deg, var(--g56), var(--g12));
+}
+
+.dashboard-col-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--k122);
+}
+
+.dashboard-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 9px 10px;
+  border: 1px solid var(--g38);
+  border-radius: 10px;
+  background: var(--g43);
+  color: var(--k227);
+  text-align: left;
+  white-space: normal;
+}
+
+.dashboard-item:hover:not(:disabled) {
+  border-color: var(--k93);
+  background: var(--g51);
+}
+
+.dashboard-item:disabled {
+  opacity: 0.7;
+}
+
+.dashboard-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dashboard-item-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.dashboard-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--k177);
+}
+
+.dashboard-item-error {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--red);
+}
+
+.create-card select {
+  height: 40px;
+  margin-bottom: 2px;
+  background: var(--g109);
+}
+
+.create-card .create-team-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.create-team-field .muted.small {
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+@media (max-width: 900px) {
+  .dashboard-grid {
+    grid-template-columns: 1fr;
+  }
+}
+

@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { RunSummary, formatTime, metricValue } from "../../api";
 import { Icon } from "../ui";
-import { statusLabel } from "../../lib/graph";
+import { useI18n } from "../../i18n";
 
 function UnionMetrics(history: RunSummary[]): Record<string, (h: RunSummary) => number | undefined> {
   const keys = new Set<string>();
@@ -35,27 +35,28 @@ function HistoryTable({
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
+  const { t, statusLabel } = useI18n();
   const getters = useMemo(() => UnionMetrics(history), [history]);
   const metricKeys = Object.keys(getters);
   return (
     <div className="history-wrap">
       <div className="modal-toolbar">
-        <button className="small" onClick={() => onReload()}>Обновить</button>
+        <button className="small" onClick={() => onReload()}>{t("common.refresh")}</button>
         <span className="muted small">
           {busy
-            ? "Идёт выполнение запуска: выбор другого запуска станет доступен после его завершения или отмены."
-            : "Клик по строке откроет результаты запуска на холсте."}
+            ? t("runs.busyHint")
+            : t("runs.selectHint")}
         </span>
       </div>
-      {history.length === 0 && <div className="muted result-empty">Запусков ещё нет.</div>}
+      {history.length === 0 && <div className="muted result-empty">{t("runs.empty")}</div>}
       {history.length > 0 && (
         <div className="table-scroll history-scroll">
           <table className="preview-table history-table">
             <thead>
               <tr>
-                <th>Запуск</th>
-                <th>Статус</th>
-                <th>Цель</th>
+                <th>{t("runs.colRun")}</th>
+                <th>{t("runs.colStatus")}</th>
+                <th>{t("runs.colTarget")}</th>
                 {metricKeys.map((k) => (
                   <th key={k}>{k}</th>
                 ))}
@@ -75,7 +76,7 @@ function HistoryTable({
                   <td>
                     <span className={`node-status ${h.status}`}>{statusLabel(h.status)}</span>
                   </td>
-                  <td>{h.target_node_id || "весь граф"}</td>
+                  <td>{h.target_node_id || t("runs.wholeGraph")}</td>
                   {metricKeys.map((k) => {
                     const v = getters[k](h);
                     return <td key={k}>{v === undefined ? "—" : metricValue(v)}</td>;
@@ -86,33 +87,33 @@ function HistoryTable({
                         className="ghost-link small"
                         href={`/api/runs/${h.id}/script`}
                         download
-                        title="Скачать Python-скрипт запуска"
+                        title={t("runs.scriptTitle")}
                         onClick={(e) => e.stopPropagation()}
                       >
-                        Скрипт
+                        {t("runs.script")}
                       </a>
                       <a
                         className="ghost-link small"
                         href={`/api/runs/${h.id}/log`}
                         target="_blank"
                         rel="noreferrer"
-                        title="Открыть лог worker-процесса"
+                        title={t("runs.logTitle")}
                         onClick={(e) => e.stopPropagation()}
                       >
-                        Лог
+                        {t("runs.log")}
                       </a>
                       <button
                         type="button"
                         className="ghost danger-text small"
                         disabled={busy}
-                        title="Удалить запуск из истории"
-                        aria-label="Удалить запуск из истории"
+                        title={t("runs.deleteTitle")}
+                        aria-label={t("runs.deleteTitle")}
                         onClick={(e) => {
                           e.stopPropagation();
                           onDelete(h.id);
                         }}
                       >
-                        Удалить
+                        {t("common.delete")}
                       </button>
                     </div>
                   </td>
@@ -152,15 +153,16 @@ export default function RunsPanel({
   onSelect: (id: string) => void;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>История запусков и метрики</h3>
-            <p className="modal-subtitle">Сравнивайте запуски и открывайте результаты прошлых вычислений.</p>
+            <h3>{t("runs.modalTitle")}</h3>
+            <p className="modal-subtitle">{t("runs.modalSubtitle")}</p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>
             <Icon name="close" size={16} />
           </button>
         </div>

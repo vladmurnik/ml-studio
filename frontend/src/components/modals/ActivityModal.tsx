@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage, formatTime } from "../../api";
+import { useI18n } from "../../i18n";
 
 type ActivityEvent = {
   id: number;
@@ -11,29 +12,11 @@ type ActivityEvent = {
   created_at: string;
 };
 
-const ACTION_LABEL: Record<string, string> = {
-  "project.created": "Проект создан",
-  "project.graph_updated": "Граф сохранён",
-  "project.renamed": "Проект переименован",
-  "project.duplicated": "Проект дублирован",
-  "project.deleted": "Проект удалён",
-  "project.imported": "Проект импортирован",
-  "project.transferred": "Проект перенесён в другую команду",
-  "project.exported_python": "Экспорт Python",
-  "project.exported_json": "Экспорт JSON",
-  "project.comment_added": "Добавлен комментарий",
-  "project.comment_deleted": "Удалён комментарий",
-  "run.started": "Запуск запущен",
-  "run.cancelled": "Запуск отменён",
-  "run.deleted": "Запуск удалён из истории",
-  "host.remote_run": "Запуск на внешней машине",
-};
-
 const FILTERS = [
-  { value: "", label: "Все события" },
-  { value: "project.", label: "Изменения проекта" },
-  { value: "run.", label: "Запуски" },
-  { value: "host.", label: "Внешние машины" },
+  { value: "", key: "activity.filterAll" },
+  { value: "project.", key: "activity.filterProject" },
+  { value: "run.", key: "activity.filterRun" },
+  { value: "host.", key: "activity.filterHost" },
 ];
 
 export default function ActivityModal({
@@ -45,6 +28,7 @@ export default function ActivityModal({
   projectName: string;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [filter, setFilter] = useState("");
   const [loading, setLoading] = useState(true);
@@ -73,37 +57,41 @@ export default function ActivityModal({
       <div className="modal activity-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Активность проекта</h3>
-            <p className="modal-subtitle">{projectName} · изменения, запуски и экспорт участников команды</p>
+            <h3>{t("activity.title")}</h3>
+            <p className="modal-subtitle">{t("activity.subtitle", { project: projectName })}</p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>×</button>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>×</button>
         </div>
         <div className="activity-toolbar">
-          <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Фильтр событий">
+          <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label={t("activity.filterAria")}>
             {FILTERS.map((f) => (
-              <option key={f.value} value={f.value}>{f.label}</option>
+              <option key={f.value} value={f.value}>{t(f.key)}</option>
             ))}
           </select>
           <button className="ghost small" type="button" onClick={() => load()} disabled={loading}>
-            Обновить
+            {t("common.refresh")}
           </button>
         </div>
         {error && <div className="box error">{error}</div>}
         <div className="activity-list">
-          {loading && <div className="muted small">Загрузка…</div>}
+          {loading && <div className="muted small">{t("common.loading")}</div>}
           {!loading && !error && !events.length && (
-            <div className="muted small">Событий пока нет.</div>
+            <div className="muted small">{t("activity.empty")}</div>
           )}
           {events.map((event) => (
             <div className="activity-row" key={event.id}>
               <div className="activity-dot" aria-hidden="true" />
               <div className="activity-body">
                 <div className="activity-head">
-                  <span className="activity-title">{ACTION_LABEL[event.action] || event.action}</span>
+                  <span className="activity-title">
+                    {t(`activity.action.${event.action}`) === `activity.action.${event.action}`
+                      ? event.action
+                      : t(`activity.action.${event.action}`)}
+                  </span>
                   <span className="muted small">{formatTime(event.created_at)}</span>
                 </div>
                 <div className="muted small">
-                  {event.actor || "система"}
+                  {event.actor || t("activity.system")}
                   {event.detail ? ` · ${event.detail}` : ""}
                 </div>
               </div>

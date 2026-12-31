@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useAuth } from "../AuthGate";
 import AccountModal from "./modals/AccountModal";
+import { useI18n } from "../i18n";
 
 const ICON_PATHS: Record<string, ReactNode> = {
   play: <polygon points="8 5 19 12 8 19 8 5" fill="currentColor" stroke="none" />,
@@ -16,6 +17,12 @@ const ICON_PATHS: Record<string, ReactNode> = {
       <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
       <path d="M3 3v5h5" />
       <path d="M12 7v5l3 2" />
+    </>
+  ),
+  calendar: (
+    <>
+      <rect x="4" y="5" width="16" height="16" rx="2" />
+      <path d="M8 3v4M16 3v4M4 10h16" />
     </>
   ),
   code: (
@@ -150,6 +157,18 @@ const ICON_PATHS: Record<string, ReactNode> = {
     </>
   ),
   close: <path d="m6 6 12 12M18 6 6 18" />,
+  undo: (
+    <>
+      <path d="M9 7 4 12l5 5" />
+      <path d="M4 12h10a5 5 0 0 1 0 10h-2" />
+    </>
+  ),
+  redo: (
+    <>
+      <path d="m15 7 5 5-5 5" />
+      <path d="M20 12H10a5 5 0 0 0 0 10h2" />
+    </>
+  ),
   sparkles: (
     <>
       <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
@@ -209,10 +228,11 @@ export function LogoMark({ size = 32 }: { size?: number }) {
 }
 
 export function UserChip({ compact = false }: { compact?: boolean }) {
+  const { t } = useI18n();
   const { user, authRequired, logout } = useAuth();
   const [accountOpen, setAccountOpen] = useState(false);
   if (!user || !authRequired) {
-    return <span className="local-status"><span className="status-dot" />Открытый режим</span>;
+    return <span className="local-status"><span className="status-dot" />{t("ui.localMode")}</span>;
   }
   return (
     <>
@@ -220,8 +240,8 @@ export function UserChip({ compact = false }: { compact?: boolean }) {
         <span className="user-avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span>
         <span className="user-name" title={user.username}>{user.username}</span>
         {user.role === "admin" && <span className="role-badge">admin</span>}
-        <button type="button" className="ghost small" onClick={() => setAccountOpen(true)}>Аккаунт</button>
-        <button type="button" className="ghost small" onClick={() => logout()}>Выйти</button>
+        <button type="button" className="ghost small" onClick={() => setAccountOpen(true)}>{t("ui.account")}</button>
+        <button type="button" className="ghost small" onClick={() => logout()}>{t("ui.logout")}</button>
       </span>
       {accountOpen && <AccountModal onClose={() => setAccountOpen(false)} />}
     </>

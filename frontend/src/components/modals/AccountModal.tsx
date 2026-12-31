@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, formatTime, setCsrfToken } from "../../api";
+import { api, errorMessage, formatTime, MaintenanceResult, setCsrfToken } from "../../api";
 import { useAuth } from "../../AuthGate";
+import { useI18n } from "../../i18n";
 
 type SessionInfo = {
   id: string;
@@ -22,6 +23,7 @@ type ApiTokenInfo = {
 };
 
 export default function AccountModal({ onClose }: { onClose: () => void }) {
+  const { t } = useI18n();
   const { user, logout } = useAuth();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [sessionsError, setSessionsError] = useState("");
@@ -38,6 +40,9 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
   const [createdToken, setCreatedToken] = useState("");
   const [tokenError, setTokenError] = useState("");
   const [tokenNotice, setTokenNotice] = useState("");
+  const [cleanupResult, setCleanupResult] = useState<MaintenanceResult | null>(null);
+  const [cleanupError, setCleanupError] = useState("");
+  const [cleanupBusy, setCleanupBusy] = useState(false);
 
   const loadSessions = useCallback(async () => {
     setSessionsError("");
@@ -89,16 +94,16 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
   const copyToken = async () => {
     if (!createdToken) return;
     try {
-      if (!navigator.clipboard?.writeText) throw new Error("буфер обмена недоступен");
+      if (!navigator.clipboard?.writeText) throw new Error(t("common.clipboardUnavailable"));
       await navigator.clipboard.writeText(createdToken);
-      setTokenNotice("Токен скопирован в буфер обмена");
+      setTokenNotice(t("account.tokenCopied"));
     } catch (e) {
-      setTokenNotice("Не удалось скопировать: " + errorMessage(e));
+      setTokenNotice(t("common.copyFailed", { msg: errorMessage(e) }));
     }
   };
 
   const revokeToken = async (token: ApiTokenInfo) => {
-    if (!window.confirm(`Отозвать API-токен «${token.name}»? Скрипты с ним перестанут работать.`)) return;
+    if (!window.confirm(t("account.revokeTokenConfirm", { name: token.name }))) return;
     setTokenError("");
     setBusy(true);
     try {
@@ -113,7 +118,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
 
   const revoke = async (session: SessionInfo) => {
     if (session.is_current) {
-      if (!window.confirm("Завершить текущий сеанс? Потребуется снова войти.")) return;
+      if (!window.confirm(t("account.endCurrentConfirm"))) return;
     }
     setBusy(true);
     setSessionsError("");
@@ -150,7 +155,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
     setPasswordError("");
     setPasswordNotice("");
     if (newPassword !== confirmPassword) {
-      setPasswordError("Новый пароль и подтверждение не совпадают");
+      setPasswordError(t("account.passwordMismatch"));
       return;
     }
     setBusy(true);
@@ -163,7 +168,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
-      setPasswordNotice("Пароль изменён. Остальные сеансы завершены.");
+      setPasswordNotice(t("account.passwordChanged"));
       await loadSessions();
     } catch (err) {
       setPasswordError(errorMessage(err));
@@ -174,46 +179,72 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
 
   const hasOthers = sessions.some((s) => !s.is_current);
 
+  const formatBytes = (bytes: number): string => {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    const value = bytes / 1024 ** idx;
+    return `${value.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  };
+
+  const runCleanup = async (dryRun: boolean) => {
+    if (!dryRun && !window.confirm(t("maintenance.confirm"))) return;
+    setCleanupBusy(true);
+    setCleanupError("");
+    setCleanupResult(null);
+    try {
+      const res = await api<MaintenanceResult>(
+        `/api/maintenance/cleanup?dry_run=${dryRun ? "true" : "false"}`,
+        { method: "POST" }
+      );
+      setCleanupResult(res);
+    } catch (e) {
+      setCleanupError(errorMessage(e));
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal account-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h3>Аккаунт</h3>
+            <h3>{t("account.title")}</h3>
             <p className="modal-subtitle">
-              {user?.username}{user?.role === "admin" ? " · администратор" : ""}
+              {user?.username}{user?.role === "admin" ? t("account.adminSuffix") : ""}
             </p>
           </div>
-          <button className="ghost icon-button modal-close" aria-label="Закрыть" onClick={onClose}>×</button>
+          <button className="ghost icon-button modal-close" aria-label={t("common.close")} onClick={onClose}>×</button>
         </div>
 
         <div className="account-section">
           <div className="section-heading">
-            <div className="section-title">Активные сеансы</div>
+            <div className="section-title">{t("account.sessions")}</div>
             <button className="ghost small" onClick={revokeOthers} disabled={busy || !hasOthers}>
-              Завершить другие сеансы
+              {t("account.revokeOthers")}
             </button>
           </div>
           {sessionsError && <div className="box error">{sessionsError}</div>}
           <div className="session-list">
-            {loading && <div className="muted small">Загрузка…</div>}
-            {!loading && !sessions.length && <div className="muted small">Активных сеансов нет.</div>}
+            {loading && <div className="muted small">{t("common.loading")}</div>}
+            {!loading && !sessions.length && <div className="muted small">{t("account.noSessions")}</div>}
             {sessions.map((s) => (
               <div className={`session-row ${s.is_current ? "current" : ""}`} key={s.id}>
                 <div className="session-info">
                   <div className="session-title">
-                    <span className="session-ip">{s.ip || "IP неизвестен"}</span>
-                    {s.is_current && <span className="role-badge">текущий</span>}
+                    <span className="session-ip">{s.ip || t("account.unknownIp")}</span>
+                    {s.is_current && <span className="role-badge">{t("account.current")}</span>}
                   </div>
                   <div className="muted small">
-                    Вход: {formatTime(s.created_at)} · Активность: {s.last_seen_at ? formatTime(s.last_seen_at) : "—"}
+                    {t("account.loginMeta", { time: formatTime(s.created_at), last: s.last_seen_at ? formatTime(s.last_seen_at) : "—" })}
                   </div>
                   {s.user_agent && (
                     <div className="session-agent muted small" title={s.user_agent}>{s.user_agent}</div>
                   )}
                 </div>
                 <button className="ghost danger-text small" disabled={busy} onClick={() => revoke(s)}>
-                  Завершить
+                  {t("account.end")}
                 </button>
               </div>
             ))}
@@ -221,18 +252,18 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="account-section">
-          <div className="section-title">API-токены для скриптов</div>
+          <div className="section-title">{t("account.tokensTitle")}</div>
           <div className="muted small">
-            Токен передаётся как <code>Authorization: Bearer &lt;токен&gt;</code>. Секрет показывается один раз; в базе хранится только хеш.
+            {t("account.tokensHintBefore")}<code>{t("account.tokenExample")}</code>{t("account.tokensHintAfter")}
           </div>
           {tokenError && <div className="box error">{tokenError}</div>}
           {tokenNotice && <div className="box success">{tokenNotice}</div>}
           {createdToken && (
             <div className="token-created">
-              <div className="muted small">Новый токен — скопируйте сейчас, повторно он не отображается:</div>
+              <div className="muted small">{t("account.newTokenHint")}</div>
               <div className="token-created-row">
-                <input readOnly value={createdToken} onFocus={(e) => e.target.select()} aria-label="Новый API-токен" />
-                <button className="primary small" type="button" onClick={copyToken}>Скопировать</button>
+                <input readOnly value={createdToken} onFocus={(e) => e.target.select()} aria-label={t("account.newTokenAria")} />
+                <button className="primary small" type="button" onClick={copyToken}>{t("account.copy")}</button>
               </div>
             </div>
           )}
@@ -240,15 +271,15 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
             <input
               value={tokenName}
               maxLength={80}
-              placeholder="Например, CI nightly"
+              placeholder={t("account.tokenNamePlaceholder")}
               onChange={(e) => setTokenName(e.target.value)}
-              aria-label="Название API-токена"
+              aria-label={t("account.tokenNameAria")}
             />
-            <select value={tokenDays} onChange={(e) => setTokenDays(e.target.value)} aria-label="Срок действия токена">
-              <option value="">Без срока</option>
-              <option value="30">30 дней</option>
-              <option value="90">90 дней</option>
-              <option value="365">365 дней</option>
+            <select value={tokenDays} onChange={(e) => setTokenDays(e.target.value)} aria-label={t("account.tokenTtlAria")}>
+              <option value="">{t("account.ttlNone")}</option>
+              <option value="30">{t("account.ttl30")}</option>
+              <option value="90">{t("account.ttl90")}</option>
+              <option value="365">{t("account.ttl365")}</option>
             </select>
             <button
               className="primary small"
@@ -256,32 +287,32 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
               disabled={busy || !tokenName.trim()}
               onClick={createToken}
             >
-              Создать токен
+              {t("account.createToken")}
             </button>
           </div>
           <div className="session-list">
-            {!tokens.length && <div className="muted small">Токенов пока нет.</div>}
-            {tokens.map((t) => (
-              <div className={`session-row ${t.revoked_at ? "revoked" : ""}`} key={t.id}>
+            {!tokens.length && <div className="muted small">{t("account.noTokens")}</div>}
+            {tokens.map((tok) => (
+              <div className={`session-row ${tok.revoked_at ? "revoked" : ""}`} key={tok.id}>
                 <div className="session-info">
                   <div className="session-title">
-                    <span className="session-ip">{t.name}</span>
-                    {t.revoked_at ? (
-                      <span className="role-badge">отозван</span>
-                    ) : t.expires_at ? (
-                      <span className="muted small">до {formatTime(t.expires_at)}</span>
+                    <span className="session-ip">{tok.name}</span>
+                    {tok.revoked_at ? (
+                      <span className="role-badge">{t("account.revoked")}</span>
+                    ) : tok.expires_at ? (
+                      <span className="muted small">{t("account.expiresAt", { time: formatTime(tok.expires_at) })}</span>
                     ) : (
-                      <span className="muted small">без срока</span>
+                      <span className="muted small">{t("account.noExpiry")}</span>
                     )}
                   </div>
                   <div className="muted small">
-                    Создан: {formatTime(t.created_at)} · Последнее использование:{" "}
-                    {t.last_used_at ? formatTime(t.last_used_at) : "не использовался"}
+                    {t("account.createdMeta", { time: formatTime(tok.created_at) })}
+                    {tok.last_used_at ? formatTime(tok.last_used_at) : t("account.neverUsed")}
                   </div>
                 </div>
-                {!t.revoked_at && (
-                  <button className="ghost danger-text small" disabled={busy} onClick={() => revokeToken(t)}>
-                    Отозвать
+                {!tok.revoked_at && (
+                  <button className="ghost danger-text small" disabled={busy} onClick={() => revokeToken(tok)}>
+                    {t("account.revoke")}
                   </button>
                 )}
               </div>
@@ -289,13 +320,69 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
+        {user?.role === "admin" && (
+          <div className="account-section">
+            <div className="section-heading">
+              <div className="section-title">{t("maintenance.title")}</div>
+            </div>
+            <div className="muted small">{t("maintenance.hint")}</div>
+            {cleanupError && <div className="box error">{cleanupError}</div>}
+            <div className="modal-actions maintenance-actions">
+              <button
+                type="button"
+                className="ghost small"
+                disabled={cleanupBusy}
+                onClick={() => runCleanup(true)}
+              >
+                {cleanupBusy ? t("common.loading") : t("maintenance.dryRun")}
+              </button>
+              <button
+                type="button"
+                className="danger small"
+                disabled={cleanupBusy}
+                onClick={() => runCleanup(false)}
+              >
+                {t("maintenance.run")}
+              </button>
+            </div>
+            {cleanupResult && (
+              <div className="cleanup-result">
+                <div className="cleanup-result-title">
+                  {cleanupResult.dry_run ? t("maintenance.resultDry") : t("maintenance.resultDone")}
+                </div>
+                <div className="cleanup-grid">
+                  <span>{t("maintenance.runsDeleted")}</span>
+                  <strong>{cleanupResult.runs_deleted}</strong>
+                  <span>{t("maintenance.cacheDirs")}</span>
+                  <strong>{cleanupResult.cache_dirs_deleted}</strong>
+                  <span>{t("maintenance.cacheFiles")}</span>
+                  <strong>{cleanupResult.cache_files_deleted}</strong>
+                  <span>{t("maintenance.cacheFreed")}</span>
+                  <strong>{formatBytes(cleanupResult.cache_bytes_freed)}</strong>
+                  <span>{t("maintenance.logsTruncated")}</span>
+                  <strong>{cleanupResult.logs_truncated}</strong>
+                  <span>{t("maintenance.logFreed")}</span>
+                  <strong>{formatBytes(cleanupResult.log_bytes_freed)}</strong>
+                  <span>{t("maintenance.totalFreed")}</span>
+                  <strong>{formatBytes(cleanupResult.bytes_freed)}</strong>
+                </div>
+                {cleanupResult.run_ids?.length > 0 && (
+                  <div className="muted small cleanup-run-ids">
+                    {t("maintenance.runIds")}: {cleanupResult.run_ids.join(", ")}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="account-section">
-          <div className="section-title">Смена пароля</div>
+          <div className="section-title">{t("account.changePassword")}</div>
           {passwordError && <div className="box error">{passwordError}</div>}
           {passwordNotice && <div className="box success">{passwordNotice}</div>}
           <form className="password-form" onSubmit={changePassword}>
             <label className="field">
-              <span className="field-label">Текущий пароль</span>
+              <span className="field-label">{t("account.currentPassword")}</span>
               <input
                 type="password"
                 autoComplete="current-password"
@@ -305,7 +392,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
               />
             </label>
             <label className="field">
-              <span className="field-label">Новый пароль (от 10 символов)</span>
+              <span className="field-label">{t("account.newPassword")}</span>
               <input
                 type="password"
                 autoComplete="new-password"
@@ -316,7 +403,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
               />
             </label>
             <label className="field">
-              <span className="field-label">Повторите новый пароль</span>
+              <span className="field-label">{t("account.confirmPassword")}</span>
               <input
                 type="password"
                 autoComplete="new-password"
@@ -332,7 +419,7 @@ export default function AccountModal({ onClose }: { onClose: () => void }) {
                 className="primary small"
                 disabled={busy || !currentPassword || !newPassword || !confirmPassword}
               >
-                Изменить пароль
+                {t("account.changePasswordSubmit")}
               </button>
             </div>
           </form>
