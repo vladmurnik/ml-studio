@@ -51,6 +51,11 @@ class SqlSourceParams(BaseModel):
     query: str = "SELECT 1 AS value"
 
 
+class FileSourceParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    dataset_id: str = ""
+
+
 class FilterParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     expression: str = "1=1"
@@ -321,6 +326,16 @@ TEXT_TYPE = _port("table", "Таблица", "table")
 MODEL_PORT = _port("model", "Модель", "model")
 
 BLOCKS: dict[str, BlockDef] = {
+    "file_source": BlockDef(
+        type="file_source",
+        label="Файл-датасет",
+        category="Источники данных",
+        description="Чтение загруженного датасета CSV или Parquet из хранилища данных.",
+        inputs=[],
+        outputs=[_port("out", "Данные", "table")],
+        fields=[_field("dataset_id", "Датасет", "dataset", "")],
+        params_model=FileSourceParams,
+    ),
     "sql_source": BlockDef(
         type="sql_source",
         label="SQL-запрос",
@@ -802,6 +817,45 @@ def sql_literal(value: Any) -> str:
 
 def split_csv(value: str) -> list[str]:
     return [p.strip() for p in (value or "").split(",") if p.strip()]
+
+
+def dataset_relation_sql(path: str, fmt: str) -> str:
+    normalized = str(fmt or "").strip().lower()
+    if normalized in ("parquet", "pq"):
+        return f"read_parquet({sql_literal(str(path))})"
+    if normalized in ("csv", "tsv", "txt"):
+        return f"read_csv_auto({sql_literal(str(path))})"
+    raise ValueError(f"Неподдерживаемый формат датасета: {fmt}")
+
+
+def inspect_dataset_file(path: str, fmt: str) -> tuple[list[dict[str, str]], int]:
+    con = duckdb.connect()
+    try:
+        rel = dataset_relation_sql(path, fmt)
+        desc = con.sql(f"DESCRIBE SELECT * FROM {rel}").fetchall()
+        columns = [{"name": str(row[0]), "type": str(row[1])} for row in desc]
+        if not columns:
+            raise ValueError("Датасет не содержит колонок")
+        total = int(con.sql(f"SELECT COUNT(*) FROM {rel}").fetchall()[0][0])
+        return columns, total
+    except duckdb.Error as exc:
+        message = str(exc).strip().splitlines()[0][:300]
+        raise ValueError(f"Не удалось прочитать датасет: {message}") from exc
+    finally:
+        con.close()
+
+
+def query_dataset_rows(path: str, fmt: str, limit: int) -> list[list[Any]]:
+    con = duckdb.connect()
+    try:
+        rel = dataset_relation_sql(path, fmt)
+        rows = con.sql(f"SELECT * FROM {rel} LIMIT {int(limit)}").fetchall()
+        return [list(row) for row in rows]
+    except duckdb.Error as exc:
+        message = str(exc).strip().splitlines()[0][:300]
+        raise ValueError(f"Не удалось прочитать датасет: {message}") from exc
+    finally:
+        con.close()
 
 
 def _strip_trailing_sql(query: str) -> str:
@@ -2352,6 +2406,24 @@ def infer_schemas(
     team_id: str | None = None,
 ) -> dict[str, Any]:
     """Infer output schemas for a block. ``inputs`` maps port -> schema (list) or ModelInfo."""
+    if block_type == "file_source":
+        dataset_id = (params.get("dataset_id") or "").strip()
+        if not dataset_id:
+            raise BlockError("Выберите датасет")
+        record = store.get_dataset(dataset_id)
+        if not record:
+            raise BlockError("Датасет не найден")
+        if team_id is not None and (record.get("team_id") or "default") != team_id:
+            raise BlockError("Датасет принадлежит другой команде")
+        path = str(record.get("path") or "")
+        if not os.path.isfile(path):
+            raise BlockError(f"Файл датасета не найден: {dataset_id}")
+        try:
+            columns, _rows = inspect_dataset_file(path, record.get("format") or "csv")
+        except ValueError as exc:
+            raise BlockError(str(exc)) from exc
+        return {"out": columns}
+
     if block_type == "sql_source":
         connection_id = params.get("connection_id") or ""
         if not connection_id:

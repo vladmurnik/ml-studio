@@ -16,6 +16,7 @@ from urllib.parse import quote
 from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 
+from .api_errors import error_payload
 from .storage import Store, now_iso
 
 SESSION_COOKIE = "mlstudio_session"
@@ -282,10 +283,10 @@ def client_ip(scope: dict[str, Any]) -> str:
     return str(client[0]) if client else ""
 
 
-async def _send_json(send: Any, status: int, detail: str) -> None:
+async def _send_json(send: Any, status: int, detail: str, code: str | None = None) -> None:
     import json
 
-    body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+    body = json.dumps(error_payload(status, detail, code), ensure_ascii=False).encode("utf-8")
     await send(
         {
             "type": "http.response.start",
@@ -356,7 +357,7 @@ class AuthMiddleware:
             provided = request.headers.get(CSRF_HEADER, "")
             if not provided or not hmac.compare_digest(provided, session["csrf_token"]):
                 self._audit_permission_denied(scope, "reason=csrf")
-                await _send_json(send, 403, "Неверный или отсутствующий CSRF-токен")
+                await _send_json(send, 403, "Неверный или отсутствующий CSRF-токен", "CSRF")
                 return
         await self._run_audited(scope, receive, send)
 

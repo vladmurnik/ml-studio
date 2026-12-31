@@ -77,8 +77,15 @@ class Store:
         self.cache_root = self.data_dir / "cache"
         self.checkpoint_root = self.data_dir / "checkpoints"
         self.artifacts_root = self.data_dir / "artifacts"
+        self.datasets_root = self.data_dir / "datasets"
         self.runs_root = self.data_dir / "runs"
-        for path in (self.cache_root, self.checkpoint_root, self.artifacts_root / "models", self.runs_root):
+        for path in (
+            self.cache_root,
+            self.checkpoint_root,
+            self.artifacts_root / "models",
+            self.datasets_root,
+            self.runs_root,
+        ):
             path.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
@@ -582,6 +589,8 @@ class Store:
             conn.execute("UPDATE projects SET team_id = 'default' WHERE team_id = ?", (team_id,))
             conn.execute("UPDATE models SET team_id = 'default' WHERE team_id = ?", (team_id,))
             conn.execute("UPDATE connections SET team_id = 'default' WHERE team_id = ?", (team_id,))
+            conn.execute("UPDATE datasets SET team_id = 'default' WHERE team_id = ?", (team_id,))
+            conn.execute("UPDATE batch_jobs SET team_id = 'default' WHERE team_id = ?", (team_id,))
             conn.execute("DELETE FROM team_members WHERE team_id = ?", (team_id,))
             conn.execute("DELETE FROM team_invites WHERE team_id = ?", (team_id,))
             conn.execute("DELETE FROM service_tokens WHERE team_id = ?", (team_id,))
@@ -1285,6 +1294,12 @@ class Store:
         with self.connect() as conn:
             conn.execute("DELETE FROM project_locks WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM project_comments WHERE project_id = ?", (project_id,))
+            conn.execute(
+                "UPDATE batch_jobs SET schedule_id = NULL WHERE schedule_id IN "
+                "(SELECT id FROM schedules WHERE project_id = ?)",
+                (project_id,),
+            )
+            conn.execute("DELETE FROM schedules WHERE project_id = ?", (project_id,))
             run_rows = conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()
             conn.execute("DELETE FROM run_nodes WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)", (project_id,))
             conn.execute("DELETE FROM run_metrics WHERE project_id = ?", (project_id,))
@@ -1397,12 +1412,13 @@ class Store:
         target_node_id: str | None = None,
         refresh_sources: bool = False,
         refresh_checkpoints: list[str] | None = None,
+        schedule_id: str | None = None,
     ) -> dict[str, Any]:
         run_id = "run_" + uuid.uuid4().hex[:10]
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO runs (id, project_id, status, target_node_id, refresh_sources, refresh_checkpoints, graph_json, created_at) "
-                "VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)",
+                "INSERT INTO runs (id, project_id, status, target_node_id, refresh_sources, refresh_checkpoints, graph_json, created_at, schedule_id) "
+                "VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     project_id,
@@ -1411,6 +1427,7 @@ class Store:
                     json.dumps(refresh_checkpoints or []),
                     json.dumps(graph, ensure_ascii=False),
                     now_iso(),
+                    schedule_id,
                 ),
             )
             for node in graph.get("nodes", []):
@@ -1548,6 +1565,7 @@ class Store:
                     "status": row["status"],
                     "target_node_id": row["target_node_id"],
                     "refresh_sources": bool(row["refresh_sources"]),
+                    "schedule_id": row["schedule_id"],
                     "created_at": row["created_at"],
                     "started_at": row["started_at"],
                     "finished_at": row["finished_at"],
@@ -1823,6 +1841,479 @@ class Store:
         except OSError:
             pass
         return True
+
+    # ---------- datasets ----------
+    def _dataset_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        raw_columns = data.pop("columns_json", None)
+        try:
+            columns = json.loads(raw_columns or "[]")
+        except (TypeError, ValueError):
+            columns = []
+        data["columns"] = columns if isinstance(columns, list) else []
+        if data.get("path"):
+            data["path"] = str(self.resolve_model_path(data["path"]))
+        return data
+
+    def add_dataset(self, data: dict[str, Any]) -> dict[str, Any]:
+        dataset_id = data.get("id") or "ds_" + uuid.uuid4().hex[:10]
+        team_id = data.get("team_id") or "default"
+        columns = data.get("columns")
+        if columns is None and isinstance(data.get("columns_json"), str):
+            try:
+                columns = json.loads(data["columns_json"])
+            except ValueError:
+                columns = []
+        columns = columns if isinstance(columns, list) else []
+        path = self._store_path(str(data.get("path") or ""))
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO datasets (id, name, team_id, path, format, size_bytes, rows, columns_json, "
+                "created_by, created_at, file_mtime_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    dataset_id,
+                    str(data.get("name") or "Датасет"),
+                    team_id,
+                    path,
+                    str(data.get("format") or "csv"),
+                    int(data.get("size_bytes") or 0),
+                    int(data.get("rows") or 0),
+                    json.dumps(columns, ensure_ascii=False),
+                    data.get("created_by"),
+                    data.get("created_at") or now_iso(),
+                    data.get("file_mtime_ns"),
+                ),
+            )
+        return self.get_dataset(dataset_id)  # type: ignore[return-value]
+
+    def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT d.*, t.name AS team_name FROM datasets d "
+                "LEFT JOIN teams t ON t.id = COALESCE(d.team_id, 'default') WHERE d.id = ?",
+                (dataset_id,),
+            ).fetchone()
+        return self._dataset_row(row) if row else None
+
+    def list_datasets(
+        self, team_ids: set[str] | None = None, team_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if team_id is not None:
+            clauses.append("COALESCE(d.team_id, 'default') = ?")
+            params.append(team_id)
+        if team_ids is not None:
+            if not team_ids:
+                return []
+            placeholders = ",".join("?" for _ in team_ids)
+            clauses.append(f"COALESCE(d.team_id, 'default') IN ({placeholders})")
+            params.extend(sorted(team_ids))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT d.*, t.name AS team_name FROM datasets d "
+                "LEFT JOIN teams t ON t.id = COALESCE(d.team_id, 'default')"
+                f"{where} ORDER BY d.created_at DESC, d.rowid DESC",
+                params,
+            ).fetchall()
+        return [self._dataset_row(row) for row in rows]
+
+    def update_dataset_metadata(
+        self,
+        dataset_id: str,
+        *,
+        size_bytes: int | None = None,
+        rows: int | None = None,
+        columns: list[dict[str, Any]] | None = None,
+        file_mtime_ns: int | None = None,
+    ) -> dict[str, Any] | None:
+        fields: list[str] = []
+        values: list[Any] = []
+        if size_bytes is not None:
+            fields.append("size_bytes = ?")
+            values.append(int(size_bytes))
+        if rows is not None:
+            fields.append("rows = ?")
+            values.append(int(rows))
+        if columns is not None:
+            fields.append("columns_json = ?")
+            values.append(json.dumps(columns, ensure_ascii=False))
+        if file_mtime_ns is not None:
+            fields.append("file_mtime_ns = ?")
+            values.append(int(file_mtime_ns))
+        if not fields:
+            return self.get_dataset(dataset_id)
+        values.append(dataset_id)
+        with self.connect() as conn:
+            cur = conn.execute(f"UPDATE datasets SET {', '.join(fields)} WHERE id = ?", values)
+            if cur.rowcount == 0:
+                return None
+        return self.get_dataset(dataset_id)
+
+    def delete_dataset(self, dataset_id: str) -> bool:
+        record = self.get_dataset(dataset_id)
+        if not record:
+            return False
+        with self.connect() as conn:
+            conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
+        path = Path(str(record.get("path") or ""))
+        try:
+            resolved = path.resolve()
+            if resolved.parent == self.datasets_root.resolve() and resolved.is_file():
+                resolved.unlink()
+        except OSError:
+            pass
+        return True
+
+    # ---------- schedules ----------
+    def _schedule_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["enabled"] = bool(data.get("enabled"))
+        data["refresh_sources"] = bool(data.get("refresh_sources"))
+        return data
+
+    def create_schedule(self, data: dict[str, Any]) -> dict[str, Any]:
+        schedule_id = data.get("id") or "sch_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO schedules (id, project_id, cron, timezone, target_node_id, refresh_sources, "
+                "enabled, created_by, created_at, updated_at, next_run_at, last_run_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    schedule_id,
+                    data["project_id"],
+                    data["cron"],
+                    data.get("timezone") or "UTC",
+                    data.get("target_node_id") or None,
+                    int(bool(data.get("refresh_sources"))),
+                    int(bool(data.get("enabled", True))),
+                    data.get("created_by"),
+                    ts,
+                    ts,
+                    data.get("next_run_at"),
+                    data.get("last_run_id"),
+                ),
+            )
+        return self.get_schedule(schedule_id)  # type: ignore[return-value]
+
+    def get_schedule(self, schedule_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+        return self._schedule_row(row) if row else None
+
+    def list_schedules(self, project_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM schedules WHERE project_id = ? ORDER BY created_at DESC, rowid DESC",
+                (project_id,),
+            ).fetchall()
+        return [self._schedule_row(row) for row in rows]
+
+    def update_schedule(self, schedule_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {
+            "cron", "timezone", "target_node_id", "refresh_sources", "enabled",
+            "next_run_at", "last_run_id",
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return self.get_schedule(schedule_id)
+        for key in ("refresh_sources", "enabled"):
+            if key in updates:
+                updates[key] = int(bool(updates[key]))
+        updates["updated_at"] = now_iso()
+        cols = ", ".join(f"{key} = ?" for key in updates)
+        values = list(updates.values()) + [schedule_id]
+        with self.connect() as conn:
+            cur = conn.execute(f"UPDATE schedules SET {cols} WHERE id = ?", values)
+            if cur.rowcount == 0:
+                return None
+        return self.get_schedule(schedule_id)
+
+    def set_schedule_last_run(self, schedule_id: str, run_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE schedules SET last_run_id = ? WHERE id = ?", (run_id, schedule_id))
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+            conn.execute("UPDATE batch_jobs SET schedule_id = NULL WHERE schedule_id = ?", (schedule_id,))
+            return cur.rowcount > 0
+
+    def list_schedule_runs(self, schedule_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE schedule_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (schedule_id, limit),
+            ).fetchall()
+            result = []
+            for row in rows:
+                nodes = conn.execute(
+                    "SELECT node_id, status, error, duration_ms FROM run_nodes WHERE run_id = ?",
+                    (row["id"],),
+                ).fetchall()
+                item = {
+                    "id": row["id"],
+                    "project_id": row["project_id"],
+                    "schedule_id": row["schedule_id"],
+                    "status": row["status"],
+                    "target_node_id": row["target_node_id"],
+                    "refresh_sources": bool(row["refresh_sources"]),
+                    "created_at": row["created_at"],
+                    "started_at": row["started_at"],
+                    "finished_at": row["finished_at"],
+                    "error": row["error"],
+                    "nodes": {
+                        n["node_id"]: {
+                            "status": n["status"],
+                            "error": n["error"],
+                            "duration_ms": n["duration_ms"],
+                        }
+                        for n in nodes
+                    },
+                }
+                result.append(item)
+        return result
+
+    # ---------- scheduler heartbeat ----------
+    def touch_scheduler_heartbeat(
+        self,
+        pid: int | None,
+        *,
+        started: bool = False,
+        stopped: bool = False,
+    ) -> None:
+        ts = now_iso()
+        with self.connect() as conn:
+            if started:
+                conn.execute(
+                    "INSERT INTO scheduler_state (id, last_seen_at, pid, started_at, stopped_at) "
+                    "VALUES ('scheduler', ?, ?, ?, NULL) "
+                    "ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at, "
+                    "pid = excluded.pid, started_at = excluded.started_at, stopped_at = NULL",
+                    (ts, pid, ts),
+                )
+            elif stopped:
+                conn.execute(
+                    "INSERT INTO scheduler_state (id, last_seen_at, pid, started_at, stopped_at) "
+                    "VALUES ('scheduler', ?, NULL, NULL, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at, pid = NULL, "
+                    "stopped_at = excluded.stopped_at",
+                    (ts, ts),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO scheduler_state (id, last_seen_at, pid, started_at, stopped_at) "
+                    "VALUES ('scheduler', ?, ?, ?, NULL) "
+                    "ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at, "
+                    "pid = excluded.pid, stopped_at = NULL, "
+                    "started_at = COALESCE(scheduler_state.started_at, excluded.started_at)",
+                    (ts, pid, ts),
+                )
+
+    def get_scheduler_state(self) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM scheduler_state WHERE id = 'scheduler'").fetchone()
+        return dict(row) if row else None
+
+    # ---------- batch jobs ----------
+    def _batch_job_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        raw_errors = data.pop("errors_json", None)
+        try:
+            errors = json.loads(raw_errors or "[]")
+        except (TypeError, ValueError):
+            errors = []
+        data["errors"] = errors if isinstance(errors, list) else []
+        data["enabled"] = bool(data.get("enabled"))
+        return data
+
+    def _batch_job_run_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        raw_errors = data.pop("errors_json", None)
+        try:
+            errors = json.loads(raw_errors or "[]")
+        except (TypeError, ValueError):
+            errors = []
+        data["errors"] = errors if isinstance(errors, list) else []
+        return data
+
+    def create_batch_job(self, data: dict[str, Any]) -> dict[str, Any]:
+        job_id = data.get("id") or "bj_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO batch_jobs (id, name, team_id, model_id, dataset_id, schedule_id, cron, timezone, "
+                "enabled, next_run_at, last_run_at, status, rows_processed, error_count, errors_json, duration_ms, "
+                "result_dataset_id, target_connection_id, target_table, error, created_by, created_at, updated_at, "
+                "started_at, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 0, '[]', NULL, NULL, ?, ?, NULL, ?, ?, ?, NULL, NULL)",
+                (
+                    job_id,
+                    data.get("name"),
+                    data.get("team_id") or "default",
+                    data["model_id"],
+                    data["dataset_id"],
+                    data.get("schedule_id"),
+                    data.get("cron"),
+                    data.get("timezone") or "UTC",
+                    int(bool(data.get("enabled", True))),
+                    data.get("next_run_at"),
+                    data.get("status") or "pending",
+                    data.get("target_connection_id"),
+                    data.get("target_table"),
+                    data.get("created_by"),
+                    ts,
+                    ts,
+                ),
+            )
+        return self.get_batch_job(job_id)  # type: ignore[return-value]
+
+    def get_batch_job(self, job_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT b.*, t.name AS team_name FROM batch_jobs b "
+                "LEFT JOIN teams t ON t.id = COALESCE(b.team_id, 'default') WHERE b.id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._batch_job_row(row) if row else None
+
+    def list_batch_jobs(
+        self,
+        *,
+        team_ids: set[str] | None = None,
+        team_id: str | None = None,
+        model_id: str | None = None,
+        schedule_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if team_id is not None:
+            clauses.append("COALESCE(b.team_id, 'default') = ?")
+            params.append(team_id)
+        if team_ids is not None:
+            if not team_ids:
+                return []
+            placeholders = ",".join("?" for _ in team_ids)
+            clauses.append(f"COALESCE(b.team_id, 'default') IN ({placeholders})")
+            params.extend(sorted(team_ids))
+        if model_id:
+            clauses.append("b.model_id = ?")
+            params.append(model_id)
+        if schedule_id:
+            clauses.append("b.schedule_id = ?")
+            params.append(schedule_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT b.*, t.name AS team_name FROM batch_jobs b "
+                "LEFT JOIN teams t ON t.id = COALESCE(b.team_id, 'default')"
+                f"{where} ORDER BY b.created_at DESC, b.rowid DESC",
+                params,
+            ).fetchall()
+        return [self._batch_job_row(row) for row in rows]
+
+    def update_batch_job(self, job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {
+            "name", "model_id", "dataset_id", "schedule_id", "cron", "timezone", "enabled",
+            "next_run_at", "target_connection_id", "target_table",
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return self.get_batch_job(job_id)
+        if "enabled" in updates:
+            updates["enabled"] = int(bool(updates["enabled"]))
+        updates["updated_at"] = now_iso()
+        cols = ", ".join(f"{key} = ?" for key in updates)
+        values = list(updates.values()) + [job_id]
+        with self.connect() as conn:
+            cur = conn.execute(f"UPDATE batch_jobs SET {cols} WHERE id = ?", values)
+            if cur.rowcount == 0:
+                return None
+        return self.get_batch_job(job_id)
+
+    def mark_batch_job_running(self, job_id: str, started_at: str | None = None) -> None:
+        ts = started_at or now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE batch_jobs SET status = 'running', started_at = ?, updated_at = ?, error = NULL WHERE id = ?",
+                (ts, ts, job_id),
+            )
+
+    def delete_batch_job(self, job_id: str) -> bool:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM batch_job_runs WHERE job_id = ?", (job_id,))
+            cur = conn.execute("DELETE FROM batch_jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0
+
+    def add_batch_job_run(self, job_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        run_id = data.get("id") or "bjr_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        started_at = data.get("started_at")
+        finished_at = data.get("finished_at") or ts
+        errors = data.get("errors")
+        if errors is None:
+            errors = data.get("errors_json") or []
+            if isinstance(errors, str):
+                try:
+                    errors = json.loads(errors)
+                except ValueError:
+                    errors = []
+        errors_json = json.dumps(errors if isinstance(errors, list) else [], ensure_ascii=False)
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO batch_job_runs (id, job_id, status, rows_processed, error_count, errors_json, "
+                "duration_ms, result_dataset_id, target_connection_id, target_table, error, triggered_by, "
+                "created_at, started_at, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    job_id,
+                    data.get("status") or "failed",
+                    int(data.get("rows_processed") or 0),
+                    int(data.get("error_count") or 0),
+                    errors_json,
+                    data.get("duration_ms"),
+                    data.get("result_dataset_id"),
+                    data.get("target_connection_id"),
+                    data.get("target_table"),
+                    data.get("error"),
+                    data.get("triggered_by"),
+                    ts,
+                    started_at or ts,
+                    finished_at,
+                ),
+            )
+            conn.execute(
+                "UPDATE batch_jobs SET status = ?, rows_processed = ?, error_count = ?, errors_json = ?, "
+                "duration_ms = ?, result_dataset_id = ?, error = ?, started_at = ?, finished_at = ?, "
+                "last_run_at = ?, updated_at = ? WHERE id = ?",
+                (
+                    data.get("status") or "failed",
+                    int(data.get("rows_processed") or 0),
+                    int(data.get("error_count") or 0),
+                    errors_json,
+                    data.get("duration_ms"),
+                    data.get("result_dataset_id"),
+                    data.get("error"),
+                    started_at or ts,
+                    finished_at,
+                    finished_at,
+                    ts,
+                    job_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM batch_job_runs WHERE id = ?", (run_id,)).fetchone()
+        return self._batch_job_run_row(row)  # type: ignore[arg-type]
+
+    def list_batch_job_runs(self, job_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM batch_job_runs WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (job_id, limit),
+            ).fetchall()
+        return [self._batch_job_run_row(row) for row in rows]
 
     # ---------- checkpoints & paths ----------
     def cache_dir(self, fingerprint: str) -> Path:

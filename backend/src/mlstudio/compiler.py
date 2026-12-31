@@ -115,6 +115,15 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
         params = params_map[nid]
         fn = fn_names[nid]
 
+        if block_type == "file_source":
+            dataset_id = params.get("dataset_id") or ""
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    _read_embedded_dataset({dataset_id!r}, outputs["out"])',
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
         if block_type == "sql_source":
             conn_id = params.get("connection_id") or ""
             query = _strip_trailing_sql(params.get("query") or "")
@@ -772,6 +781,21 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
                 embedded_files[c["id"]] = base64.b64encode(db_path.read_bytes()).decode("ascii")
                 entry["embedded_key"] = c["id"]
         connections[c["id"]] = entry
+    dataset_artifacts: dict[str, dict[str, str]] = {}
+    for node in nodes.values():
+        if node.type == "file_source":
+            p = params_map.get(node.id, {})
+            did = p.get("dataset_id") or ""
+            rec = store.get_dataset(did) if did else None
+            if not rec:
+                raise ValueError(f"Датасет не найден: {did or '—'}")
+            dataset_path = Path(str(rec.get("path") or ""))
+            if not dataset_path.is_file():
+                raise ValueError(f"Файл датасета не найден: {did}")
+            dataset_artifacts[did] = {
+                "content_b64": base64.b64encode(dataset_path.read_bytes()).decode("ascii"),
+                "format": str(rec.get("format") or "csv").lower(),
+            }
     model_artifacts: dict[str, dict[str, str]] = {}
     for node in nodes.values():
         if node.type == "model_input":
@@ -919,6 +943,33 @@ def _duck_copy(sql, out_path):
         con.sql("COPY (" + sql + ") TO '" + out + "' (FORMAT PARQUET)")
     finally:
         con.close()
+
+
+def _read_embedded_dataset(dataset_id, out_path):
+    art = DATASET_ARTIFACTS.get(dataset_id)
+    if not art:
+        raise RuntimeError("Датасет не найден в экспортированном скрипте: " + str(dataset_id))
+    fmt = str(art.get("format") or "csv").strip().lower()
+    suffix = ".parquet" if fmt == "parquet" else ".csv"
+    tmp_dir = tempfile.mkdtemp(prefix="mlstudio_dataset_")
+    try:
+        path = os.path.join(tmp_dir, "data" + suffix)
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(art["content_b64"]))
+        con = duckdb.connect()
+        try:
+            escaped = path.replace("'", "''")
+            src = (
+                "read_parquet('" + escaped + "')"
+                if fmt == "parquet"
+                else "read_csv_auto('" + escaped + "')"
+            )
+            out = str(out_path).replace("'", "''")
+            con.sql("COPY (SELECT * FROM " + src + ") TO '" + out + "' (FORMAT PARQUET)")
+        finally:
+            con.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _read_projected(path, columns=None, rows=None):
@@ -1089,6 +1140,7 @@ def _make_engine(profile):
 
     connections_src = pprint.pformat(connections, sort_dicts=False, width=110, compact=False)
     models_src = pprint.pformat(model_artifacts, sort_dicts=False, width=110)
+    datasets_src = pprint.pformat(dataset_artifacts, sort_dicts=False, width=110)
 
     main_lines = ['def main(output_dir="out"):', "    os.makedirs(output_dir, exist_ok=True)"]
     var_names: dict[tuple[str, str], str] = {}
@@ -1124,6 +1176,7 @@ def _make_engine(profile):
             f"CONNECTIONS = {connections_src}",
             f"EMBEDDED_FILES = {embedded_files!r}",
             f"MODEL_ARTIFACTS = {models_src}",
+            f"DATASET_ARTIFACTS = {datasets_src}",
             *functions_code,
             "\n".join(main_lines),
         ]

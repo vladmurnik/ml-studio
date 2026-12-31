@@ -60,6 +60,13 @@ class ImportProject(BaseModel):
     graph: dict[str, Any]
 
 
+class ImportDataset(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    name: str = ""
+
+
 class ImportDocument(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -68,6 +75,7 @@ class ImportDocument(BaseModel):
     exported_at: str | None = None
     project: ImportProject
     connections: list[ImportConnection] = Field(default_factory=list)
+    datasets: list[ImportDataset] = Field(default_factory=list)
 
 
 def _project_graph(project: dict[str, Any]) -> dict[str, Any]:
@@ -78,6 +86,23 @@ def _project_graph(project: dict[str, Any]) -> dict[str, Any]:
         "nodes": nodes if isinstance(nodes, list) else [],
         "edges": edges if isinstance(edges, list) else [],
     }
+
+
+def _referenced_dataset_ids(graph: dict[str, Any]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for node in graph.get("nodes") or []:
+        if not isinstance(node, dict) or node.get("type") != "file_source":
+            continue
+        params = node.get("params")
+        if not isinstance(params, dict):
+            continue
+        dataset_id = params.get("dataset_id")
+        if not isinstance(dataset_id, str) or not dataset_id or dataset_id in seen:
+            continue
+        seen.add(dataset_id)
+        result.append(dataset_id)
+    return result
 
 
 def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +128,32 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
         if safe_options:
             item["options"] = safe_options
         connections.append(item)
+    datasets: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    referenced = _referenced_dataset_ids(graph)
+    for dataset_id in referenced:
+        record = store.get_dataset(dataset_id)
+        if not record:
+            warnings.append(f"Датасет {dataset_id} не найден в хранилище и не включён в экспорт")
+            continue
+        datasets.append(
+            {
+                "id": record["id"],
+                "name": record.get("name"),
+                "team_id": record.get("team_id") or "default",
+                "format": record.get("format"),
+                "size_bytes": int(record.get("size_bytes") or 0),
+                "rows": int(record.get("rows") or 0),
+                "columns": record.get("columns") or [],
+                "created_by": record.get("created_by"),
+                "created_at": record.get("created_at"),
+            }
+        )
+    if referenced:
+        warnings.append(
+            "Файлы датасетов не включаются в JSON-экспорт: перенесены только метаданные; "
+            "загрузите или скопируйте датасеты в целевое хранилище отдельно"
+        )
     return {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
@@ -112,6 +163,8 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
             "graph": graph,
         },
         "connections": connections,
+        "datasets": datasets,
+        "warnings": warnings,
     }
 
 
@@ -291,8 +344,16 @@ def import_project_document(
     name = document.project.name.strip() or "Новый проект"
     project = store.create_project(name, _graph_for_store(graph), team_id=team_id, owner_id=owner_id)
     validation = validate_graph(Graph.model_validate(project["graph"]), store, team_id=team_id)
+    warnings: list[str] = []
+    for dataset_id in _referenced_dataset_ids(project["graph"]):
+        record = store.get_dataset(dataset_id)
+        if not record:
+            warnings.append(f"Датасет {dataset_id} отсутствует в хранилище: загрузите его перед запуском")
+        elif (record.get("team_id") or "default") != team_id:
+            warnings.append(f"Датасет {dataset_id} принадлежит другой команде и недоступен проекту")
     return {
         "project": project,
         "validation": validation,
         "connections_added": connections_added,
+        "warnings": warnings,
     }

@@ -353,6 +353,121 @@ def _migrate_007_service_tokens(conn: sqlite3.Connection, data_dir: Path) -> Non
     conn.execute("CREATE INDEX IF NOT EXISTS idx_service_tokens_model ON service_tokens(model_id)")
 
 
+def _migrate_008_datasets(conn: sqlite3.Connection, data_dir: Path) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS datasets (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            team_id TEXT NOT NULL DEFAULT 'default',
+            path TEXT NOT NULL,
+            format TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            rows INTEGER NOT NULL DEFAULT 0,
+            columns_json TEXT NOT NULL DEFAULT '[]',
+            created_by TEXT,
+            created_at TEXT NOT NULL,
+            file_mtime_ns INTEGER
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_datasets_team ON datasets(team_id, created_at DESC)")
+
+
+def _migrate_009_schedules(conn: sqlite3.Connection, data_dir: Path) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schedules (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            cron TEXT NOT NULL,
+            timezone TEXT NOT NULL DEFAULT 'UTC',
+            target_node_id TEXT,
+            refresh_sources INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            next_run_at TEXT,
+            last_run_id TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at)")
+    _add_column(conn, "runs", "schedule_id", "TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_schedule ON runs(schedule_id, created_at DESC)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scheduler_state (
+            id TEXT PRIMARY KEY,
+            last_seen_at TEXT,
+            pid INTEGER,
+            started_at TEXT,
+            stopped_at TEXT
+        )
+        """
+    )
+
+
+def _migrate_010_batch_jobs(conn: sqlite3.Connection, data_dir: Path) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS batch_jobs (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            team_id TEXT NOT NULL DEFAULT 'default',
+            model_id TEXT NOT NULL,
+            dataset_id TEXT NOT NULL,
+            schedule_id TEXT,
+            cron TEXT,
+            timezone TEXT NOT NULL DEFAULT 'UTC',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            next_run_at TEXT,
+            last_run_at TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            rows_processed INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            errors_json TEXT NOT NULL DEFAULT '[]',
+            duration_ms REAL,
+            result_dataset_id TEXT,
+            target_connection_id TEXT,
+            target_table TEXT,
+            error TEXT,
+            created_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_team ON batch_jobs(team_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_due ON batch_jobs(enabled, next_run_at)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS batch_job_runs (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            rows_processed INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            errors_json TEXT NOT NULL DEFAULT '[]',
+            duration_ms REAL,
+            result_dataset_id TEXT,
+            target_connection_id TEXT,
+            target_table TEXT,
+            error TEXT,
+            triggered_by TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_job_runs_job ON batch_job_runs(job_id, created_at DESC)")
+
+
 Migration = tuple[int, str, object]
 MIGRATIONS: list[Migration] = [
     (1, "base schema", _migrate_001_base),
@@ -362,6 +477,9 @@ MIGRATIONS: list[Migration] = [
     (5, "model versions and stages", _migrate_005_model_stages),
     (6, "team invites", _migrate_006_team_invites),
     (7, "service tokens", _migrate_007_service_tokens),
+    (8, "datasets", _migrate_008_datasets),
+    (9, "schedules and scheduler heartbeat", _migrate_009_schedules),
+    (10, "batch jobs", _migrate_010_batch_jobs),
 ]
 
 

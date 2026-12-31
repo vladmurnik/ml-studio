@@ -5,24 +5,31 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from .api_errors import error_code_for
 from .auth import AuthMiddleware, LoginLimiter, SecurityHeadersMiddleware, ensure_bootstrap_token
 from .deps import AppContext, auth_required as _auth_required
 from .routers import (
     auth as auth_routes,
+    batch_jobs as batch_job_routes,
     connections as connection_routes,
     dashboard as dashboard_routes,
+    datasets as dataset_routes,
     experiments as experiment_routes,
     hosts as host_routes,
     maintenance as maintenance_routes,
     models as model_routes,
     projects as project_routes,
     runs as run_routes,
+    schedules as schedule_routes,
     system as system_routes,
     teams as team_routes,
     users as user_routes,
@@ -64,6 +71,30 @@ def create_app(store: Store | None = None) -> FastAPI:
             {"name": "schedules", "description": "Расписания запусков и пакетный скоринг."},
         ],
     )
+    @app.exception_handler(StarletteHTTPException)
+    @app.exception_handler(HTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = getattr(exc, "code", None) or error_code_for(exc.status_code, exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=jsonable_encoder({"detail": exc.detail, "code": code}),
+            headers=getattr(exc, "headers", None),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content=jsonable_encoder({"detail": exc.errors(), "code": "VALIDATION_ERROR"}),
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Внутренняя ошибка сервера", "code": "INTERNAL_ERROR"},
+        )
+
     app.state.store = store
     app.state.ctx = ctx
     cors_origins = [
@@ -94,9 +125,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         project_routes,
         connection_routes,
         model_routes,
+        dataset_routes,
         run_routes,
         dashboard_routes,
         experiment_routes,
+        schedule_routes,
+        batch_job_routes,
     ):
         module.build_router(app, ctx)
 

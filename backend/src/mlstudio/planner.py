@@ -100,6 +100,18 @@ def build_plan(
                 "mtime_ns": stat.st_mtime_ns,
                 "size": stat.st_size,
             }
+        if node.type == "file_source":
+            dataset_id = params_map.get(nid, {}).get("dataset_id") or ""
+            record = store.get_dataset(dataset_id) if dataset_id else None
+            if not record or not record.get("path") or not os.path.isfile(str(record["path"])):
+                raise ValueError(f"Датасет не найден или файл отсутствует: {dataset_id or '—'}")
+            stat = os.stat(str(record["path"]))
+            config_payload["dataset_artifact"] = {
+                "id": record["id"],
+                "format": record.get("format"),
+                "mtime_ns": stat.st_mtime_ns,
+                "size": stat.st_size,
+            }
         if refresh_sources and node.type == "sql_source":
             config_payload["refresh"] = refresh_nonce
         normal_fp = _hash(config_payload)

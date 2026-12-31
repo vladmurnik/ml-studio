@@ -132,19 +132,26 @@ def test_fresh_database_applies_all_migrations(tmp_path: Path) -> None:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         model_cols = {r[1] for r in conn.execute("PRAGMA table_info(models)")}
         project_cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
+        dataset_cols = {r[1] for r in conn.execute("PRAGMA table_info(datasets)")}
         default_team = conn.execute("SELECT name FROM teams WHERE id = 'default'").fetchone()
-    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert {
         "projects", "models", "runs", "run_nodes", "audit_events", "teams",
-        "schema_migrations", "host_runs", "team_invites", "service_tokens",
+        "schema_migrations", "host_runs", "team_invites", "service_tokens", "datasets",
+        "schedules", "scheduler_state", "batch_jobs", "batch_job_runs",
     } <= tables
+    run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+    assert "schedule_id" in run_cols
     assert {"team_id", "version", "parent_model_id", "stage", "archived_at"} <= model_cols
     assert {"team_id", "owner_id", "version"} <= project_cols
+    assert {
+        "id", "name", "team_id", "path", "format", "size_bytes", "rows", "columns_json", "created_by", "created_at",
+    } <= dataset_cols
     assert default_team is not None
     # Re-opening does not re-apply migrations and preserves data.
     Store(tmp_path)
     with store.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 7
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 10
 
 
 def test_old_database_is_upgraded_and_paths_relativized(tmp_path: Path) -> None:

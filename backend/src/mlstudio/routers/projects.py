@@ -30,6 +30,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from .. import __version__
+from ..api_errors import api_error
 from ..auth import (
     DUMMY_HASH,
     clear_session_cookie,
@@ -166,9 +167,10 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         updated = store.update_project_graph(project_id, graph_to_payload(graph), expected_version=version)
         if not updated:
             current = project_or_404(project_id)
-            raise HTTPException(
+            raise api_error(
                 409,
                 f"Проект изменён другим участником (актуальная версия {current.get('version', 1)}). Обновите страницу.",
+                "PROJECT_VERSION_CONFLICT",
             )
         validation = validate_project(updated)
         _audit_event(
