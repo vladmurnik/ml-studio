@@ -18,8 +18,26 @@ from urllib.parse import quote
 from .migrations import relative_to_data_dir, run_migrations
 
 
+HOST_RUN_ACTIVE_STATUSES = ("queued", "running")
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _expired(expires_at: str | None, ts: str) -> bool:
+    if not expires_at:
+        return False
+    try:
+        expires = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        now = datetime.fromisoformat(ts)
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return expires <= now
+    except (TypeError, ValueError):
+        return str(expires_at) <= ts
 
 
 def safe_path_component(value: str) -> str:
@@ -374,6 +392,89 @@ class Store:
             },
         }
 
+    # ---------- service tokens ----------
+    def create_service_token(
+        self,
+        team_id: str,
+        name: str,
+        token_hash: str,
+        created_by: str | None,
+        model_id: str | None = None,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        token_id = "svc_" + uuid.uuid4().hex[:10]
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO service_tokens (id, team_id, model_id, name, token_hash, created_by, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (token_id, team_id, model_id, name, token_hash, created_by, now_iso(), expires_at),
+            )
+            row = conn.execute(
+                "SELECT id, team_id, model_id, name, created_by, created_at, expires_at, revoked_at, last_used_at "
+                "FROM service_tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+        return dict(row)
+
+    def list_service_tokens(
+        self,
+        team_ids: set[str] | None = None,
+        team_id: str | None = None,
+        model_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if team_id:
+            clauses.append("team_id = ?")
+            params.append(team_id)
+        if team_ids is not None:
+            if not team_ids:
+                return []
+            placeholders = ",".join("?" for _ in team_ids)
+            clauses.append(f"team_id IN ({placeholders})")
+            params.extend(sorted(team_ids))
+        if model_id:
+            clauses.append("model_id = ?")
+            params.append(model_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, team_id, model_id, name, created_by, created_at, expires_at, revoked_at, last_used_at "
+                f"FROM service_tokens{where} ORDER BY created_at DESC, rowid DESC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_service_token(self, token_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, team_id, model_id, name, created_by, created_at, expires_at, revoked_at, last_used_at "
+                "FROM service_tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_service_token_by_hash(self, token_hash: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, team_id, model_id, name, created_by, created_at, expires_at, revoked_at, last_used_at "
+                "FROM service_tokens WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def mark_service_token_used(self, token_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE service_tokens SET last_used_at = ? WHERE id = ?", (now_iso(), token_id))
+
+    def revoke_service_token(self, token_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE service_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                (now_iso(), token_id),
+            )
+            return cur.rowcount > 0
+
     def add_audit(
         self,
         actor: str | None,
@@ -482,6 +583,8 @@ class Store:
             conn.execute("UPDATE models SET team_id = 'default' WHERE team_id = ?", (team_id,))
             conn.execute("UPDATE connections SET team_id = 'default' WHERE team_id = ?", (team_id,))
             conn.execute("DELETE FROM team_members WHERE team_id = ?", (team_id,))
+            conn.execute("DELETE FROM team_invites WHERE team_id = ?", (team_id,))
+            conn.execute("DELETE FROM service_tokens WHERE team_id = ?", (team_id,))
             cur = conn.execute("DELETE FROM teams WHERE id = ?", (team_id,))
             return cur.rowcount > 0
 
@@ -538,6 +641,196 @@ class Store:
         with self.connect() as conn:
             rows = conn.execute("SELECT team_id, role FROM team_members WHERE user_id = ?", (user_id,)).fetchall()
         return {r["team_id"]: r["role"] for r in rows}
+
+    # ---------- team invites ----------
+    _INVITE_FIELDS = "id, team_id, role, created_by, created_at, expires_at, used_at, revoked_at"
+
+    def create_team_invite(
+        self, team_id: str, role: str, token_hash: str, created_by: str | None, expires_at: str
+    ) -> dict[str, Any]:
+        invite_id = "inv_" + uuid.uuid4().hex[:10]
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO team_invites (id, team_id, role, token_hash, created_by, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (invite_id, team_id, role, token_hash, created_by, now_iso(), expires_at),
+            )
+            row = conn.execute(
+                f"SELECT {self._INVITE_FIELDS} FROM team_invites WHERE id = ?", (invite_id,)
+            ).fetchone()
+        return dict(row)
+
+    def list_team_invites(self, team_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT {self._INVITE_FIELDS} FROM team_invites WHERE team_id = ? "
+                "ORDER BY created_at DESC, rowid DESC",
+                (team_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_team_invite(self, invite_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT {self._INVITE_FIELDS} FROM team_invites WHERE id = ?", (invite_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_team_invite_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT i.id, i.team_id, i.role, i.created_by, i.created_at, i.expires_at, "
+                f"i.used_at, i.revoked_at, t.name AS team_name "
+                "FROM team_invites i LEFT JOIN teams t ON t.id = i.team_id WHERE i.token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def revoke_team_invite(self, team_id: str, invite_id: str) -> dict[str, Any] | None:
+        invite = self.get_team_invite(invite_id)
+        if not invite or invite.get("team_id") != team_id:
+            return None
+        if not invite.get("revoked_at"):
+            with self.connect() as conn:
+                conn.execute(
+                    "UPDATE team_invites SET revoked_at = ? WHERE id = ? AND team_id = ? AND revoked_at IS NULL",
+                    (now_iso(), invite_id, team_id),
+                )
+        return self.get_team_invite(invite_id)
+
+    def accept_team_invite(self, token_hash: str, user_id: str) -> dict[str, Any]:
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT i.id, i.team_id, i.role, i.created_by, i.created_at, i.expires_at, i.used_at, "
+                "i.revoked_at, t.name AS team_name FROM team_invites i "
+                "LEFT JOIN teams t ON t.id = i.team_id WHERE i.token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return {"ok": False, "error": "not_found"}
+            invite = dict(row)
+            ts = now_iso()
+            if invite["revoked_at"]:
+                conn.rollback()
+                return {"ok": False, "error": "revoked", "invite": invite}
+            if invite["used_at"]:
+                conn.rollback()
+                return {"ok": False, "error": "used", "invite": invite}
+            if _expired(invite["expires_at"], ts):
+                conn.rollback()
+                return {"ok": False, "error": "expired", "invite": invite}
+            cur = conn.execute(
+                "UPDATE team_invites SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL",
+                (ts, invite["id"]),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return {"ok": False, "error": "used", "invite": invite}
+            rank = {"viewer": 1, "editor": 2, "owner": 3}
+            existing = conn.execute(
+                "SELECT role FROM team_members WHERE team_id = ? AND user_id = ?",
+                (invite["team_id"], user_id),
+            ).fetchone()
+            if existing:
+                current = existing["role"]
+                final_role = invite["role"] if rank.get(invite["role"], 0) > rank.get(current, 0) else current
+                if final_role != current:
+                    conn.execute(
+                        "UPDATE team_members SET role = ? WHERE team_id = ? AND user_id = ?",
+                        (final_role, invite["team_id"], user_id),
+                    )
+            else:
+                final_role = invite["role"]
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
+                    (invite["team_id"], user_id, final_role, ts),
+                )
+            invite["used_at"] = ts
+            conn.commit()
+            return {
+                "ok": True,
+                "invite": invite,
+                "team": {"id": invite["team_id"], "name": invite.get("team_name")},
+                "role": final_role,
+            }
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def register_with_invite(self, token_hash: str, username: str, password_hash: str) -> dict[str, Any]:
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT i.id, i.team_id, i.role, i.created_by, i.created_at, i.expires_at, i.used_at, "
+                "i.revoked_at, t.name AS team_name FROM team_invites i "
+                "LEFT JOIN teams t ON t.id = i.team_id WHERE i.token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return {"ok": False, "error": "not_found"}
+            invite = dict(row)
+            ts = now_iso()
+            if invite["revoked_at"]:
+                conn.rollback()
+                return {"ok": False, "error": "revoked", "invite": invite}
+            if invite["used_at"]:
+                conn.rollback()
+                return {"ok": False, "error": "used", "invite": invite}
+            if _expired(invite["expires_at"], ts):
+                conn.rollback()
+                return {"ok": False, "error": "expired", "invite": invite}
+            existing = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+            if existing:
+                conn.rollback()
+                return {"ok": False, "error": "username_taken"}
+            user_id = "usr_" + uuid.uuid4().hex[:10]
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, role, disabled, created_at) VALUES (?, ?, ?, 'member', 0, ?)",
+                (user_id, username, password_hash, ts),
+            )
+            conn.execute(
+                "INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
+                (invite["team_id"], user_id, invite["role"], ts),
+            )
+            cur = conn.execute(
+                "UPDATE team_invites SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL",
+                (ts, invite["id"]),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return {"ok": False, "error": "used", "invite": invite}
+            conn.commit()
+            invite["used_at"] = ts
+            user = {
+                "id": user_id,
+                "username": username,
+                "role": "member",
+                "disabled": False,
+                "created_at": ts,
+                "last_login_at": None,
+            }
+            return {
+                "ok": True,
+                "invite": invite,
+                "team": {"id": invite["team_id"], "name": invite.get("team_name")},
+                "user": user,
+                "role": invite["role"],
+            }
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return {"ok": False, "error": "username_taken"}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     # ---------- project locks ----------
     def get_project_lock(self, project_id: str) -> dict[str, Any] | None:
@@ -666,8 +959,143 @@ class Store:
 
     def delete_host(self, host_id: str) -> bool:
         with self.connect() as conn:
+            conn.execute("DELETE FROM host_runs WHERE host_id = ?", (host_id,))
             cur = conn.execute("DELETE FROM hosts WHERE id = ?", (host_id,))
             return cur.rowcount > 0
+
+    def create_host_run(
+        self,
+        host_id: str,
+        project_id: str,
+        user_id: str | None,
+        filename: str,
+        timeout_seconds: int,
+        *,
+        status: str = "running",
+    ) -> dict[str, Any]:
+        run_id = "hrun_" + uuid.uuid4().hex[:12]
+        ts = now_iso()
+        active = status in HOST_RUN_ACTIVE_STATUSES
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO host_runs "
+                "(id, host_id, project_id, user_id, filename, status, timeout_seconds, "
+                "stdout, stderr, exit_code, created_at, started_at, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, '', '', NULL, ?, ?, ?)",
+                (
+                    run_id, host_id, project_id, user_id, filename, status, int(timeout_seconds),
+                    ts, ts if active else None, None if active else ts,
+                ),
+            )
+        return self.get_host_run(run_id)  # type: ignore[return-value]
+
+    def get_host_run(self, run_id: str, host_id: str | None = None) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            if host_id is None:
+                row = conn.execute("SELECT * FROM host_runs WHERE id = ?", (run_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM host_runs WHERE id = ? AND host_id = ?", (run_id, host_id)
+                ).fetchone()
+        return dict(row) if row else None
+
+    def list_host_runs(
+        self, host_id: str, limit: int = 100, *, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses = ["host_id = ?"]
+        params: list[Any] = [host_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        params.append(max(1, min(int(limit), 200)))
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM host_runs WHERE " + " AND ".join(clauses)
+                + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_host_run(self, run_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {
+            "status", "stdout", "stderr", "exit_code", "started_at",
+            "finished_at", "filename", "timeout_seconds", "project_id", "user_id",
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if "status" in updates:
+            if updates["status"] in HOST_RUN_ACTIVE_STATUSES:
+                updates.setdefault("started_at", now_iso())
+            else:
+                updates.setdefault("finished_at", now_iso())
+        if updates:
+            assignments = ", ".join(f"{key} = ?" for key in updates)
+            values = list(updates.values()) + [run_id]
+            with self.connect() as conn:
+                conn.execute(f"UPDATE host_runs SET {assignments} WHERE id = ?", values)
+        return self.get_host_run(run_id)
+
+    def finish_host_run(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        stdout: str | None = None,
+        stderr: str | None = None,
+        exit_code: int | None = None,
+    ) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {"status": status, "finished_at": now_iso()}
+        if stdout is not None:
+            updates["stdout"] = stdout[: 256 * 1024]
+        if stderr is not None:
+            updates["stderr"] = stderr[: 256 * 1024]
+        if exit_code is not None:
+            updates["exit_code"] = int(exit_code)
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        values = list(updates.values()) + [run_id]
+        with self.connect() as conn:
+            conn.execute(
+                f"UPDATE host_runs SET {assignments} WHERE id = ? AND status != 'cancelled'",
+                values,
+            )
+        return self.get_host_run(run_id)
+
+    def cancel_host_run(self, run_id: str, host_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE host_runs SET status = 'cancelled', finished_at = ? "
+                "WHERE id = ? AND host_id = ? AND status IN ('queued', 'running')",
+                (now_iso(), run_id, host_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_host_run(run_id)
+
+    def delete_host_run(self, run_id: str, host_id: str | None = None) -> bool:
+        with self.connect() as conn:
+            if host_id is None:
+                cur = conn.execute("DELETE FROM host_runs WHERE id = ?", (run_id,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM host_runs WHERE id = ? AND host_id = ?", (run_id, host_id)
+                )
+            return cur.rowcount > 0
+
+    def trim_host_runs(self, host_id: str, limit: int = 100) -> int:
+        limit = max(1, min(int(limit), 10000))
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, status FROM host_runs WHERE host_id = ? "
+                "ORDER BY created_at DESC, rowid DESC",
+                (host_id,),
+            ).fetchall()
+            excess = rows[limit:]
+            to_delete = [
+                row["id"] for row in excess
+                if row["status"] not in HOST_RUN_ACTIVE_STATUSES
+            ]
+            for run_id in to_delete:
+                conn.execute("DELETE FROM host_runs WHERE id = ?", (run_id,))
+            return len(to_delete)
 
     # ---------- projects ----------
     def list_projects(self) -> list[dict[str, Any]]:
@@ -1154,7 +1582,26 @@ class Store:
     def add_model(self, data: dict[str, Any]) -> dict[str, Any]:
         model_id = data.get("id") or "model_" + uuid.uuid4().hex[:8]
         team_id = data.get("team_id")
+        meta = dict(data.get("meta") or {})
+        parent_model_id = data.get("parent_model_id") or meta.get("parent_model_id")
+        parent_model_id = str(parent_model_id) if parent_model_id else None
+        try:
+            version = max(1, int(data.get("version") or meta.get("version") or 1))
+        except (TypeError, ValueError):
+            version = 1
+        stage = data.get("stage") or "development"
+        if stage not in ("development", "staging", "production"):
+            stage = "development"
+        archived_at = data.get("archived_at")
         with self.connect() as conn:
+            if parent_model_id:
+                parent = conn.execute(
+                    "SELECT version FROM models WHERE id = ?", (parent_model_id,)
+                ).fetchone()
+                if parent is not None:
+                    version = int(parent["version"] or 1) + 1
+                meta["parent_model_id"] = parent_model_id
+            meta["version"] = version
             if not team_id and data.get("project_id"):
                 row = conn.execute(
                     "SELECT team_id FROM projects WHERE id = ?", (data.get("project_id"),)
@@ -1162,8 +1609,9 @@ class Store:
                 if row and row["team_id"]:
                     team_id = row["team_id"]
             conn.execute(
-                "INSERT INTO models (id, project_id, node_id, run_id, name, model_type, task, target, features_json, meta_json, path, team_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO models (id, project_id, node_id, run_id, name, model_type, task, target, "
+                "features_json, meta_json, path, team_id, created_at, version, parent_model_id, stage, archived_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     model_id,
                     data.get("project_id"),
@@ -1174,10 +1622,14 @@ class Store:
                     data["task"],
                     data["target"],
                     json.dumps(data.get("features", [])),
-                    json.dumps(data.get("meta", {})),
+                    json.dumps(meta),
                     self._store_path(data["path"]),
                     team_id or "default",
                     now_iso(),
+                    version,
+                    parent_model_id,
+                    stage,
+                    archived_at,
                 ),
             )
         return self.get_model(model_id)  # type: ignore[return-value]
@@ -1258,6 +1710,7 @@ class Store:
         shutil.copy2(source, dest)
         meta = dict(record.get("meta") or {})
         meta["parent_model_id"] = record["id"]
+        meta["version"] = int(record.get("version") or 1) + 1
         Path(str(dest) + ".meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         name = f"{record['name']} (копия)"[:200]
         return self.add_model(
@@ -1272,10 +1725,86 @@ class Store:
                 "target": record["target"],
                 "features": record.get("features", []),
                 "meta": meta,
+                "parent_model_id": record["id"],
                 "path": str(dest),
                 "team_id": record.get("team_id") or "default",
             }
         )
+
+    def set_model_stage(self, model_id: str, stage: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            cur = conn.execute("UPDATE models SET stage = ? WHERE id = ?", (stage, model_id))
+            if cur.rowcount == 0:
+                return None
+        return self.get_model(model_id)
+
+    def model_lineage(self, model_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM models ORDER BY created_at, rowid").fetchall()
+        records = [self._model_row(row) for row in rows]
+        by_id = {record["id"]: record for record in records}
+        base = by_id.get(model_id)
+        if not base:
+            return None
+        team = base.get("team_id") or "default"
+
+        def summary(record: dict[str, Any]) -> dict[str, Any]:
+            meta = record.get("meta") or {}
+            return {
+                "id": record["id"],
+                "name": record.get("name"),
+                "version": int(record.get("version") or meta.get("version") or 1),
+                "stage": record.get("stage") or "development",
+                "parent_model_id": record.get("parent_model_id") or meta.get("parent_model_id"),
+                "created_at": record.get("created_at"),
+                "model_type": record.get("model_type"),
+                "task": record.get("task"),
+                "team_id": record.get("team_id") or "default",
+            }
+
+        def same_team(record: dict[str, Any]) -> bool:
+            return (record.get("team_id") or "default") == team
+
+        ancestors: list[dict[str, Any]] = []
+        seen = {model_id}
+        current = base
+        while True:
+            parent_id = current.get("parent_model_id") or (current.get("meta") or {}).get("parent_model_id")
+            if not parent_id or parent_id in seen:
+                break
+            parent = by_id.get(parent_id)
+            if not parent or not same_team(parent):
+                break
+            seen.add(parent_id)
+            ancestors.append(summary(parent))
+            current = parent
+        ancestors.reverse()
+
+        children: list[dict[str, Any]] = []
+        descendants: list[dict[str, Any]] = []
+        queue = [model_id]
+        visited = {model_id}
+        while queue:
+            current_id = queue.pop(0)
+            for record in records:
+                if record["id"] in visited or not same_team(record):
+                    continue
+                parent_id = record.get("parent_model_id") or (record.get("meta") or {}).get("parent_model_id")
+                if parent_id != current_id:
+                    continue
+                visited.add(record["id"])
+                node = summary(record)
+                if current_id == model_id:
+                    children.append(node)
+                descendants.append(node)
+                queue.append(record["id"])
+        return {
+            "model": summary(base),
+            "root": ancestors[0] if ancestors else summary(base),
+            "ancestors": ancestors,
+            "children": children,
+            "descendants": descendants,
+        }
 
     def delete_model(self, model_id: str) -> bool:
         record = self.get_model(model_id)

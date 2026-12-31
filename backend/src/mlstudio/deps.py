@@ -138,6 +138,13 @@ class AppContext:
         record = self.store.get_model(model_id)
         if not record:
             raise HTTPException(404, "Модель не найдена")
+        service_token = getattr(request.state, "service_token", None)
+        if service_token:
+            if service_token.get("model_id") and service_token["model_id"] != model_id:
+                raise HTTPException(403, "Сервисный токен не имеет доступа к этой модели")
+            if (record.get("team_id") or "default") != service_token.get("team_id"):
+                raise HTTPException(403, "Сервисный токен не имеет доступа к этой модели")
+            return record
         self.team_role(request, record.get("team_id") or "default", allowed)
         return record
 

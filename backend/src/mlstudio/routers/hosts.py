@@ -84,10 +84,24 @@ from ..services import (
     _test_connection_profile,
     _validated_connection,
 )
-from ..storage import Store, now_iso
+from ..storage import HOST_RUN_ACTIVE_STATUSES, Store, now_iso
 
 
 TEAM_ROLES = ("owner", "editor", "viewer")
+DEFAULT_HOST_RUN_HISTORY_LIMIT = 100
+_ACTIVE_HOST_RUNS: dict[str, threading.Event] = {}
+_ACTIVE_HOST_RUNS_LOCK = threading.Lock()
+
+
+def host_run_history_limit() -> int:
+    """Per-host history cap; env MLSTUDIO_HOST_RUN_HISTORY_LIMIT (default 100)."""
+    raw = os.environ.get("MLSTUDIO_HOST_RUN_HISTORY_LIMIT", "").strip()
+    if raw:
+        try:
+            return max(1, min(int(raw), 10000))
+        except ValueError:
+            pass
+    return DEFAULT_HOST_RUN_HISTORY_LIMIT
 
 
 def build_router(app: FastAPI, ctx: AppContext) -> None:
@@ -297,17 +311,137 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         with tempfile.NamedTemporaryFile(dir=tmp_dir, prefix="script_", suffix=".py", delete=False) as fh:
             fh.write(script)
             local = Path(fh.name)
+        run = store.create_host_run(
+            host_id, body.project_id, actor.get("id"), filename, int(body.timeout_seconds)
+        )
+        run_id = run["id"]
+        cancel_event = threading.Event()
+        with _ACTIVE_HOST_RUNS_LOCK:
+            _ACTIVE_HOST_RUNS[run_id] = cancel_event
         try:
             transport = _transport(host)
             transport.upload_file(local, filename)
-            result = transport.run_python_file(filename, timeout=body.timeout_seconds)
+            if cancel_event.is_set():
+                store.cancel_host_run(run_id, host_id)
+                status = "cancelled"
+                result = {
+                    "exit_code": None,
+                    "stdout": "",
+                    "stderr": "Запуск отменён",
+                    "duration_seconds": 0.0,
+                }
+            else:
+                result = transport.run_python_file(filename, timeout=body.timeout_seconds)
+                cancelled = cancel_event.is_set() or (
+                    (store.get_host_run(run_id) or {}).get("status") == "cancelled"
+                )
+                if cancelled:
+                    store.cancel_host_run(run_id, host_id)
+                    status = "cancelled"
+                else:
+                    exit_code = result.get("exit_code")
+                    stderr = result.get("stderr") or ""
+                    if exit_code == 0:
+                        status = "success"
+                    elif exit_code == 124 and "превысила лимит времени" in stderr:
+                        status = "timeout"
+                    else:
+                        status = "failed"
+                    store.finish_host_run(
+                        run_id, status,
+                        stdout=result.get("stdout") or "",
+                        stderr=stderr,
+                        exit_code=exit_code,
+                    )
         except RemoteError as exc:
+            if cancel_event.is_set():
+                store.cancel_host_run(run_id, host_id)
+                status = "cancelled"
+            else:
+                status = "failed"
+                store.finish_host_run(run_id, status, stdout="", stderr=str(exc), exit_code=None)
+                store.add_audit(
+                    actor.get("username"), "host.remote_run_failed", target=host_id,
+                    detail=f"project={body.project_id} script={filename} run={run_id} status=failed",
+                    ip=client_ip(request.scope), project_id=body.project_id,
+                )
+            store.trim_host_runs(host_id, host_run_history_limit())
             raise HTTPException(400, str(exc)) from exc
         finally:
+            with _ACTIVE_HOST_RUNS_LOCK:
+                _ACTIVE_HOST_RUNS.pop(run_id, None)
             local.unlink(missing_ok=True)
+        store.trim_host_runs(host_id, host_run_history_limit())
+        if status != "cancelled":
+            store.add_audit(
+                actor.get("username"), "host.remote_run", target=host_id,
+                detail=(
+                    f"project={body.project_id} script={filename} exit={result['exit_code']} "
+                    f"run={run_id} status={status}"
+                ),
+                ip=client_ip(request.scope), project_id=body.project_id,
+            )
+        return {
+            "host_id": host_id,
+            "project_id": body.project_id,
+            "script": filename,
+            "run_id": run_id,
+            "status": status,
+            **result,
+        }
+
+    @app.get("/api/hosts/{host_id}/runs", tags=["hosts"], summary="История удалённых запусков")
+    def list_host_runs(
+        host_id: str,
+        request: Request,
+        limit: int = Query(100, ge=1, le=200),
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _host_for_user(request, host_id, ("owner", "editor", "viewer"))
+        store.trim_host_runs(host_id, host_run_history_limit())
+        return store.list_host_runs(host_id, limit=limit, status=status)
+
+    @app.delete("/api/hosts/{host_id}/runs/{run_id}", tags=["hosts"], summary="Удалить запись истории запуска")
+    def delete_host_run(host_id: str, run_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_contributor(request)
+        _host_for_user(request, host_id, ("owner", "editor"))
+        run = store.get_host_run(run_id, host_id)
+        if not run:
+            raise HTTPException(404, "Запуск не найден")
+        with _ACTIVE_HOST_RUNS_LOCK:
+            cancel_event = _ACTIVE_HOST_RUNS.get(run_id)
+        if cancel_event:
+            cancel_event.set()
+        store.delete_host_run(run_id, host_id)
         store.add_audit(
-            actor.get("username"), "host.remote_run", target=host_id,
-            detail=f"project={body.project_id} script={filename} exit={result['exit_code']}",
-            ip=client_ip(request.scope), project_id=body.project_id,
+            actor.get("username"), "host.run_deleted", target=host_id,
+            detail=f"run={run_id} project={run.get('project_id') or ''} status={run.get('status')}",
+            ip=client_ip(request.scope), project_id=run.get("project_id"),
         )
-        return {"host_id": host_id, "project_id": body.project_id, "script": filename, **result}
+        return {"ok": True}
+
+    @app.post("/api/hosts/{host_id}/runs/{run_id}/cancel", tags=["hosts"], summary="Отменить удалённый запуск")
+    def cancel_host_run(host_id: str, run_id: str, request: Request) -> dict[str, Any]:
+        actor = _require_contributor(request)
+        _host_for_user(request, host_id, ("owner", "editor"))
+        run = store.get_host_run(run_id, host_id)
+        if not run:
+            raise HTTPException(404, "Запуск не найден")
+        if run.get("status") not in HOST_RUN_ACTIVE_STATUSES:
+            raise HTTPException(409, "Запуск уже завершён")
+        with _ACTIVE_HOST_RUNS_LOCK:
+            cancel_event = _ACTIVE_HOST_RUNS.get(run_id)
+        if cancel_event:
+            cancel_event.set()
+        updated = store.cancel_host_run(run_id, host_id)
+        if not updated:
+            latest = store.get_host_run(run_id, host_id)
+            if not latest or latest.get("status") != "cancelled":
+                raise HTTPException(409, "Запуск уже завершён")
+            updated = latest
+        store.add_audit(
+            actor.get("username"), "host.run_cancelled", target=host_id,
+            detail=f"run={run_id} project={run.get('project_id') or ''} script={run.get('filename') or ''}",
+            ip=client_ip(request.scope), project_id=run.get("project_id"),
+        )
+        return {"ok": True, "run": updated}

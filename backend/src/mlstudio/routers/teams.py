@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel
 
 from .. import __version__
 from ..auth import (
@@ -38,6 +39,7 @@ from ..auth import (
     ensure_bootstrap_token,
     hash_password,
     hash_token,
+    invite_signup_enabled,
     remove_bootstrap_token,
     set_session_cookie,
     validate_password,
@@ -88,6 +90,20 @@ from ..storage import Store, now_iso
 
 
 TEAM_ROLES = ("owner", "editor", "viewer")
+
+
+class InviteCreateBody(BaseModel):
+    role: str = "editor"
+    expires_in_days: int | None = 7
+
+
+class InviteAcceptBody(BaseModel):
+    token: str
+
+
+class InviteRegisterBody(BaseModel):
+    username: str
+    password: str
 
 
 def build_router(app: FastAPI, ctx: AppContext) -> None:
@@ -216,6 +232,146 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         store.remove_team_member(team_id, user_id)
         store.add_audit(actor.get("username"), "team.member_removed", target=team_id, detail=f"user={user_id}", ip=client_ip(request.scope))
         return {"ok": True}
+
+    # ---------- team invites ----------
+    @app.post("/api/teams/{team_id}/invites", tags=["teams"], summary="Создать приглашение в команду")
+    def create_team_invite(team_id: str, body: InviteCreateBody, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner",))
+        role = (body.role or "").strip()
+        if role not in TEAM_ROLES:
+            raise HTTPException(400, "Роль в команде: owner, editor или viewer")
+        days = 7 if body.expires_in_days is None else int(body.expires_in_days)
+        if not 1 <= days <= 365:
+            raise HTTPException(400, "Срок действия приглашения: от 1 до 365 дней")
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(timespec="seconds")
+        token = secrets.token_urlsafe(32)
+        record = store.create_team_invite(team_id, role, hash_token(token), actor.get("id"), expires_at)
+        store.add_audit(
+            actor.get("username"), "team.invite_created", target=team_id,
+            detail=f"invite={record['id']} role={role} expires_at={expires_at}",
+            ip=client_ip(request.scope),
+        )
+        return {"token": token, "invite": record, "id": record["id"]}
+
+    @app.get("/api/teams/{team_id}/invites", tags=["teams"], summary="Приглашения команды")
+    def list_team_invites(team_id: str, request: Request) -> list[dict[str, Any]]:
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner",))
+        return store.list_team_invites(team_id)
+
+    @app.delete("/api/teams/{team_id}/invites/{invite_id}", tags=["teams"], summary="Отозвать приглашение")
+    def revoke_team_invite(team_id: str, invite_id: str, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner",))
+        invite = store.get_team_invite(invite_id)
+        if not invite or invite.get("team_id") != team_id:
+            raise HTTPException(404, "Приглашение не найдено")
+        updated = store.revoke_team_invite(team_id, invite_id)
+        store.add_audit(
+            actor.get("username"), "team.invite_revoked", target=team_id,
+            detail=f"invite={invite_id}", ip=client_ip(request.scope),
+        )
+        return {"ok": True, "invite": updated}
+
+    @app.get("/api/invites/{token}", tags=["teams"], summary="Информация о приглашении")
+    def get_invite_info(token: str) -> dict[str, Any]:
+        invite = store.get_team_invite_by_token_hash(hash_token(token))
+        if not invite:
+            raise HTTPException(404, "Приглашение не найдено")
+        now = now_iso()
+        expired = bool(invite.get("expires_at")) and str(invite["expires_at"]) <= now
+        used = bool(invite.get("used_at"))
+        revoked = bool(invite.get("revoked_at"))
+        return {
+            "team_id": invite["team_id"],
+            "team_name": invite.get("team_name"),
+            "role": invite["role"],
+            "expires_at": invite["expires_at"],
+            "valid": not (expired or used or revoked),
+            "used": used,
+            "revoked": revoked,
+            "expired": expired,
+        }
+
+    @app.post("/api/invites/accept", tags=["teams"], summary="Принять приглашение")
+    def accept_invite(body: InviteAcceptBody, request: Request) -> dict[str, Any]:
+        user = _request_user(request)
+        token_value = (body.token or "").strip()
+        if not token_value:
+            raise HTTPException(400, "Укажите токен приглашения")
+        result = store.accept_team_invite(hash_token(token_value), user["id"])
+        if not result.get("ok"):
+            error = result.get("error")
+            if error == "not_found":
+                raise HTTPException(404, "Приглашение не найдено")
+            if error == "used":
+                raise HTTPException(410, "Приглашение уже использовано")
+            if error == "revoked":
+                raise HTTPException(410, "Приглашение отозвано")
+            if error == "expired":
+                raise HTTPException(410, "Срок действия приглашения истёк")
+            raise HTTPException(400, "Не удалось принять приглашение")
+        invite = result["invite"]
+        store.add_audit(
+            user.get("username"), "team.invite_accepted", target=invite["team_id"],
+            detail=f"invite={invite['id']} role={result['role']}",
+            ip=client_ip(request.scope),
+        )
+        return {
+            "ok": True,
+            "team": result["team"],
+            "role": result["role"],
+            "invite": {
+                "id": invite["id"],
+                "team_id": invite["team_id"],
+                "role": invite["role"],
+                "used_at": invite["used_at"],
+            },
+        }
+
+    @app.post("/api/invites/{token}/register", tags=["teams"], summary="Регистрация по приглашению")
+    def register_invite(token: str, body: InviteRegisterBody, request: Request) -> dict[str, Any]:
+        if not invite_signup_enabled():
+            raise HTTPException(403, "Регистрация по приглашению отключена")
+        ip = client_ip(request.scope)
+        key = "invite-register:" + ip
+        wait = login_limiter.retry_after(key)
+        if wait:
+            raise HTTPException(429, f"Слишком много попыток, повторите через {wait} с")
+        try:
+            username = validate_username(body.username)
+            validate_password(body.password, username)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        result = store.register_with_invite(hash_token(token), username, hash_password(body.password))
+        if not result.get("ok"):
+            error = result.get("error")
+            if error == "not_found":
+                raise HTTPException(404, "Приглашение не найдено")
+            if error == "used":
+                raise HTTPException(410, "Приглашение уже использовано")
+            if error == "revoked":
+                raise HTTPException(410, "Приглашение отозвано")
+            if error == "expired":
+                raise HTTPException(410, "Срок действия приглашения истёк")
+            if error == "username_taken":
+                raise HTTPException(409, "Пользователь с таким логином уже существует")
+            raise HTTPException(400, "Не удалось зарегистрироваться по приглашению")
+        login_limiter.reset(key)
+        invite = result["invite"]
+        user = result["user"]
+        store.add_audit(
+            user["username"], "team.invite_accepted", target=invite["team_id"],
+            detail=f"invite={invite['id']} role={result['role']} registered=true",
+            ip=ip,
+        )
+        return {"ok": True, "user": user, "team": result["team"], "role": result["role"]}
 
     # ---------- project comments ----------
     @app.get("/api/projects/{project_id}/comments", tags=["projects"], summary="Обсуждение проекта")

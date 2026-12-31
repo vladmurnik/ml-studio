@@ -11,12 +11,16 @@ from .blocks import (
     MODEL_TYPES,
     _strip_trailing_sql,
     build_sql,
+    build_tune_candidates,
     edge_rows_spec,
     parse_hyperparams,
+    parse_one_hot_categories,
     quote_ident,
+    resolve_tune_scoring,
     safe_connection_options_json,
     safe_password_env,
     split_csv,
+    validate_tune_grid,
 )
 from .graph import Graph
 
@@ -186,6 +190,281 @@ def compile_graph(graph: Graph, validation: dict[str, Any], store: Any) -> dict[
             lines.append(f"    train_df, test_df = {call}")
             lines.append('    train_df.to_parquet(outputs["train"], index=False)')
             lines.append('    test_df.to_parquet(outputs["test"], index=False)')
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "one_hot_encode":
+            cols = input_projection(nid, "in")
+            rows = row_selection(nid, "in")
+            columns = split_csv(params.get("columns") or "")
+            max_categories = int(params.get("max_categories") or 20)
+            categories = parse_one_hot_categories(params.get("categories") or "", columns)
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["in"], {cols!r}, {rows!r})',
+                (
+                    f"    out_df, learned = _apply_one_hot(df, {columns!r}, "
+                    f"{max_categories!r}, {categories!r})"
+                ),
+                '    out_df.to_parquet(outputs["out"], index=False)',
+                '    with open(outputs["out"] + ".categories.json", "w", encoding="utf-8") as f:',
+                "        json.dump(learned, f, ensure_ascii=False, indent=2)",
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "drop_duplicates":
+            cols = input_projection(nid, "in")
+            rows = row_selection(nid, "in")
+            subset = split_csv(params.get("columns") or "") or None
+            keep = str(params.get("keep") or "first").strip().lower()
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["in"], {cols!r}, {rows!r})',
+                f"    df = df.drop_duplicates(subset={subset!r}, keep={keep!r}).reset_index(drop=True)",
+                '    df.to_parquet(outputs["out"], index=False)',
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "cross_validate":
+            cols = input_projection(nid, "train")
+            rows = row_selection(nid, "train")
+            model_type = params["model_type"]
+            info = MODEL_TYPES[model_type]
+            model_info = schemas[nid]["model"]
+            features = model_info["features"]
+            target = model_info["target"]
+            task = info["task"]
+            seed = int(params.get("seed") or 0)
+            cv = int(params.get("cv") or 5)
+            ctor = estimator_expr(model_type, seed, params.get("hyperparams") or "{}")
+            meta = {
+                "model_type": model_type,
+                "operation": "cross_validate",
+                "version": 1,
+                "task": task,
+                "target": target,
+                "features": features,
+                "target_type": model_info.get("target_type", "DOUBLE"),
+                "has_proba": bool(model_info.get("has_proba", False)),
+                "seed": seed,
+                "hyperparams": parse_hyperparams(params.get("hyperparams") or "{}"),
+                "cv": cv,
+            }
+            meta_src = pprint.pformat(meta, sort_dicts=False, width=110).replace("\n", "\n    ")
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["train"], {cols!r}, {rows!r})',
+                f"    features = {features!r}",
+                f"    target = {target!r}",
+                "    X = df[features]",
+                "    y = df[target]",
+                f"    model = {ctor}",
+                f"    cv = {cv}",
+                f"    task = {task!r}",
+                f"    seed = {seed}",
+                '    if task == "classification":',
+                "        if len(y) < cv:",
+                '            raise RuntimeError("Число строк меньше числа фолдов cv")',
+                "        class_counts = y.value_counts()",
+                "        if int(class_counts.min()) < cv:",
+                '            raise RuntimeError("Число объектов наименьшего класса меньше числа фолдов cv")',
+                "        splitter = StratifiedKFold(n_splits=cv, shuffle=True, random_state=seed)",
+                '        scoring = {"accuracy": "accuracy", "f1": "f1_weighted"}',
+                f"        if {bool(model_info.get('has_proba', False))!r} and int(y.nunique()) == 2:",
+                '            scoring["roc_auc"] = "roc_auc"',
+                "    else:",
+                "        if len(y) < cv:",
+                '            raise RuntimeError("Число строк меньше числа фолдов cv")',
+                "        splitter = KFold(n_splits=cv, shuffle=True, random_state=seed)",
+                (
+                    '        scoring = {"r2": "r2", "rmse": "neg_root_mean_squared_error", '
+                    '"mae": "neg_mean_absolute_error"}'
+                ),
+                "    res = cross_validate(model, X, y, cv=splitter, scoring=scoring, error_score='raise')",
+                "    cv_metrics = {}",
+                "    for name in scoring:",
+                '        vals = np.asarray(res["test_" + name], dtype=float)',
+                '        if name in ("rmse", "mae"):',
+                "            vals = -vals",
+                (
+                    '        cv_metrics[name] = {"mean": _clean_metric(float(np.mean(vals))), '
+                    '"std": _clean_metric(float(np.std(vals)))}'
+                ),
+                "    model.fit(X, y)",
+                '    joblib.dump(model, outputs["model"])',
+                "    meta = " + meta_src,
+                '    meta["cv_metrics"] = cv_metrics',
+                '    meta["metrics"] = {name: stats["mean"] for name, stats in cv_metrics.items()}',
+                '    meta["feature_importance"] = _feature_importance(model, features)',
+                '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
+                "        json.dump(meta, f, ensure_ascii=False, indent=2)",
+                "    node_metrics = {}",
+                "    for name, stats in cv_metrics.items():",
+                '        node_metrics[name + "_mean"] = stats["mean"]',
+                '        node_metrics[name + "_std"] = stats["std"]',
+                '        node_metrics[name] = stats["mean"]',
+                '    with open(outputs["model"] + ".metrics.json", "w", encoding="utf-8") as f:',
+                "        json.dump(node_metrics, f, ensure_ascii=False, indent=2)",
+            ]
+            functions_code.append("\n".join(lines))
+            continue
+
+        if block_type == "tune_model":
+            cols = input_projection(nid, "train")
+            rows = row_selection(nid, "train")
+            model_type = params["model_type"]
+            info = MODEL_TYPES[model_type]
+            model_info = schemas[nid]["model"]
+            features = model_info["features"]
+            target = model_info["target"]
+            task = info["task"]
+            seed = int(params.get("seed") or 0)
+            cv = int(params.get("cv") or 5)
+            method = str(params.get("method") or "grid").strip().lower()
+            display_scoring, sklearn_scoring, invert_score = resolve_tune_scoring(
+                params.get("scoring") or "auto", task
+            )
+            max_seconds = float(params.get("max_seconds") or 0)
+            base_hp = parse_hyperparams(params.get("hyperparams") or "{}")
+            base_kwargs = dict(info.get("defaults", {}))
+            base_kwargs.update(base_hp)
+            if info.get("random_state"):
+                base_kwargs["random_state"] = seed
+            grid = validate_tune_grid(model_type, params.get("param_grid") or "{}")
+            planned_n_iter = 1
+            for values in grid.values():
+                planned_n_iter *= len(values)
+            candidates = build_tune_candidates(params, model_type)
+            meta = {
+                "model_type": model_type,
+                "operation": "tune_model",
+                "version": 1,
+                "task": task,
+                "target": target,
+                "features": features,
+                "target_type": model_info.get("target_type", "DOUBLE"),
+                "has_proba": bool(model_info.get("has_proba", False)),
+                "seed": seed,
+                "method": method,
+                "scoring": display_scoring,
+                "cv": cv,
+                "max_seconds": max_seconds,
+            }
+            meta_src = pprint.pformat(meta, sort_dicts=False, width=110).replace("\n", "\n    ")
+            kwargs_expr = pprint.pformat(base_kwargs, sort_dicts=False, width=110)
+            candidates_src = pprint.pformat(candidates, sort_dicts=False, width=110)
+            base_hp_src = pprint.pformat(base_hp, sort_dicts=False, width=110)
+            lines = [
+                f"def {fn}(inputs, outputs, connections):",
+                f'    df = _read_projected(inputs["train"], {cols!r}, {rows!r})',
+                f"    features = {features!r}",
+                f"    target = {target!r}",
+                "    X = df[features]",
+                "    y = df[target]",
+                f"    task = {task!r}",
+                f"    cv = {cv}",
+                f"    seed = {seed}",
+                f"    base_kwargs = {kwargs_expr}",
+                f"    base_hp = {base_hp_src}",
+                f"    candidates = {candidates_src}",
+                f"    planned_n_iter = {planned_n_iter}",
+                f"    model_cls = {info['cls']}",
+                f"    max_seconds = {max_seconds!r}",
+                f"    scoring = {sklearn_scoring!r}",
+                f"    invert_score = {invert_score!r}",
+                '    if task == "classification":',
+                "        if len(y) < cv:",
+                '            raise RuntimeError("Число строк меньше числа фолдов cv")',
+                "        class_counts = y.value_counts()",
+                "        if int(class_counts.min()) < cv:",
+                '            raise RuntimeError("Число объектов наименьшего класса меньше числа фолдов cv")',
+                "        splitter = StratifiedKFold(n_splits=cv, shuffle=True, random_state=seed)",
+                '        if scoring == "roc_auc" and int(y.nunique()) > 2:',
+                '            scoring = "roc_auc_ovr_weighted"',
+                "    else:",
+                "        if len(y) < cv:",
+                '            raise RuntimeError("Число строк меньше числа фолдов cv")',
+                "        splitter = KFold(n_splits=cv, shuffle=True, random_state=seed)",
+                "    start = time.monotonic()",
+                "    deadline = start + max_seconds if max_seconds > 0 else None",
+                "    results = []",
+                "    best = None",
+                "    best_rank = None",
+                "    best_kwargs = None",
+                "    stopped_early = False",
+                "    for idx, cand in enumerate(candidates):",
+                "        if deadline is not None and idx > 0 and time.monotonic() >= deadline:",
+                "            stopped_early = True",
+                "            break",
+                "        kwargs = dict(base_kwargs)",
+                "        kwargs.update(cand)",
+                "        est = model_cls(**kwargs)",
+                "        cv_res = cross_validate(est, X, y, cv=splitter, scoring=scoring, error_score='raise')",
+                '        vals = np.asarray(cv_res["test_score"], dtype=float)',
+                "        if invert_score:",
+                "            vals = -vals",
+                "        mean_val = _clean_metric(float(np.mean(vals)))",
+                "        std_val = _clean_metric(float(np.std(vals)))",
+                (
+                    '        results.append({"params": dict(cand), "score": mean_val, '
+                    '"std": std_val, "fold_scores": [_clean_metric(v) for v in vals.tolist()]})'
+                ),
+                "        rank = float(mean_val) if mean_val is not None else float('-inf')",
+                "        if invert_score:",
+                "            rank = -rank",
+                "        if best is None or best_rank is None or rank > best_rank + 1e-12:",
+                "            best = results[-1]",
+                "            best_rank = rank",
+                "            best_kwargs = kwargs",
+                "        if deadline is not None and idx + 1 < len(candidates) and time.monotonic() >= deadline:",
+                "            stopped_early = True",
+                "            break",
+                "    if best is None or best_kwargs is None:",
+                '        raise RuntimeError("Не удалось подобрать гиперпараметры: не оценено ни одной комбинации")',
+                "    model = model_cls(**best_kwargs)",
+                "    model.fit(X, y)",
+                '    joblib.dump(model, outputs["model"])',
+                "    elapsed = float(time.monotonic() - start)",
+                "    n_iter = len(results)",
+                "    time_limit_reached = bool(max_seconds > 0 and (stopped_early or elapsed >= max_seconds))",
+                "    best_user_params = dict(base_hp)",
+                '    best_user_params.update(best["params"])',
+                "    meta = " + meta_src,
+                "    meta.update({",
+                '        "hyperparams": best_user_params,',
+                '        "best_params": best["params"],',
+                '        "best_score": best["score"],',
+                '        "n_iter": n_iter,',
+                '        "planned_n_iter": planned_n_iter,',
+                '        "elapsed": round(elapsed, 6),',
+                '        "time_limit_reached": time_limit_reached,',
+                '        "stopped_early": stopped_early,',
+                '        "candidates": results,',
+                '        "has_proba": bool(task == "classification" and hasattr(model, "predict_proba")),',
+                '        "feature_importance": _feature_importance(model, features),',
+                "    })",
+                "    meta['tuning_report'] = {",
+                f'        "method": {method!r}, "scoring": {display_scoring!r}, "cv": cv,',
+                '        "n_iter": n_iter, "planned_n_iter": planned_n_iter,',
+                '        "elapsed": round(elapsed, 6), "time_limit_reached": time_limit_reached,',
+                '        "stopped_early": stopped_early, "best_params": best["params"],',
+                '        "best_score": best["score"], "scores": results,',
+                "    }",
+                f"    meta['metrics'] = {{{display_scoring!r}: best['score'], 'best_score': best['score']}}",
+                f"    meta['method'] = {method!r}",
+                f"    meta['scoring'] = {display_scoring!r}",
+                '    with open(outputs["model"] + ".meta.json", "w", encoding="utf-8") as f:',
+                "        json.dump(meta, f, ensure_ascii=False, indent=2)",
+                '    node_metrics = {"best_score": best["score"], "n_iter": n_iter, '
+                '"elapsed": round(elapsed, 6), "cv": cv}',
+                '    if best["std"] is not None:',
+                '        node_metrics["best_score_std"] = best["std"]',
+                f"    node_metrics[{display_scoring!r}] = best['score']",
+                '    with open(outputs["model"] + ".metrics.json", "w", encoding="utf-8") as f:',
+                "        json.dump(node_metrics, f, ensure_ascii=False, indent=2)",
+            ]
             functions_code.append("\n".join(lines))
             continue
 
@@ -540,6 +819,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 
 import duckdb
 import joblib
@@ -559,7 +839,71 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import cross_val_predict, train_test_split
+from sklearn.model_selection import (
+    KFold,
+    StratifiedKFold,
+    cross_val_predict,
+    cross_validate,
+    train_test_split,
+)
+
+
+def _clean_metric(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _cat_label(value):
+    if isinstance(value, (bool, np.bool_)):
+        return "True" if bool(value) else "False"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        v = float(value)
+        if math.isnan(v) or math.isinf(v):
+            return str(v)
+        if v.is_integer():
+            return str(int(v))
+        return str(v)
+    return str(value)
+
+
+def _apply_one_hot(df, columns, max_categories, categories):
+    labels_by_col = {}
+    for col in columns:
+        if col not in df.columns:
+            raise RuntimeError("Колонка не найдена для one-hot: " + str(col))
+        label_series = df[col].map(lambda v: None if pd.isna(v) else _cat_label(v))
+        explicit = categories.get(col) if categories else None
+        if explicit is not None:
+            labels = [str(v) for v in list(explicit)[:max_categories]]
+        else:
+            counts = label_series.dropna().value_counts()
+            items = sorted(
+                ((str(k), int(v)) for k, v in counts.items()),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+            labels = sorted(k for k, _ in items[:max_categories])
+        labels_by_col[col] = labels
+    parts = []
+    used = set(c for c in df.columns if c not in labels_by_col)
+    for col in df.columns:
+        if col not in labels_by_col:
+            parts.append(df[col])
+            continue
+        label_series = df[col].map(lambda v: None if pd.isna(v) else _cat_label(v))
+        for label in labels_by_col[col]:
+            name = f"{col}__{label}"
+            if name in used:
+                raise RuntimeError("Колонка one-hot уже существует: " + name)
+            used.add(name)
+            parts.append((label_series == label).astype("int64").rename(name))
+    if not parts:
+        return pd.DataFrame(index=df.index), labels_by_col
+    return pd.concat(parts, axis=1), labels_by_col
 
 
 def _fill_sql(sql, inputs):

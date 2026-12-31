@@ -133,15 +133,18 @@ def test_fresh_database_applies_all_migrations(tmp_path: Path) -> None:
         model_cols = {r[1] for r in conn.execute("PRAGMA table_info(models)")}
         project_cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
         default_team = conn.execute("SELECT name FROM teams WHERE id = 'default'").fetchone()
-    assert versions == [1, 2, 3]
-    assert {"projects", "models", "runs", "run_nodes", "audit_events", "teams", "schema_migrations"} <= tables
-    assert "team_id" in model_cols
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert {
+        "projects", "models", "runs", "run_nodes", "audit_events", "teams",
+        "schema_migrations", "host_runs", "team_invites", "service_tokens",
+    } <= tables
+    assert {"team_id", "version", "parent_model_id", "stage", "archived_at"} <= model_cols
     assert {"team_id", "owner_id", "version"} <= project_cols
     assert default_team is not None
     # Re-opening does not re-apply migrations and preserves data.
     Store(tmp_path)
     with store.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 7
 
 
 def test_old_database_is_upgraded_and_paths_relativized(tmp_path: Path) -> None:
@@ -153,6 +156,10 @@ def test_old_database_is_upgraded_and_paths_relativized(tmp_path: Path) -> None:
     store = Store(tmp_path)
     record = store.get_model("m1")
     assert record is not None
+    assert record["version"] == 1
+    assert record["stage"] == "development"
+    assert record["parent_model_id"] is None
+    assert record["archived_at"] is None
     assert Path(record["path"]) == model_file.resolve()
     assert Path(record["path"]).exists()
     with store.connect() as conn:

@@ -24,6 +24,18 @@ class RemoteError(Exception):
     pass
 
 
+def validate_remote_dir(remote_dir: str) -> str:
+    value = str(remote_dir or "").strip()
+    if (
+        not value
+        or not _SAFE_REMOTE_DIR.match(value)
+        or ".." in value.split("/")
+        or len(value) > 500
+    ):
+        raise RemoteError("Удалённый каталог должен быть абсолютным путём без пробелов и спецсимволов")
+    return value
+
+
 def validate_host_fields(fields: dict[str, Any]) -> dict[str, Any]:
     name = str(fields.get("name") or "").strip()
     if not name or len(name) > 100:
@@ -40,9 +52,7 @@ def validate_host_fields(fields: dict[str, Any]) -> dict[str, Any]:
     username = str(fields.get("username") or "").strip()
     if not _SAFE_USER.match(username):
         raise RemoteError("Некорректное имя пользователя SSH")
-    remote_dir = str(fields.get("remote_dir") or "").strip()
-    if not _SAFE_REMOTE_DIR.match(remote_dir) or ".." in remote_dir.split("/"):
-        raise RemoteError("Удалённый каталог должен быть абсолютным путём без пробелов и спецсимволов")
+    remote_dir = validate_remote_dir(fields.get("remote_dir") or "")
     identity_file = str(fields.get("identity_file") or "").strip() or None
     if identity_file is not None:
         path = Path(identity_file)
@@ -71,6 +81,15 @@ def validate_filename(filename: str) -> str:
     if not _SAFE_NAME.match(name) or len(name) > 150 or name in (".", ".."):
         raise RemoteError("Недопустимое имя файла (разрешены буквы, цифры, точка, дефис, подчёркивание)")
     return name
+
+
+def safe_remote_path(remote_dir: str, filename: str) -> str:
+    base = validate_remote_dir(remote_dir)
+    name = validate_filename(filename)
+    path = base.rstrip("/") + "/" + name
+    if ".." in path.split("/") or path.split("/")[0] != "":
+        raise RemoteError("Путь выходит за пределы удалённого каталога")
+    return path
 
 
 def known_hosts_path() -> Path:
@@ -129,6 +148,7 @@ class SshTransport:
                 text=True,
                 timeout=timeout or self.timeout,
                 check=False,
+                shell=False,
             )
         except FileNotFoundError as exc:
             raise RemoteError("SSH-клиент не установлен на сервере ML Studio") from exc
@@ -141,35 +161,32 @@ class SshTransport:
         return {"ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err}
 
     def list_files(self) -> list[str]:
-        remote_dir = self.host["remote_dir"].strip("/")
-        cmd = ["ls", "-1", "--", f"/{remote_dir}"]
+        base = validate_remote_dir(self.host.get("remote_dir") or "")
+        cmd = ["ls", "-1", "--", base]
         rc, out, err = self._exec(self.ssh_args(cmd), timeout=15)
         if rc != 0:
             raise RemoteError(f"Не удалось получить список файлов: {err.strip() or 'код ' + str(rc)}")
         names = []
         for line in out.splitlines():
             line = line.strip()
-            if _SAFE_NAME.match(line):
+            if _SAFE_NAME.match(line) and line not in (".", ".."):
                 names.append(line)
         return names[:500]
 
     def upload_file(self, local_path: Path, filename: str) -> None:
-        name = validate_filename(filename)
-        remote = self.host["remote_dir"].rstrip("/") + "/" + name
+        remote = safe_remote_path(self.host.get("remote_dir") or "", filename)
         rc, _out, err = self._exec(self.scp_args("upload", str(local_path), remote), timeout=60)
         if rc != 0:
             raise RemoteError(f"Загрузка не удалась: {err.strip() or 'код ' + str(rc)}")
 
     def download_file(self, filename: str, local_path: Path) -> None:
-        name = validate_filename(filename)
-        remote = self.host["remote_dir"].rstrip("/") + "/" + name
+        remote = safe_remote_path(self.host.get("remote_dir") or "", filename)
         rc, _out, err = self._exec(self.scp_args("download", str(local_path), remote), timeout=60)
         if rc != 0:
             raise RemoteError(f"Скачивание не удалось: {err.strip() or 'код ' + str(rc)}")
 
     def run_python_file(self, filename: str, args: list[str] | None = None, timeout: int = 300) -> dict[str, Any]:
-        name = validate_filename(filename)
-        remote = self.host["remote_dir"].rstrip("/") + "/" + name
+        remote = safe_remote_path(self.host.get("remote_dir") or "", filename)
         remote_command = ["python3", remote, *[str(a) for a in (args or [])]]
         started = time.monotonic()
         rc, out, err = self._exec(self.ssh_args(remote_command), timeout=timeout)

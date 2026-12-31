@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel
 
 from .. import __version__
 from ..auth import (
@@ -88,6 +89,22 @@ from ..storage import Store, now_iso
 
 
 TEAM_ROLES = ("owner", "editor", "viewer")
+MODEL_STAGES = ("development", "staging", "production")
+
+
+class ModelPatchBody(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    stage: str | None = None
+
+
+class ServiceTokenCreateBody(BaseModel):
+    team_id: str = "default"
+    name: str
+    model_id: str | None = None
+    expires_in_days: int | None = None
+    expires_at: str | None = None
 
 
 def build_router(app: FastAPI, ctx: AppContext) -> None:
@@ -131,7 +148,10 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
                 "features": m["features"],
                 "description": (m.get("meta") or {}).get("description", ""),
                 "tags": (m.get("meta") or {}).get("tags", []),
-                "parent_model_id": (m.get("meta") or {}).get("parent_model_id"),
+                "version": int(m.get("version") or (m.get("meta") or {}).get("version") or 1),
+                "parent_model_id": m.get("parent_model_id") or (m.get("meta") or {}).get("parent_model_id"),
+                "stage": m.get("stage") or "development",
+                "archived_at": m.get("archived_at"),
                 "team_id": m.get("team_id") or "default",
                 "team_name": m.get("team_name"),
                 "created_at": m["created_at"],
@@ -159,8 +179,10 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
                     "team_id": record.get("team_id") or "default",
                     "created_at": record["created_at"],
                     "operation": meta.get("operation"),
-                    "version": int(meta.get("version") or 1),
-                    "parent_model_id": meta.get("parent_model_id"),
+                    "version": int(record.get("version") or meta.get("version") or 1),
+                    "parent_model_id": record.get("parent_model_id") or meta.get("parent_model_id"),
+                    "stage": record.get("stage") or "development",
+                    "archived_at": record.get("archived_at"),
                     "description": meta.get("description", ""),
                     "tags": meta.get("tags", []),
                     "seed": meta.get("seed"),
@@ -206,8 +228,10 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
             "target_type": meta.get("target_type"),
             "has_proba": bool(meta.get("has_proba", record["task"] == "classification")),
             "operation": meta.get("operation"),
-            "version": int(meta.get("version") or 1),
-            "parent_model_id": meta.get("parent_model_id"),
+            "version": int(record.get("version") or meta.get("version") or 1),
+            "parent_model_id": record.get("parent_model_id") or meta.get("parent_model_id"),
+            "stage": record.get("stage") or "development",
+            "archived_at": record.get("archived_at"),
             "description": meta.get("description", ""),
             "tags": meta.get("tags", []),
             "seed": meta.get("seed"),
@@ -228,6 +252,14 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
                 pass
         return _jsonable(result)
 
+    @app.get("/api/models/{model_id}/lineage", tags=["models"], summary="Линия версий модели")
+    def get_model_lineage(model_id: str, request: Request) -> dict[str, Any]:
+        _model_for_user(request, model_id)
+        lineage = store.model_lineage(model_id)
+        if not lineage:
+            raise HTTPException(404, "Модель не найдена")
+        return lineage
+
     @app.post("/api/models/{model_id}/duplicate", tags=["models"], summary="Дублировать модель")
     def duplicate_model(model_id: str, request: Request) -> dict[str, Any]:
         _require_contributor(request)
@@ -239,10 +271,18 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         if not created:
             raise HTTPException(404, "Модель не найдена")
         _audit_event(request, "model.duplicated", created["id"], f"source={model_id} name={created['name']}")
-        return {"model": {"id": created["id"], "name": created["name"]}}
+        return {
+            "model": {
+                "id": created["id"],
+                "name": created["name"],
+                "version": created.get("version"),
+                "parent_model_id": created.get("parent_model_id"),
+                "stage": created.get("stage"),
+            }
+        }
 
-    @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание и теги")
-    def update_model(model_id: str, body: ModelUpdate, request: Request) -> dict[str, Any]:
+    @app.patch("/api/models/{model_id}", tags=["models"], summary="Переименовать, описание, теги и стадия")
+    def update_model(model_id: str, body: ModelPatchBody, request: Request) -> dict[str, Any]:
         _require_contributor(request)
         _model_for_user(request, model_id, ("owner", "editor"))
         fields = body.model_fields_set
@@ -275,30 +315,53 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
             if len(name) > 200:
                 raise HTTPException(400, "Имя модели слишком длинное (максимум 200 символов)")
             store.rename_model(model_id, name)
+        stage = None
+        if "stage" in fields:
+            if not body.stage or body.stage not in MODEL_STAGES:
+                raise HTTPException(400, "Стадия модели: development, staging или production")
+            stage = body.stage
         if meta_updates:
             store.update_model_meta(model_id, meta_updates)
-        if "name" not in fields and not meta_updates:
+        if "name" not in fields and not meta_updates and stage is None:
             raise HTTPException(400, "Нет полей для обновления")
+        old = store.get_model(model_id) or {}
+        old_stage = old.get("stage") or "development"
+        if stage is not None and stage != old_stage:
+            store.set_model_stage(model_id, stage)
+            _audit_event(request, "model.stage_changed", model_id, f"old={old_stage} new={stage}")
         updated = store.get_model(model_id)
         meta = (updated or {}).get("meta") or {}
         changed = ",".join(sorted(fields & {"name", "description", "tags"}))
-        _audit_event(request, "model.updated", model_id, f"fields={changed} name={(updated or {}).get('name', '')}")
+        if changed:
+            _audit_event(request, "model.updated", model_id, f"fields={changed} name={(updated or {}).get('name', '')}")
         return {
             "ok": True,
             "id": model_id,
             "name": (updated or {}).get("name"),
             "description": meta.get("description", ""),
             "tags": meta.get("tags", []),
+            "version": int((updated or {}).get("version") or 1),
+            "parent_model_id": (updated or {}).get("parent_model_id"),
+            "stage": (updated or {}).get("stage") or "development",
+            "archived_at": (updated or {}).get("archived_at"),
         }
 
     @app.delete("/api/models/{model_id}", tags=["models"], summary="Удалить модель и артефакт")
-    def delete_model(model_id: str, request: Request) -> dict[str, Any]:
+    def delete_model(model_id: str, request: Request, confirm_production: bool = Query(False)) -> dict[str, Any]:
         _require_contributor(request)
-        _model_for_user(request, model_id, ("owner", "editor"))
-        record = store.get_model(model_id) or {}
+        record = _model_for_user(request, model_id, ("owner", "editor"))
+        stage = record.get("stage") or "development"
+        if stage == "production" and not confirm_production:
+            raise HTTPException(
+                409,
+                "Модель на стадии production. Переведите её в другую стадию или подтвердите удаление параметром confirm_production=true",
+            )
         if not store.delete_model(model_id):
             raise HTTPException(404, "Модель не найдена")
-        _audit_event(request, "model.deleted", model_id, f"name={record.get('name', '')}")
+        _audit_event(
+            request, "model.deleted", model_id,
+            f"name={record.get('name', '')} stage={stage} confirm_production={str(bool(confirm_production)).lower()}",
+        )
         return {"ok": True}
 
     @app.post(
@@ -398,3 +461,85 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="predictions_{safe_id}.csv"'},
         )
+
+    # ---------- service tokens for predictions ----------
+    @app.get("/api/service-tokens", tags=["models"], summary="Сервисные токены предсказаний")
+    def list_service_tokens(
+        request: Request,
+        team_id: str | None = None,
+        model_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if team_id:
+            if not store.get_team(team_id):
+                raise HTTPException(404, "Команда не найдена")
+            _team_role(request, team_id, ("owner", "editor", "viewer"))
+            scope = None
+        else:
+            scope = _accessible_team_ids(request)
+        return store.list_service_tokens(team_ids=scope, team_id=team_id, model_id=model_id)
+
+    @app.post("/api/service-tokens", tags=["models"], summary="Создать сервисный токен предсказаний")
+    def create_service_token(body: ServiceTokenCreateBody, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        team_id = (body.team_id or "").strip()
+        if not team_id:
+            raise HTTPException(400, "Укажите команду")
+        if not store.get_team(team_id):
+            raise HTTPException(404, "Команда не найдена")
+        _team_role(request, team_id, ("owner", "editor"))
+        name = (body.name or "").strip()
+        if not name:
+            raise HTTPException(400, "Укажите название токена")
+        if len(name) > 80:
+            raise HTTPException(400, "Название токена слишком длинное (максимум 80 символов)")
+        model_id = (body.model_id or "").strip() or None
+        if model_id:
+            model = store.get_model(model_id)
+            if not model:
+                raise HTTPException(404, "Модель не найдена")
+            if (model.get("team_id") or "default") != team_id:
+                raise HTTPException(400, "Модель не принадлежит указанной команде")
+        expires_at = None
+        if body.expires_at is not None and str(body.expires_at).strip():
+            raw = str(body.expires_at).strip()
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise HTTPException(400, "Неверный формат expires_at") from exc
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            else:
+                parsed = parsed.astimezone(timezone.utc)
+            expires_at = parsed.isoformat(timespec="seconds")
+        elif body.expires_in_days is not None:
+            if not 1 <= int(body.expires_in_days) <= 730:
+                raise HTTPException(400, "Срок действия токена: от 1 до 730 дней или пусто")
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(days=int(body.expires_in_days))
+            ).isoformat(timespec="seconds")
+        token = "mlsvc_" + secrets.token_urlsafe(32)
+        record = store.create_service_token(
+            team_id, name, hash_token(token), actor.get("id"), model_id=model_id, expires_at=expires_at
+        )
+        store.add_audit(
+            actor.get("username"), "service_token.created", target=record["id"],
+            detail=f"team={team_id} name={name} model={model_id or 'any'}",
+            ip=client_ip(request.scope),
+        )
+        return {"token": token, "service_token": record, "id": record["id"]}
+
+    @app.delete("/api/service-tokens/{token_id}", tags=["models"], summary="Отозвать сервисный токен")
+    def revoke_service_token(token_id: str, request: Request) -> dict[str, Any]:
+        actor = _request_user(request)
+        token = store.get_service_token(token_id)
+        if not token:
+            raise HTTPException(404, "Сервисный токен не найден")
+        _team_role(request, token["team_id"], ("owner", "editor"))
+        if not store.revoke_service_token(token_id):
+            raise HTTPException(404, "Сервисный токен не найден или уже отозван")
+        store.add_audit(
+            actor.get("username"), "service_token.revoked", target=token_id,
+            detail=f"team={token['team_id']} name={token['name']}",
+            ip=client_ip(request.scope),
+        )
+        return {"ok": True}

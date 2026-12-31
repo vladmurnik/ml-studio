@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import importlib
+import itertools
 import json
 import keyword
+import math
 import os
+import random
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -12,7 +15,7 @@ from typing import Any, Callable
 
 import duckdb
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, ValidationError, Field
+from pydantic import BaseModel, ConfigDict, ValidationError, Field, model_validator
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
@@ -69,11 +72,65 @@ class FillMissingParams(BaseModel):
     columns: str = ""
     strategy: str = "mean"
     value: str = ""
+    rules: str = ""
 
 
 class EncodeCategoriesParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     columns: str = ""
+
+
+class OneHotEncodeParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    columns: str = ""
+    max_categories: int = Field(20, ge=1, le=1000)
+    categories: str = ""
+
+
+class DropDuplicatesParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    columns: str = ""
+    keep: str = "first"
+
+
+class CrossValidateParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    model_type: str = "random_forest_classifier"
+    target: str = ""
+    features: str = ""
+    hyperparams: str = "{}"
+    cv: int = Field(5, ge=2, le=10)
+    seed: int = 42
+
+
+class TuneModelParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    method: str = "grid"
+    model_type: str = "random_forest_classifier"
+    target: str = ""
+    features: str = ""
+    hyperparams: str = "{}"
+    param_grid: str = "{}"
+    cv: int = Field(5, ge=2, le=10)
+    n_iter: int = Field(10, ge=1, le=1000)
+    scoring: str = "auto"
+    max_seconds: float = Field(0, ge=0)
+    seed: int = 42
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if not data.get("param_grid") and data.get("grid"):
+            data["param_grid"] = data["grid"]
+        if "max_seconds" not in data or data.get("max_seconds") in (None, 0, 0.0):
+            if data.get("time_limit") not in (None, "", 0, 0.0):
+                data["max_seconds"] = data["time_limit"]
+        if not data.get("method"):
+            data["method"] = data.get("search") or data.get("search_type") or "grid"
+        return data
 
 
 class JoinParams(BaseModel):
@@ -169,6 +226,7 @@ class SortParams(BaseModel):
 class RenameParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     mappings: str = ""
+    casts: str = ""
 
 
 DB_KINDS: dict[str, dict[str, Any]] = {
@@ -323,7 +381,7 @@ BLOCKS: dict[str, BlockDef] = {
         type="fill_missing",
         label="Заполнить пропуски",
         category="Подготовка данных",
-        description="Заполняет NULL средним, медианой, модой или константой.",
+        description="Заполняет NULL средним, медианой, модой или константой. Для отдельных колонок можно задать правила.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
         fields=[
@@ -341,6 +399,13 @@ BLOCKS: dict[str, BlockDef] = {
                 ],
             ),
             _field("value", "Константа", "text", "", placeholder="0"),
+            _field(
+                "rules",
+                "Правила по колонкам",
+                "textarea",
+                "",
+                placeholder="age = median\ncity = constant: Unknown\ncategory = mode",
+            ),
         ],
         params_model=FillMissingParams,
     ),
@@ -353,6 +418,48 @@ BLOCKS: dict[str, BlockDef] = {
         outputs=[_port("out", "Данные", "table")],
         fields=[_field("columns", "Колонки (через запятую)", "text", "", placeholder="region, segment")],
         params_model=EncodeCategoriesParams,
+    ),
+    "one_hot_encode": BlockDef(
+        type="one_hot_encode",
+        label="One-hot кодирование",
+        category="Подготовка данных",
+        description="Кодирует категориальные колонки в бинарные признаки col__value. Значения сверх лимита и неизвестные категории игнорируются (нули). Укажите categories для фиксированной схемы и применения к новым данным.",
+        inputs=[_port("in", "Данные", "table")],
+        outputs=[_port("out", "Данные", "table")],
+        fields=[
+            _field("columns", "Колонки (через запятую)", "text", "", placeholder="region, segment"),
+            _field("max_categories", "Макс. категорий на колонку", "number", 20),
+            _field(
+                "categories",
+                "Категории (JSON, необязательно)",
+                "json",
+                "",
+                placeholder='{"region": ["North", "South"], "segment": ["A", "B"]}',
+            ),
+        ],
+        params_model=OneHotEncodeParams,
+    ),
+    "drop_duplicates": BlockDef(
+        type="drop_duplicates",
+        label="Удалить дубликаты",
+        category="Подготовка данных",
+        description="Удаляет повторяющиеся строки. Можно проверять только выбранные колонки.",
+        inputs=[_port("in", "Данные", "table")],
+        outputs=[_port("out", "Данные", "table")],
+        fields=[
+            _field("columns", "Колонки (через запятую; пусто = все)", "text", "", placeholder="id, email"),
+            _field(
+                "keep",
+                "Какую строку оставить",
+                "select",
+                "first",
+                options=[
+                    {"value": "first", "label": "Первую"},
+                    {"value": "last", "label": "Последнюю"},
+                ],
+            ),
+        ],
+        params_model=DropDuplicatesParams,
     ),
     "join": BlockDef(
         type="join",
@@ -444,13 +551,20 @@ BLOCKS: dict[str, BlockDef] = {
     ),
     "rename": BlockDef(
         type="rename",
-        label="Переименование колонок",
+        label="Переименование и типы колонок",
         category="Подготовка данных",
-        description="Переименовывает колонки. Формат: old_name = new_name на каждой строке.",
+        description="Переименовывает колонки и при необходимости приводит их типы. Формат: old_name = new_name и column = type.",
         inputs=[_port("in", "Данные", "table")],
         outputs=[_port("out", "Данные", "table")],
         fields=[
             _field("mappings", "Переименования", "textarea", "", placeholder="amount = total_amount\nregion = customer_region"),
+            _field(
+                "casts",
+                "Приведение типов",
+                "textarea",
+                "",
+                placeholder="age = int\namount = float\ndate = datetime",
+            ),
         ],
         params_model=RenameParams,
     ),
@@ -483,6 +597,68 @@ BLOCKS: dict[str, BlockDef] = {
             _field("seed", "Seed", "number", 42),
         ],
         params_model=TrainParams,
+    ),
+    "cross_validate": BlockDef(
+        type="cross_validate",
+        label="Cross-validation",
+        category="Модели и оценка",
+        description="Считает метрики cross-validation (mean/std), обучает модель на всех данных и сохраняет метрики в метаданные модели.",
+        inputs=[_port("train", "Данные", "table")],
+        outputs=[_port("model", "Модель", "model")],
+        fields=[
+            _field("model_type", "Модель", "select", "random_forest_classifier", options=MODEL_OPTIONS),
+            _field("target", "Целевая колонка", "text", "", placeholder="churn"),
+            _field("features", "Признаки (через запятую; пусто = все числовые)", "text", "", placeholder="age, total_amount"),
+            _field("hyperparams", "Гиперпараметры (JSON)", "json", "{}", placeholder='{"n_estimators": 100}'),
+            _field("cv", "Число фолдов CV (2–10)", "number", 5),
+            _field("seed", "Seed", "number", 42),
+        ],
+        params_model=CrossValidateParams,
+    ),
+    "tune_model": BlockDef(
+        type="tune_model",
+        label="Подбор гиперпараметров",
+        category="Модели и оценка",
+        description="Grid или random search по сетке гиперпараметров с CV, выбор лучшей модели и отчётом (best params, scores, n_iter, elapsed).",
+        inputs=[_port("train", "Данные", "table")],
+        outputs=[_port("model", "Модель", "model")],
+        fields=[
+            _field(
+                "method",
+                "Метод поиска",
+                "select",
+                "grid",
+                options=[
+                    {"value": "grid", "label": "Grid search"},
+                    {"value": "random", "label": "Random search"},
+                ],
+            ),
+            _field("model_type", "Модель", "select", "random_forest_classifier", options=MODEL_OPTIONS),
+            _field("target", "Целевая колонка", "text", "", placeholder="churn"),
+            _field("features", "Признаки (через запятую; пусто = все числовые)", "text", "", placeholder="age, total_amount"),
+            _field("hyperparams", "Базовые гиперпараметры (JSON)", "json", "{}", placeholder='{"max_iter": 500}'),
+            _field("param_grid", "Сетка параметров (JSON)", "json", "{}", placeholder='{"C": [0.1, 1.0], "max_iter": [200, 500]}'),
+            _field("cv", "Число фолдов CV (2–10)", "number", 5),
+            _field("n_iter", "Итераций random search", "number", 10),
+            _field(
+                "scoring",
+                "Метрика",
+                "select",
+                "auto",
+                options=[
+                    {"value": "auto", "label": "Авто"},
+                    {"value": "accuracy", "label": "Accuracy"},
+                    {"value": "f1", "label": "F1"},
+                    {"value": "roc_auc", "label": "ROC-AUC"},
+                    {"value": "r2", "label": "R²"},
+                    {"value": "rmse", "label": "RMSE"},
+                    {"value": "mae", "label": "MAE"},
+                ],
+            ),
+            _field("max_seconds", "Лимит времени, сек (0 = без лимита)", "number", 0),
+            _field("seed", "Seed", "number", 42),
+        ],
+        params_model=TuneModelParams,
     ),
     "metamodel": BlockDef(
         type="metamodel",
@@ -1616,6 +1792,292 @@ def parse_renames(value: str) -> dict[str, str]:
     return mappings
 
 
+def _load_json_object(raw: str, prefix: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+
+    def _reject_constant(token: str) -> Any:
+        raise BlockError(f"{prefix}: недопустимое числовое значение {token}")
+
+    try:
+        value = json.loads(text, parse_constant=_reject_constant)
+    except json.JSONDecodeError as e:
+        raise BlockError(f"{prefix}: некорректный JSON ({e.msg})")
+    except ValueError as e:
+        raise BlockError(str(e))
+    if not isinstance(value, dict):
+        raise BlockError(f"{prefix}: ожидается JSON-объект")
+    return value
+
+
+def _one_hot_label(value: Any) -> str:
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise BlockError("categories: недопустимое числовое значение")
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    return str(value)
+
+
+def parse_one_hot_categories(raw: str, columns: list[str] | None = None) -> dict[str, list[str]]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    data = _load_json_object(text, "categories")
+    result: dict[str, list[str]] = {}
+    for key, values in data.items():
+        if not isinstance(key, str) or not key.strip():
+            raise BlockError("categories: некорректное имя колонки")
+        col = key.strip()
+        if columns is not None and col not in columns:
+            raise BlockError(f"categories: колонка не входит в columns: {col}")
+        if not isinstance(values, list):
+            raise BlockError(f"categories: для колонки {col} ожидается список значений")
+        labels: list[str] = []
+        for item in values:
+            if item is None or isinstance(item, (dict, list)):
+                raise BlockError(f"categories: недопустимое значение для колонки {col}")
+            label = _one_hot_label(item)
+            if label in labels:
+                raise BlockError(f"categories: повторяется значение {label} для колонки {col}")
+            labels.append(label)
+        result[col] = labels
+    if result and columns is not None:
+        missing = [col for col in columns if col not in result]
+        if missing:
+            raise BlockError("categories: укажите категории для всех колонок: " + ", ".join(missing))
+    return result
+
+
+def _split_fill_spec(spec: str, col: str) -> tuple[str, str]:
+    raw = spec.strip()
+    low = raw.lower()
+    if low in ("mean", "median", "mode"):
+        return low, ""
+    if low == "constant":
+        raise BlockError(f"Для колонки {col} укажите значение: {col} = constant: <значение>")
+    if low.startswith("constant"):
+        rest = raw[len("constant"):].strip()
+        if rest[:1] in (":", "="):
+            rest = rest[1:].strip()
+        if rest.startswith("(") and rest.endswith(")"):
+            rest = rest[1:-1].strip()
+        if not rest:
+            raise BlockError(f"Для колонки {col} укажите значение: {col} = constant: <значение>")
+        return "constant", rest
+    raise BlockError(f"Неизвестная стратегия заполнения для {col}: {spec}")
+
+
+def _validate_fill_rule(
+    col: str,
+    strategy: str,
+    value: str,
+    schema: list[dict[str, str]] | None,
+) -> tuple[str, str]:
+    if strategy not in ("mean", "median", "mode", "constant"):
+        raise BlockError(f"Неизвестная стратегия заполнения для {col}: {strategy}")
+    if schema is not None:
+        col_type = _col_type(schema, col)
+        if col_type is None:
+            raise BlockError(f"Колонка не найдена: {col}")
+        if strategy in ("mean", "median") and not is_numeric_type(col_type):
+            raise BlockError(f"Стратегия {strategy} требует числовую колонку: {col} ({col_type})")
+    if strategy == "constant" and value == "":
+        raise BlockError(f"Для колонки {col} укажите значение константы")
+    return strategy, value
+
+
+def parse_fill_rules(raw: str, schema: list[dict[str, str]] | None = None) -> dict[str, tuple[str, str]]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    result: dict[str, tuple[str, str]] = {}
+    if text.startswith("{"):
+        data = _load_json_object(text, "rules")
+        for key, spec in data.items():
+            if not isinstance(key, str) or not key.strip():
+                raise BlockError("rules: некорректное имя колонки")
+            col = key.strip()
+            if isinstance(spec, dict):
+                strategy = str(spec.get("strategy") or "").strip().lower()
+                value = "" if spec.get("value") is None else str(spec.get("value"))
+            else:
+                strategy, value = _split_fill_spec(str(spec), col)
+            result[col] = _validate_fill_rule(col, strategy, value, schema)
+        return result
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise BlockError(f"Правило заполнения должно быть в формате column = strategy: {line}")
+        col, spec = line.split("=", 1)
+        col = col.strip()
+        if not col:
+            raise BlockError(f"Пустое имя колонки в правиле: {line}")
+        if col in result:
+            raise BlockError(f"Колонка указана в правилах повторно: {col}")
+        strategy, value = _split_fill_spec(spec, col)
+        result[col] = _validate_fill_rule(col, strategy, value, schema)
+    return result
+
+
+_CAST_TYPES = {
+    "int": "BIGINT",
+    "integer": "BIGINT",
+    "bigint": "BIGINT",
+    "int64": "BIGINT",
+    "smallint": "SMALLINT",
+    "float": "DOUBLE",
+    "double": "DOUBLE",
+    "float64": "DOUBLE",
+    "real": "REAL",
+    "numeric": "DOUBLE",
+    "decimal": "DOUBLE",
+    "str": "VARCHAR",
+    "string": "VARCHAR",
+    "varchar": "VARCHAR",
+    "text": "VARCHAR",
+    "bool": "BOOLEAN",
+    "boolean": "BOOLEAN",
+    "datetime": "TIMESTAMP",
+    "timestamp": "TIMESTAMP",
+    "date": "DATE",
+}
+
+
+def parse_casts(raw: str, schema: list[dict[str, str]] | None = None) -> dict[str, str]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    raw_map: dict[str, str] = {}
+    if text.startswith("{"):
+        data = _load_json_object(text, "casts")
+        for key, value in data.items():
+            if not isinstance(key, str) or not key.strip():
+                raise BlockError("casts: некорректное имя колонки")
+            if not isinstance(value, str):
+                raise BlockError(f"casts: для колонки {key} ожидается тип строкой")
+            raw_map[key.strip()] = value.strip()
+    else:
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "=" not in line:
+                raise BlockError(f"Приведение типа должно быть в формате column = type: {line}")
+            col, typ = line.split("=", 1)
+            col = col.strip()
+            typ = typ.strip()
+            if not col or not typ:
+                raise BlockError(f"Пустое приведение типа: {line}")
+            if col in raw_map:
+                raise BlockError(f"Колонка указана для приведения типа повторно: {col}")
+            raw_map[col] = typ
+    result: dict[str, str] = {}
+    for col, typ in raw_map.items():
+        if schema is not None and _col_type(schema, col) is None:
+            raise BlockError(f"Колонка не найдена для приведения типа: {col}")
+        sql_type = _CAST_TYPES.get(typ.strip().lower())
+        if not sql_type:
+            raise BlockError(
+                f"Неизвестный тип приведения для {col}: {typ}. "
+                "Допустимо: int, float, str, bool, datetime, date"
+            )
+        result[col] = sql_type
+    return result
+
+
+_CLASSIFICATION_SCORING = {
+    "auto": ("accuracy", "accuracy", False),
+    "accuracy": ("accuracy", "accuracy", False),
+    "f1": ("f1", "f1_weighted", False),
+    "f1_weighted": ("f1_weighted", "f1_weighted", False),
+    "f1_macro": ("f1_macro", "f1_macro", False),
+    "precision": ("precision", "precision_weighted", False),
+    "recall": ("recall", "recall_weighted", False),
+    "roc_auc": ("roc_auc", "roc_auc", False),
+}
+
+_REGRESSION_SCORING = {
+    "auto": ("r2", "r2", False),
+    "r2": ("r2", "r2", False),
+    "rmse": ("rmse", "neg_root_mean_squared_error", True),
+    "mae": ("mae", "neg_mean_absolute_error", True),
+}
+
+
+def resolve_tune_scoring(scoring: str, task: str) -> tuple[str, str, bool]:
+    raw = (scoring or "auto").strip().lower()
+    table = _CLASSIFICATION_SCORING if task == "classification" else _REGRESSION_SCORING
+    if raw not in table:
+        allowed = ", ".join(["auto"] + sorted(k for k in table if k != "auto"))
+        raise BlockError(f"Неизвестная метрика scoring для задачи {task}: {scoring}. Допустимо: {allowed}")
+    return table[raw]
+
+
+def parse_param_grid(raw: str) -> dict[str, list[Any]]:
+    data = _load_json_object(raw, "param_grid")
+    if not data:
+        raise BlockError("param_grid: укажите хотя бы один параметр")
+    result: dict[str, list[Any]] = {}
+    for key, values in data.items():
+        if not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key):
+            raise BlockError(f"param_grid: некорректное имя параметра: {key}")
+        seq = values if isinstance(values, list) else [values]
+        if not seq:
+            raise BlockError(f"param_grid: пустой список значений для {key}")
+        cleaned: list[Any] = []
+        for item in seq:
+            if isinstance(item, (dict, list)):
+                raise BlockError(f"param_grid: значение {key} должно быть скаляром")
+            if isinstance(item, float) and not math.isfinite(item):
+                raise BlockError(f"param_grid: недопустимое значение параметра {key}")
+            cleaned.append(item)
+        result[key] = cleaned
+    return result
+
+
+def validate_tune_grid(model_type: str, raw: str) -> dict[str, list[Any]]:
+    grid = parse_param_grid(raw)
+    info = MODEL_TYPES.get(model_type)
+    if not info:
+        raise BlockError(f"Неизвестная модель: {model_type}")
+    module = importlib.import_module("sklearn." + info["module"])
+    estimator_cls = getattr(module, info["cls"])
+    allowed = set(estimator_cls().get_params(deep=False))
+    unknown = [key for key in grid if key not in allowed]
+    if unknown:
+        raise BlockError(f"Неизвестные гиперпараметры для {info['label']}: " + ", ".join(unknown))
+    return grid
+
+
+def build_tune_candidates(params: dict[str, Any], model_type: str) -> list[dict[str, Any]]:
+    grid = validate_tune_grid(model_type, params.get("param_grid") or "{}")
+    method = str(params.get("method") or "grid").strip().lower()
+    if method not in ("grid", "random"):
+        raise BlockError(f"Неизвестный метод подбора: {method}")
+    keys = list(grid)
+    total = 1
+    for key in keys:
+        total *= len(grid[key])
+        if total > 1000:
+            raise BlockError("Слишком много комбинаций параметров (максимум 1000)")
+    combos = [dict(zip(keys, values)) for values in itertools.product(*(grid[k] for k in keys))]
+    if method == "random":
+        n_iter = int(params.get("n_iter") or 10)
+        if n_iter < 1:
+            raise BlockError("n_iter должен быть не меньше 1")
+        rng = random.Random(int(params.get("seed") or 0))
+        rng.shuffle(combos)
+        combos = combos[:n_iter]
+    return combos
+
+
 # ---------- SQL generation ----------
 def build_sql(
     block_type: str,
@@ -1649,26 +2111,50 @@ def build_sql(
         cond = " AND ".join(f"{q(c)} IS NOT NULL" for c in cols)
         return {"out": f"SELECT * FROM {rel['in']} WHERE {cond}"}
     if block_type == "fill_missing":
-        cols = split_csv(params.get("columns") or "")
-        if not cols:
-            raise BlockError("Укажите колонки для заполнения")
-        strategy = params.get("strategy") or "mean"
-        replacements = []
-        for col in cols:
-            qc = q(col)
-            if strategy == "constant":
-                raw_value = params.get("value") or ""
-                col_type = _col_type(input_schemas.get("in", []) if input_schemas else [], col)
+        schema = (input_schemas or {}).get("in") or []
+        schema_arg = schema if input_schemas and "in" in input_schemas else None
+        rules = parse_fill_rules(params.get("rules") or "", schema_arg)
+        global_cols = split_csv(params.get("columns") or "")
+        strategy = str(params.get("strategy") or "mean").strip().lower()
+        value = str(params.get("value") or "")
+        if not rules and not global_cols:
+            raise BlockError("Укажите колонки или правила для заполнения")
+        targets: list[tuple[str, str, str]] = []
+        for col, (rule_strategy, rule_value) in rules.items():
+            targets.append((col, rule_strategy, rule_value))
+        for col in global_cols:
+            if col in rules:
+                continue
+            if schema_arg is not None and _col_type(schema_arg, col) is None:
+                raise BlockError(f"Колонка не найдена: {col}")
+            if strategy not in ("mean", "median", "mode", "constant"):
+                raise BlockError(f"Неизвестная стратегия: {strategy}")
+            if strategy in ("mean", "median") and schema_arg is not None:
+                col_type = _col_type(schema_arg, col)
                 if col_type is not None and not is_numeric_type(col_type):
-                    literal = "'" + str(raw_value).replace("'", "''") + "'"
+                    raise BlockError(f"Стратегия {strategy} требует числовую колонку: {col} ({col_type})")
+            targets.append((col, strategy, value))
+        if not targets:
+            raise BlockError("Укажите колонки или правила для заполнения")
+        replacements = []
+        seen: set[str] = set()
+        for col, col_strategy, col_value in targets:
+            if col in seen:
+                raise BlockError(f"Колонка указана повторно: {col}")
+            seen.add(col)
+            qc = q(col)
+            if col_strategy == "constant":
+                col_type = _col_type(schema, col) if schema else None
+                if col_type is not None and not is_numeric_type(col_type):
+                    literal = "'" + str(col_value).replace("'", "''") + "'"
                 else:
-                    literal = sql_literal(raw_value)
+                    literal = sql_literal(col_value)
                 expr = f"COALESCE({qc}, {literal})"
-            elif strategy in ("mean", "median", "mode"):
-                func = {"mean": "avg", "median": "median", "mode": "mode"}[strategy]
+            elif col_strategy in ("mean", "median", "mode"):
+                func = {"mean": "avg", "median": "median", "mode": "mode"}[col_strategy]
                 expr = f"COALESCE({qc}, (SELECT {func}({qc}) FROM {rel['in']}))"
             else:
-                raise BlockError(f"Неизвестная стратегия: {strategy}")
+                raise BlockError(f"Неизвестная стратегия: {col_strategy}")
             replacements.append(f"{expr} AS {qc}")
         return {"out": f"SELECT * REPLACE ({', '.join(replacements)}) FROM {rel['in']}"}
     if block_type == "encode_categories":
@@ -1772,9 +2258,12 @@ def build_sql(
         if limit:
             sql += f" LIMIT {limit}"
         return {"out": sql}
-    if block_type == "rename":
-        mappings = parse_renames(params.get("mappings") or "")
+    if block_type in ("rename",):
+        mappings = parse_renames(params.get("mappings") or "") if (params.get("mappings") or "").strip() else {}
+        raw_casts = (params.get("casts") or "").strip()
         schema = (input_schemas or {}).get("in") or []
+        if not mappings and not raw_casts:
+            raise BlockError("Укажите хотя бы одно переименование или приведение типа")
         if not schema:
             raise BlockError("Нет схемы входных данных")
         names = [c["name"] for c in schema]
@@ -1785,10 +2274,28 @@ def build_sql(
         duplicates = sorted({n for n in new_names if new_names.count(n) > 1})
         if duplicates:
             raise BlockError("Итоговые имена колонок совпадают: " + ", ".join(duplicates))
-        select_parts = [
-            f"{q(name)} AS {q(mappings[name])}" if name in mappings else q(name)
-            for name in names
-        ]
+        parsed_casts = parse_casts(raw_casts, None)
+        cast_by_orig: dict[str, str] = {}
+        renamed_to_orig = {mappings.get(name, name): name for name in names}
+        for key, sql_type in parsed_casts.items():
+            if key in names:
+                orig = key
+            elif key in renamed_to_orig:
+                orig = renamed_to_orig[key]
+            else:
+                raise BlockError(f"Колонка не найдена для приведения типа: {key}")
+            if orig in cast_by_orig:
+                raise BlockError(f"Колонка указана для приведения типа повторно: {orig}")
+            cast_by_orig[orig] = sql_type
+        select_parts = []
+        for name in names:
+            out_name = mappings.get(name, name)
+            expr = q(name)
+            if name in cast_by_orig:
+                expr = f"CAST({expr} AS {cast_by_orig[name]})"
+            if out_name != name or name in cast_by_orig:
+                expr = f"{expr} AS {q(out_name)}"
+            select_parts.append(expr)
         return {"out": f"SELECT {', '.join(select_parts)} FROM {rel['in']}"}
     raise BlockError(f"Для блока {block_type} SQL не генерируется")
 
@@ -1935,6 +2442,63 @@ def infer_schemas(
             raise BlockError("Нет схемы входных данных")
         return {"out": _describe_with_duckdb(block_type, params, {"in": schema})}
 
+    if block_type == "one_hot_encode":
+        schema = inputs.get("in")
+        if not isinstance(schema, list):
+            raise BlockError("Нет схемы входных данных")
+        cols = split_csv(params.get("columns") or "")
+        if not cols:
+            raise BlockError("Укажите хотя бы одну колонку для one-hot кодирования")
+        duplicates = sorted({c for c in cols if cols.count(c) > 1})
+        if duplicates:
+            raise BlockError("Колонки указаны повторно: " + ", ".join(duplicates))
+        names = {c["name"] for c in schema}
+        for col in cols:
+            if col not in names:
+                raise BlockError(f"Колонка не найдена: {col}")
+        max_categories = int(params.get("max_categories") or 20)
+        if not (1 <= max_categories <= 1000):
+            raise BlockError("max_categories должен быть от 1 до 1000")
+        categories = parse_one_hot_categories(params.get("categories") or "", cols)
+        output: list[dict[str, str]] = []
+        used = {c["name"] for c in schema if c["name"] not in cols}
+        for col in cols:
+            if col in categories:
+                labels = categories[col][:max_categories]
+                for label in labels:
+                    name = f"{col}__{label}"
+                    if name in used:
+                        raise BlockError(f"Колонка уже существует: {name}")
+                    used.add(name)
+        for c in schema:
+            name = c["name"]
+            if name not in cols:
+                output.append(dict(c))
+                continue
+            labels = categories.get(name)
+            if labels is None:
+                continue
+            for label in labels[:max_categories]:
+                output.append({"name": f"{name}__{label}", "type": "BIGINT"})
+        return {"out": output}
+
+    if block_type == "drop_duplicates":
+        schema = inputs.get("in")
+        if not isinstance(schema, list):
+            raise BlockError("Нет схемы входных данных")
+        cols = split_csv(params.get("columns") or "")
+        if cols:
+            duplicates = sorted({c for c in cols if cols.count(c) > 1})
+            if duplicates:
+                raise BlockError("Колонки указаны повторно: " + ", ".join(duplicates))
+            for col in cols:
+                if _col_type(schema, col) is None:
+                    raise BlockError(f"Колонка не найдена: {col}")
+        keep = str(params.get("keep") or "first").strip().lower()
+        if keep not in ("first", "last"):
+            raise BlockError(f"Неизвестное значение keep: {keep}. Допустимо: first, last")
+        return {"out": [dict(c) for c in schema]}
+
     if block_type in ("join", "union"):
         left = inputs.get("left")
         right = inputs.get("right")
@@ -1997,6 +2561,51 @@ def infer_schemas(
             "model": {
                 "kind": "model",
                 "task": info["task"],
+                "target": target,
+                "features": features,
+                "model_type": model_type,
+                "target_type": target_type,
+                "has_proba": model_supports_proba(model_type, merged_params),
+            }
+        }
+
+    if block_type in ("cross_validate", "tune_model"):
+        schema = inputs.get("train")
+        if not isinstance(schema, list):
+            raise BlockError("Нет схемы train")
+        model_type = str(params.get("model_type") or "")
+        if model_type not in MODEL_TYPES:
+            raise BlockError(f"Неизвестная модель: {model_type}")
+        info = MODEL_TYPES[model_type]
+        task = info["task"]
+        target, target_type, features = _training_column_spec(
+            schema, params.get("target"), params.get("features"), task
+        )
+        _hyperparams, merged_params = _validated_model_hyperparams(
+            model_type, params.get("hyperparams") or "{}"
+        )
+        cv = int(params.get("cv") or 5)
+        if not (2 <= cv <= 10):
+            raise BlockError("cv должен быть от 2 до 10")
+        if block_type == "tune_model":
+            method = str(params.get("method") or "grid").strip().lower()
+            if method not in ("grid", "random"):
+                raise BlockError(f"Неизвестный метод подбора: {method}")
+            validate_tune_grid(model_type, params.get("param_grid") or "{}")
+            n_iter = int(params.get("n_iter") or 10)
+            if n_iter < 1:
+                raise BlockError("n_iter должен быть не меньше 1")
+            resolve_tune_scoring(params.get("scoring") or "auto", task)
+            max_seconds = float(params.get("max_seconds") or 0)
+            if not math.isfinite(max_seconds) or max_seconds < 0:
+                raise BlockError("max_seconds должен быть неотрицательным числом")
+            combos = build_tune_candidates(params, model_type)
+            if not combos:
+                raise BlockError("Сетка параметров не дала ни одной комбинации")
+        return {
+            "model": {
+                "kind": "model",
+                "task": task,
                 "target": target,
                 "features": features,
                 "model_type": model_type,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -257,11 +258,110 @@ def _migrate_003_runtime_paths(conn: sqlite3.Connection, data_dir: Path) -> None
             )
 
 
+def _migrate_004_host_runs(conn: sqlite3.Connection, data_dir: Path) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS host_runs (
+            id TEXT PRIMARY KEY,
+            host_id TEXT NOT NULL,
+            project_id TEXT,
+            user_id TEXT,
+            filename TEXT NOT NULL,
+            status TEXT NOT NULL,
+            timeout_seconds INTEGER NOT NULL DEFAULT 300,
+            stdout TEXT NOT NULL DEFAULT '',
+            stderr TEXT NOT NULL DEFAULT '',
+            exit_code INTEGER,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_host_runs_host_created "
+        "ON host_runs(host_id, created_at DESC, id DESC)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_host_runs_status ON host_runs(status)")
+
+
+def _migrate_005_model_stages(conn: sqlite3.Connection, data_dir: Path) -> None:
+    _add_column(conn, "models", "version", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(conn, "models", "parent_model_id", "TEXT")
+    _add_column(conn, "models", "stage", "TEXT NOT NULL DEFAULT 'development'")
+    _add_column(conn, "models", "archived_at", "TEXT")
+    rows = conn.execute("SELECT id, meta_json FROM models").fetchall()
+    for row in rows:
+        try:
+            meta = json.loads(row[1] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        try:
+            version = max(1, int(meta.get("version") or 1))
+        except (TypeError, ValueError):
+            version = 1
+        parent = meta.get("parent_model_id")
+        parent = str(parent) if parent else None
+        stage = meta.get("stage") if meta.get("stage") in ("development", "staging", "production") else "development"
+        conn.execute(
+            "UPDATE models SET version = ?, parent_model_id = COALESCE(parent_model_id, ?), "
+            "stage = ?, archived_at = COALESCE(archived_at, ?) WHERE id = ?",
+            (version, parent, stage, meta.get("archived_at"), row[0]),
+        )
+
+
+def _migrate_006_team_invites(conn: sqlite3.Connection, data_dir: Path) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS team_invites (
+            id TEXT PRIMARY KEY,
+            team_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_by TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            used_at TEXT,
+            revoked_at TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_team_invites_team ON team_invites(team_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_team_invites_expires ON team_invites(expires_at)")
+
+
+def _migrate_007_service_tokens(conn: sqlite3.Connection, data_dir: Path) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS service_tokens (
+            id TEXT PRIMARY KEY,
+            team_id TEXT NOT NULL,
+            model_id TEXT,
+            name TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_by TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT,
+            last_used_at TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_service_tokens_team ON service_tokens(team_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_service_tokens_model ON service_tokens(model_id)")
+
+
 Migration = tuple[int, str, object]
 MIGRATIONS: list[Migration] = [
     (1, "base schema", _migrate_001_base),
     (2, "relative model paths", _migrate_002_model_paths),
     (3, "relative runtime paths", _migrate_003_runtime_paths),
+    (4, "host runs", _migrate_004_host_runs),
+    (5, "model versions and stages", _migrate_005_model_stages),
+    (6, "team invites", _migrate_006_team_invites),
+    (7, "service tokens", _migrate_007_service_tokens),
 ]
 
 

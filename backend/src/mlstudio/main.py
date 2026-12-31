@@ -16,7 +16,10 @@ from .deps import AppContext, auth_required as _auth_required
 from .routers import (
     auth as auth_routes,
     connections as connection_routes,
+    dashboard as dashboard_routes,
+    experiments as experiment_routes,
     hosts as host_routes,
+    maintenance as maintenance_routes,
     models as model_routes,
     projects as project_routes,
     runs as run_routes,
@@ -87,10 +90,13 @@ def create_app(store: Store | None = None) -> FastAPI:
         user_routes,
         team_routes,
         host_routes,
+        maintenance_routes,
         project_routes,
         connection_routes,
         model_routes,
         run_routes,
+        dashboard_routes,
+        experiment_routes,
     ):
         module.build_router(app, ctx)
 

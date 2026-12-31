@@ -27,6 +27,39 @@ PUBLIC_PATHS = {
     "/api/auth/setup",
 }
 PROTECTED_PREFIXES = ("/api/", "/openapi.json", "/docs", "/redoc")
+SERVICE_TOKEN_PREFIX = "mlsvc_"
+SERVICE_PREDICT_RE = re.compile(r"^/api/models/([^/]+)/(?:predict|predict/csv|predict/batch)$")
+
+
+def invite_signup_enabled() -> bool:
+    return os.environ.get("MLSTUDIO_INVITE_SIGNUP", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def is_public_invite_path(path: str, method: str) -> bool:
+    parts = path.split("/")
+    if method == "GET":
+        return len(parts) == 4 and parts[1] == "api" and parts[2] == "invites" and bool(parts[3])
+    if method == "POST":
+        return (
+            len(parts) == 5
+            and parts[1] == "api"
+            and parts[2] == "invites"
+            and bool(parts[3])
+            and parts[4] == "register"
+        )
+    return False
+
+
+def _service_token_expired(expires_at: str | None) -> bool:
+    if not expires_at:
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed <= datetime.now(timezone.utc)
+    except ValueError:
+        return False
 SCrypt_N = 2**14
 SCrypt_R = 8
 SCrypt_P = 1
@@ -217,6 +250,17 @@ class LoginLimiter:
             self._locked_until.pop(key, None)
 
 
+def audit_safe_path(path: str) -> str:
+    """Redact one-time invite tokens from audited request paths."""
+    marker = "/api/invites/"
+    if path.startswith(marker):
+        rest = path[len(marker):]
+        segment, sep, tail = rest.partition("/")
+        if segment and segment != "accept":
+            return marker + "[redacted]" + (sep + tail if sep else "")
+    return path
+
+
 def client_ip(scope: dict[str, Any]) -> str:
     """Client IP; trusts proxy headers only when MLSTUDIO_TRUST_PROXY is enabled."""
     trust = os.environ.get("MLSTUDIO_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
@@ -285,12 +329,15 @@ class AuthMiddleware:
             return
 
         protected = any(path == p or path.startswith(p) for p in PROTECTED_PREFIXES)
-        if not protected or path in PUBLIC_PATHS or method == "OPTIONS":
+        if not protected or path in PUBLIC_PATHS or method == "OPTIONS" or is_public_invite_path(path, method):
             await self._run_audited(scope, receive, send)
             return
 
         request = Request(scope)
         token, via = request_token(request)
+        if via == "bearer" and token and token.startswith(SERVICE_TOKEN_PREFIX):
+            await self._handle_service_token(scope, receive, send, method, path, token)
+            return
         token_hash = hash_token(token) if token else ""
         session = self.store.get_session(token_hash) if token_hash else None
         if not session and token_hash and via == "bearer":
@@ -308,9 +355,84 @@ class AuthMiddleware:
         if method not in ("GET", "HEAD", "OPTIONS") and via == "cookie":
             provided = request.headers.get(CSRF_HEADER, "")
             if not provided or not hmac.compare_digest(provided, session["csrf_token"]):
+                self._audit_permission_denied(scope, "reason=csrf")
                 await _send_json(send, 403, "Неверный или отсутствующий CSRF-токен")
                 return
         await self._run_audited(scope, receive, send)
+
+    async def _handle_service_token(
+        self, scope: dict[str, Any], receive: Any, send: Any, method: str, path: str, token: str
+    ) -> None:
+        state = scope["state"]
+        svc = self.store.get_service_token_by_hash(hash_token(token))
+        if not svc or svc.get("revoked_at") or _service_token_expired(svc.get("expires_at")):
+            await _send_json(send, 401, "Неверный или просроченный сервисный токен")
+            return
+
+        async def deny(message: str, reason: str, target: str | None = None) -> None:
+            try:
+                self.store.add_audit(
+                    actor=f"service_token:{svc['name']}",
+                    action="auth.permission_denied",
+                    target=(target or audit_safe_path(path))[:300],
+                    detail=f"method={method} reason={reason}",
+                    ip=client_ip(scope),
+                )
+            except Exception:
+                pass
+            await _send_json(send, 403, message)
+
+        match = SERVICE_PREDICT_RE.fullmatch(path) if method == "POST" else None
+        if not match:
+            await deny("Сервисный токен не имеет доступа к этому ресурсу", "service_token_scope")
+            return
+        model_id = match.group(1)
+        if svc.get("model_id") and svc["model_id"] != model_id:
+            await deny("Сервисный токен не имеет доступа к этой модели", "service_token_model_mismatch", model_id)
+            return
+        record = self.store.get_model(model_id)
+        if record is None:
+            await _send_json(send, 404, "Модель не найдена")
+            return
+        if (record.get("team_id") or "default") != svc.get("team_id"):
+            await deny("Сервисный токен не имеет доступа к этой модели", "service_token_team_mismatch", model_id)
+            return
+        state["service_token"] = {
+            "id": svc["id"],
+            "team_id": svc["team_id"],
+            "model_id": svc.get("model_id"),
+            "name": svc["name"],
+            "created_by": svc.get("created_by"),
+            "created_at": svc.get("created_at"),
+            "expires_at": svc.get("expires_at"),
+        }
+        self.store.mark_service_token_used(svc["id"])
+        try:
+            self.store.add_audit(
+                actor=f"service_token:{svc['name']}",
+                action="service_token.used",
+                target=model_id,
+                detail=f"token_id={svc['id']} name={svc['name']} path={path}",
+                ip=client_ip(scope),
+            )
+        except Exception:
+            pass
+        await self._run_audited(scope, receive, send)
+
+    def _audit_permission_denied(self, scope: dict[str, Any], suffix: str = "status=403") -> None:
+        try:
+            state = scope.get("state") or {}
+            user = state.get("user") or {}
+            method = scope.get("method", "GET").upper()
+            self.store.add_audit(
+                actor=user.get("username") or "anonymous",
+                action="auth.permission_denied",
+                target=audit_safe_path(scope.get("path", ""))[:300],
+                detail=f"method={method} {suffix}",
+                ip=client_ip(scope),
+            )
+        except Exception:
+            pass
 
     async def _run_audited(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         method = scope.get("method", "GET").upper()
@@ -323,25 +445,28 @@ class AuthMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
-        if (
-            method not in ("GET", "HEAD", "OPTIONS")
-            and path.startswith("/api/")
-            and not path.startswith("/api/auth/")
-            and status_holder["status"]
-        ):
-            state = scope.get("state") or {}
-            user = state.get("user") or {}
-            actor = user.get("username") or "anonymous"
-            try:
-                self.store.add_audit(
-                    actor=actor,
-                    action=f"api.{method.lower()}",
-                    target=path[:300],
-                    detail=f"status={status_holder['status']}",
-                    ip=client_ip(scope),
-                )
-            except Exception:
-                pass
+        status = status_holder["status"]
+        if method in ("GET", "HEAD", "OPTIONS") or not path.startswith("/api/") or not status:
+            return
+        if status == 403:
+            if path != "/api/auth/setup":
+                self._audit_permission_denied(scope, f"status={status}")
+            return
+        if path.startswith("/api/auth/"):
+            return
+        state = scope.get("state") or {}
+        user = state.get("user") or {}
+        actor = user.get("username") or "anonymous"
+        try:
+            self.store.add_audit(
+                actor=actor,
+                action=f"api.{method.lower()}",
+                target=audit_safe_path(path)[:300],
+                detail=f"status={status}",
+                ip=client_ip(scope),
+            )
+        except Exception:
+            pass
 
 
 class SecurityHeadersMiddleware:

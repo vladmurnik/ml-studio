@@ -10,7 +10,6 @@ import os
 import re
 import secrets
 import select
-import signal
 import subprocess
 import sys
 import tempfile
@@ -85,9 +84,88 @@ from ..services import (
     _validated_connection,
 )
 from ..storage import Store, now_iso
+from ..worker import (
+    kill_process_group,
+    mark_run_timed_out,
+    max_log_bytes,
+    run_timeout_seconds,
+)
 
 
 TEAM_ROLES = ("owner", "editor", "viewer")
+
+
+class _BoundedLogWriter:
+    def __init__(self, path: Path, max_bytes: int):
+        self.path = path
+        self.max_bytes = max(1, int(max_bytes))
+        self._fp = open(path, "wb")
+        self._size = 0
+
+    def write(self, data: bytes) -> None:
+        if not data:
+            return
+        view = memoryview(data)
+        while view:
+            if self._size >= self.max_bytes:
+                self._rotate()
+            room = self.max_bytes - self._size
+            chunk = view[:room]
+            self._fp.write(chunk)
+            self._size += len(chunk)
+            view = view[len(chunk):]
+        self._fp.flush()
+
+    def _rotate(self) -> None:
+        self._fp.close()
+        rotated = self.path.with_name(self.path.name + ".1")
+        try:
+            os.replace(self.path, rotated)
+        except OSError:
+            pass
+        self._fp = open(self.path, "wb")
+        self._size = 0
+
+    def close(self) -> None:
+        try:
+            self._fp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _drain_worker_log(stream: Any, writer: _BoundedLogWriter) -> None:
+    try:
+        fd = stream.fileno()
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            writer.write(chunk)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        writer.close()
+
+
+def _monitor_run_timeout(proc: subprocess.Popen[bytes], store: Store, run_id: str, timeout: float) -> None:
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except subprocess.TimeoutExpired:
+        if proc.poll() is not None:
+            return
+    except Exception:  # noqa: BLE001
+        return
+    if mark_run_timed_out(store, run_id, timeout):
+        kill_process_group(proc.pid, grace=0.5)
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def build_router(app: FastAPI, ctx: AppContext) -> None:
@@ -143,23 +221,38 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         )
         run_dir = store.run_dir(run_id)
         log_path = run_dir / "worker.log"
+        timeout = run_timeout_seconds()
         env = os.environ.copy()
         env["MLSTUDIO_DATA_DIR"] = str(store.data_dir)
+        writer: _BoundedLogWriter | None = None
         try:
-            log_file = open(log_path, "wb")
+            writer = _BoundedLogWriter(log_path, max_log_bytes())
             proc = subprocess.Popen(
                 [sys.executable, "-m", "mlstudio.worker", run_id],
-                stdout=log_file,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
                 env=env,
             )
-            log_file.close()
-            store.update_run(run_id, pid=proc.pid)
         except Exception as exc:  # noqa: BLE001
+            if writer is not None:
+                writer.close()
             store.update_run(run_id, status="failed", error=f"Не удалось запустить worker: {exc}", finished_at=now_iso())
             raise HTTPException(500, f"Не удалось запустить worker: {exc}")
+        store.update_run(run_id, pid=proc.pid)
+        threading.Thread(
+            target=_drain_worker_log,
+            args=(proc.stdout, writer),
+            daemon=True,
+            name=f"mlstudio-log-{run_id}",
+        ).start()
+        threading.Thread(
+            target=_monitor_run_timeout,
+            args=(proc, store, run_id, timeout),
+            daemon=True,
+            name=f"mlstudio-run-{run_id}",
+        ).start()
         return {"run_id": run_id, "status": "queued"}
 
     @app.get("/api/runs/{run_id}", tags=["runs"], summary="Статус запуска")
@@ -178,22 +271,14 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         _check_run_access(run, request, ("owner", "editor"))
         if run["status"] not in ("queued", "running"):
             return {"ok": True, "status": run["status"]}
-        pid = run.get("pid")
-        if pid:
-            try:
-                os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                try:
-                    os.kill(int(pid), signal.SIGTERM)
-                except Exception:
-                    pass
         store.update_run(run_id, status="cancelled", finished_at=now_iso(), error="Остановлено пользователем")
-        _audit_event(request, "run.cancelled", run_id, f"project={run['project_id']}", project_id=run["project_id"])
         for nid, node in run["nodes"].items():
             if node["status"] in ("pending", "running"):
                 store.update_run_node(run_id, nid, status="cancelled")
+        _audit_event(request, "run.cancelled", run_id, f"project={run['project_id']}", project_id=run["project_id"])
+        pid = run.get("pid")
+        if pid:
+            kill_process_group(pid, grace=0.5)
         return {"ok": True, "status": "cancelled"}
 
     @app.get("/api/runs/{run_id}/script", tags=["runs"], summary="Скачать Python-скрипт запуска")

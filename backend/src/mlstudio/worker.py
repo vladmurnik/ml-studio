@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -15,6 +17,169 @@ from .compiler import compile_graph
 from .graph import Graph, validate_graph
 from .planner import build_plan
 from .storage import Store, now_iso, safe_path_component
+
+DEFAULT_RUN_TIMEOUT_SECONDS = 3600.0
+DEFAULT_MAX_LOG_BYTES = 5_000_000
+_CLI_MODE = False
+
+
+def run_timeout_seconds() -> float:
+    raw = (os.environ.get("MLSTUDIO_RUN_TIMEOUT_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_RUN_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_RUN_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_RUN_TIMEOUT_SECONDS
+
+
+def max_log_bytes() -> int:
+    raw = (os.environ.get("MLSTUDIO_MAX_LOG_BYTES") or "").strip()
+    if not raw:
+        return DEFAULT_MAX_LOG_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_LOG_BYTES
+    return value if value > 0 else DEFAULT_MAX_LOG_BYTES
+
+
+def timeout_error_message(timeout: float) -> str:
+    return f"Run timed out after {timeout:g} seconds"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def kill_process_group(pid: int | None, *, grace: float = 0.5) -> None:
+    if not pid:
+        return
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid <= 1 or pid == os.getpid():
+        return
+
+    pgid: int | None
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        pgid = pid if _group_alive(pid) else None
+    except PermissionError:
+        pgid = None
+    except OSError:
+        pgid = None
+    if pgid is not None:
+        try:
+            if pgid == os.getpgrp():
+                pgid = None
+        except OSError:
+            pgid = None
+
+    def send(sig: int) -> None:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    def alive() -> bool:
+        if pgid is not None:
+            return _group_alive(pgid) or _pid_alive(pid)
+        return _pid_alive(pid)
+
+    send(signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, grace)
+    while time.monotonic() < deadline:
+        if not alive():
+            return
+        time.sleep(0.05)
+    if alive():
+        send(signal.SIGKILL)
+
+
+def mark_run_timed_out(store: Store, run_id: str, timeout: float) -> bool:
+    error = timeout_error_message(timeout)
+    ts = now_iso()
+    with store.connect() as conn:
+        cur = conn.execute(
+            "UPDATE runs SET status = 'failed', error = ?, finished_at = ? "
+            "WHERE id = ? AND status IN ('queued', 'running')",
+            (error, ts, run_id),
+        )
+        if cur.rowcount <= 0:
+            return False
+        conn.execute(
+            "UPDATE run_nodes SET status = 'failed', error = ? "
+            "WHERE run_id = ? AND status IN ('pending', 'running')",
+            (error, run_id),
+        )
+    return True
+
+
+def _finish_run_failed(store: Store, run_id: str, error: str) -> bool:
+    with store.connect() as conn:
+        cur = conn.execute(
+            "UPDATE runs SET status = 'failed', error = ?, finished_at = ? "
+            "WHERE id = ? AND status IN ('queued', 'running')",
+            (error, now_iso(), run_id),
+        )
+        return cur.rowcount > 0
+
+
+def _finish_run_success(store: Store, run_id: str) -> bool:
+    with store.connect() as conn:
+        cur = conn.execute(
+            "UPDATE runs SET status = 'success', error = NULL, finished_at = ? "
+            "WHERE id = ? AND status = 'running'",
+            (now_iso(), run_id),
+        )
+        return cur.rowcount > 0
+
+
+def _run_active(store: Store, run_id: str) -> bool:
+    current = store.get_run(run_id)
+    return current is not None and current.get("status") == "running"
+
+
+def _timeout_watchdog(store: Store, run_id: str, timeout: float, stop: threading.Event) -> None:
+    if stop.wait(timeout):
+        return
+    if not mark_run_timed_out(store, run_id, timeout):
+        return
+    if _CLI_MODE:
+        try:
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+        except OSError:
+            os._exit(124)
 
 
 def _short_error(exc: BaseException) -> str:
@@ -32,10 +197,14 @@ def _output_paths(directory: Path, ports: list[dict[str, str]]) -> dict[str, str
 
 
 def _read_metrics(outputs: dict[str, str], block_type: str) -> dict[str, Any] | None:
-    if block_type != "evaluate":
+    if block_type == "evaluate":
+        base = outputs.get("out", "")
+    elif block_type in ("cross_validate", "tune_model"):
+        base = outputs.get("model", "")
+    else:
         return None
-    path = outputs.get("out", "") + ".metrics.json"
-    if not path or not os.path.exists(path):
+    path = base + ".metrics.json"
+    if not base or not os.path.exists(path):
         return None
     with open(path, encoding="utf-8") as f:
         return json.load(f)
@@ -56,6 +225,10 @@ def _register_model(store: Store, project_id: str, node_id: str, run_id: str, mo
         display = f"{meta.get('ensemble', 'metamodel')}"
     elif meta.get("operation") == "finetune":
         display = f"finetune {model_type}"
+    elif meta.get("operation") == "cross_validate":
+        display = f"cv {model_type}"
+    elif meta.get("operation") == "tune_model":
+        display = f"tuned {model_type}"
     else:
         display = str(model_type)
     store.add_model(
@@ -90,6 +263,15 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
     if not store.mark_run_running(run_id, now_iso(), os.getpid()):
         return 0 if store.get_run(run_id) is not None else 1
 
+    timeout = run_timeout_seconds()
+    stop_watchdog = threading.Event()
+    watchdog = threading.Thread(
+        target=_timeout_watchdog,
+        args=(store, run_id, timeout, stop_watchdog),
+        daemon=True,
+        name=f"mlstudio-timeout-{run_id}",
+    )
+    watchdog.start()
     try:
         project = store.get_project(project_id)
         team_id = (project.get("team_id") if project else None) or "default"
@@ -123,8 +305,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
         result_paths: dict[str, dict[str, str]] = {}
 
         for nid in plan["order"]:
-            current = store.get_run(run_id)
-            if current is None or current.get("status") == "cancelled":
+            if not _run_active(store, run_id):
                 return 1
             p = plan["nodes"].get(nid)
             if not p or p["action"] == "skip":
@@ -159,8 +340,7 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                     tmp_outputs = _output_paths(tmp_dir, block.outputs)
                     fn = namespace[compiled["functions"][nid]]
                     fn(inputs, tmp_outputs, namespace["CONNECTIONS"])
-                    current = store.get_run(run_id)
-                    if current is None or current.get("status") == "cancelled":
+                    if not _run_active(store, run_id):
                         return 1
 
                     target_dir.mkdir(parents=True, exist_ok=True)
@@ -171,7 +351,13 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
 
                     if node.type == "checkpoint":
                         store.save_pin(nid, p["computed_fingerprint"], p["fingerprint"], project_id)
-                    if node.type in ("train", "finetune", "metamodel") and store.get_project(project_id) is not None:
+                    if node.type in (
+                        "train",
+                        "finetune",
+                        "metamodel",
+                        "cross_validate",
+                        "tune_model",
+                    ) and store.get_project(project_id) is not None:
                         _register_model(store, project_id, nid, run_id, str(target_dir / "model.joblib"))
                     outputs = _output_paths(target_dir, block.outputs)
                     metrics = _read_metrics(outputs, node.type)
@@ -196,24 +382,34 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
             except Exception as exc:  # noqa: BLE001
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 err = _short_error(exc)
-                store.update_run_node(
-                    run_id, nid, status="failed", error=err, fingerprint=p.get("fingerprint"), duration_ms=round(duration_ms, 1)
-                )
-                store.update_run(run_id, status="failed", error=f"{nid}: {err}", finished_at=now_iso())
+                if _run_active(store, run_id):
+                    store.update_run_node(
+                        run_id, nid, status="failed", error=err, fingerprint=p.get("fingerprint"), duration_ms=round(duration_ms, 1)
+                    )
+                    _finish_run_failed(store, run_id, f"{nid}: {err}")
                 return 1
 
-        current = store.get_run(run_id)
-        if current is None or current.get("status") == "cancelled":
+        stop_watchdog.set()
+        if not _run_active(store, run_id):
             return 1
-        store.update_run(run_id, status="success", finished_at=now_iso(), error=None)
-        return 0
+        return 0 if _finish_run_success(store, run_id) else 1
     except Exception as exc:  # noqa: BLE001
+        stop_watchdog.set()
         traceback.print_exc()
-        store.update_run(run_id, status="failed", error=_short_error(exc), finished_at=now_iso())
+        _finish_run_failed(store, run_id, _short_error(exc))
         return 1
+    finally:
+        stop_watchdog.set()
 
 
 def main() -> None:
+    global _CLI_MODE
+    _CLI_MODE = True
+    try:
+        if os.getsid(0) != os.getpid():
+            os.setsid()
+    except OSError:
+        pass
     if len(sys.argv) < 2:
         print("Usage: python -m mlstudio.worker <run_id>", file=sys.stderr)
         sys.exit(2)
