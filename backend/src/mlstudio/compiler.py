@@ -1070,10 +1070,27 @@ def _make_engine(profile):
     database = profile.get("database")
     if not database:
         raise ValueError("Не указана база данных или путь к файлу")
+    if kind in ("sqlite", "duckdb"):
+        _data_root = os.environ.get("MLSTUDIO_DATA_DIR")
+        if _data_root:
+            _db_path = os.path.realpath(os.path.expanduser(str(database)))
+            _root_path = os.path.realpath(os.path.expanduser(_data_root))
+            if (
+                os.path.dirname(_db_path) == _root_path
+                and os.path.basename(_db_path)
+                in ("app.db", "app.db-wal", "app.db-shm", "app.db-journal")
+            ):
+                raise ValueError("Файл локальной БД не может указывать на внутреннюю базу ML Studio")
     if kind == "sqlite":
         return _attach_temp_cleanup(create_engine("sqlite:///" + str(database)), tmp_dir)
     if kind == "duckdb":
-        return _attach_temp_cleanup(create_engine("duckdb:///" + str(database)), tmp_dir)
+        return _attach_temp_cleanup(
+            create_engine(
+                "duckdb:///" + str(database),
+                connect_args={"config": {"enable_external_access": False}},
+            ),
+            tmp_dir,
+        )
     drivers = {
         "postgres": "postgresql+psycopg",
         "mysql": "mysql+pymysql",

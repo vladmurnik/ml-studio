@@ -270,7 +270,8 @@ def client_ip(scope: dict[str, Any]) -> str:
         candidates: list[str] = []
         raw_xff = headers.get(b"x-forwarded-for")
         if raw_xff:
-            candidates.extend(part.strip() for part in raw_xff.decode("latin-1").split(","))
+            parts = [part.strip() for part in raw_xff.decode("latin-1").split(",")]
+            candidates.extend(reversed(parts))
         raw_real = headers.get(b"x-real-ip")
         if raw_real:
             candidates.append(raw_real.decode("latin-1").strip())

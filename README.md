@@ -53,23 +53,32 @@ uv run python -m mlstudio.scheduler
 | `MLSTUDIO_BOOTSTRAP_TOKEN` | — | Explicit first-run token instead of the file |
 | `MLSTUDIO_SESSION_HOURS` | `12` | Session lifetime |
 | `MLSTUDIO_COOKIE_SECURE` | — | `1` forces `Secure` cookies behind HTTPS |
-| `MLSTUDIO_CORS_ORIGINS` | local origins | Comma-separated allowed origins |
-| `MLSTUDIO_TRUST_PROXY` | — | `1` trusts `X-Forwarded-For`/`X-Real-IP` behind a proxy |
+| `MLSTUDIO_CORS_ORIGINS` | local origins | Comma-separated allowed origins; `*` is rejected with credentials enabled |
+| `MLSTUDIO_TRUST_PROXY` | — | `1` trusts rightmost `X-Forwarded-For`/`X-Real-IP` behind a trusted proxy |
 | `MLSTUDIO_INVITE_SIGNUP` | — | `1` allows new-user registration through team invites (off by default) |
 | `MLSTUDIO_RUN_TIMEOUT_SECONDS` | `3600` | Maximum worker run duration |
 | `MLSTUDIO_RUN_RETENTION_DAYS` | `30` | Retention for finished runs in cleanup |
 | `MLSTUDIO_CACHE_MAX_GB` | `10` | Cache size limit for cleanup |
 | `MLSTUDIO_MAX_LOG_BYTES` | `5000000` | Maximum `worker.log` size before rotation |
 | `MLSTUDIO_MAX_DATASET_BYTES` | `209715200` | Dataset upload size limit (200 MB) |
+| `MLSTUDIO_MAX_REQUEST_BYTES` | `268435456` | Global HTTP request body limit (256 MiB, 413 above it) |
 | `MLSTUDIO_HOST_RUN_HISTORY_LIMIT` | `100` | Remote host run history cap |
 | `MLSTUDIO_SCHEDULER_POLL_SECONDS` | `10` | Scheduler polling interval |
 | `MLSTUDIO_SSH_KNOWN_HOSTS` | — | Custom `known_hosts` file for external hosts |
 
 ## Security
 
+See [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) for the latest audit and scanner results.
+
 - Passwords use salted `scrypt`; sessions use random tokens in an `HttpOnly; SameSite=Strict` cookie, stored as SHA-256.
 - UI mutations require `X-CSRF-Token`; scripts can use session or personal API tokens with `Authorization: Bearer`.
-- Personal API tokens (`mlst_...`) are shown once, stored as SHA-256, can expire or be revoked, and cannot manage sessions, passwords or other tokens.
+- Personal API tokens (`mlst_...`) are shown once, stored as SHA-256, can expire or be revoked, and cannot manage sessions, passwords, users or service tokens.
+- Request bodies are limited globally (`MLSTUDIO_MAX_REQUEST_BYTES`, default 256 MiB, 413 `PAYLOAD_TOO_LARGE`) and upload endpoints enforce their limits while reading the stream.
+- Local SQLite/DuckDB connections cannot target the platform database (`data/app.db*`, including symlinks); DuckDB connections run with external file access disabled.
+- Host runs require the external host and project to belong to the same team; uploaded remote scripts are deleted after execution and SSH key paths are hidden from viewers.
+- Invite registration is rate-limited per IP, and invite lookup/username checks happen before password hashing.
+- Behind a proxy, `MLSTUDIO_TRUST_PROXY=1` uses the rightmost `X-Forwarded-For` entry so clients cannot rotate a spoofed leftmost value to bypass limits.
+- Project JSON export excludes connections and datasets belonging to another team.
 - Login/setup rate limits, CSP and security headers, audit log with filters and CSV export. Audit covers session/token revocation, permission denials, backup/restore/cleanup, hosts and remote runs; secrets and invite tokens are never logged.
 - Account modal: active sessions, per-session revocation, password change and admin cleanup. Password change or user disable revokes sessions and API tokens.
 - Roles: global `admin`/`member`; team `owner`/`editor`/`viewer`. Projects, connections, saved models, datasets and external hosts are team-scoped.

@@ -64,6 +64,8 @@ def _fake_remote(state: dict[str, str], calls: list[list[str]] | None = None):
             if mode == "fail":
                 return subprocess.CompletedProcess(args, 1, "", "boom\n")
             return subprocess.CompletedProcess(args, 0, "trained ok SECRET_STDOUT\n", "")
+        if remote[0] == "rm":
+            return subprocess.CompletedProcess(args, 0, "", "")
         raise AssertionError(f"unexpected command: {args}")
 
     return fake_run
@@ -115,7 +117,9 @@ def test_host_run_history_timeout_cancel_delete_cleanup_and_files(tmp_path: Path
     assert body["exit_code"] == 0 and "trained ok" in body["stdout"]
     assert body["status"] == "success"
     assert body["script"]
-    assert calls[-2][0] == "scp" and calls[-1][0] == "ssh"
+    assert calls[-3][0] == "scp" and calls[-2][0] == "ssh" and calls[-1][0] == "ssh"
+    cleanup_remote = calls[-1][calls[-1].index("--") + 1:]
+    assert cleanup_remote[:2] == ["rm", "-f"] and cleanup_remote[-1].endswith(body["script"])
     runs = client.get(f"/api/hosts/{host_id}/runs")
     assert runs.status_code == 200 and len(runs.json()) == 1
     row = runs.json()[0]
@@ -280,6 +284,19 @@ def test_host_run_permissions_by_team_role(tmp_path: Path, monkeypatch):
     viewer, vh = login("alpha_view")
     outsider, oh = login("beta_ed")
 
+    beta_project = outsider.post(
+        "/api/projects", json={"name": "Beta project", "team_id": beta}, headers=oh
+    )
+    assert beta_project.status_code == 200, beta_project.text
+    cross_team = editor.post(
+        f"/api/hosts/{host_id}/run-script",
+        json={"project_id": beta_project.json()["project"]["id"], "timeout_seconds": 60},
+        headers=eh,
+    )
+    assert cross_team.status_code == 403
+    viewer_hosts = viewer.get("/api/hosts").json()
+    assert viewer_hosts and "identity_file" not in viewer_hosts[0]
+    assert editor.get("/api/hosts").json()[0]["identity_file"]
     assert editor.get(f"/api/hosts/{host_id}/runs").status_code == 200
     assert viewer.get(f"/api/hosts/{host_id}/runs").status_code == 200
     assert outsider.get(f"/api/hosts/{host_id}/runs").status_code == 403

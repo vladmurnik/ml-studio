@@ -29,7 +29,7 @@ def test_sessions_list_revoke_and_password_change(tmp_path: Path, monkeypatch):
     setup = first.post(
         "/api/auth/setup",
         json={"username": "root", "password": PASS, "bootstrap_token": BOOTSTRAP},
-        headers={"User-Agent": "setup-browser", "X-Forwarded-For": "203.0.113.7, 10.0.0.1"},
+        headers={"User-Agent": "setup-browser", "X-Forwarded-For": "198.51.100.99, 203.0.113.7"},
     )
     assert setup.status_code == 200, setup.text
     h1 = {"X-CSRF-Token": setup.json()["csrf_token"]}

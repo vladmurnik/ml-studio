@@ -166,19 +166,21 @@ export default function ConnectionsModal({
                   </div>
                 )}
               </div>
-              <div className="connection-actions">
-                {(c.kind === "sqlite" || c.kind === "duckdb") && (
-                  <button className="ghost small" onClick={() => testConnection(c.id)}>
-                    {t("connections.test")}
+              {c.my_role !== "viewer" && (
+                <div className="connection-actions">
+                  {(c.kind === "sqlite" || c.kind === "duckdb") && (
+                    <button className="ghost small" onClick={() => testConnection(c.id)}>
+                      {t("connections.test")}
+                    </button>
+                  )}
+                  <button className="ghost small" onClick={() => startEdit(c)}>
+                    {t("common.edit")}
                   </button>
-                )}
-                <button className="ghost small" onClick={() => startEdit(c)}>
-                  {t("common.edit")}
-                </button>
-                <button className="ghost danger-text small" onClick={() => remove(c.id, c.name)}>
-                  {t("common.delete")}
-                </button>
-              </div>
+                  <button className="ghost danger-text small" onClick={() => remove(c.id, c.name)}>
+                    {t("common.delete")}
+                  </button>
+                </div>
+              )}
             </div>
           ))}
         </div>

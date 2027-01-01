@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  ApiError,
   BlockDef,
   Connection as DbConnection,
   DatasetInfo,
@@ -31,7 +32,7 @@ import ModelsModal from "../components/modals/ModelsModal";
 import ExportModal from "../components/modals/ExportModal";
 import ExperimentsModal from "../components/modals/ExperimentsModal";
 import SchedulesModal from "../components/modals/SchedulesModal";
-import { useEditorGraph } from "../hooks/useEditorGraph";
+import { editorDraftKey, useEditorGraph } from "../hooks/useEditorGraph";
 import { decorateEdges, decorateNodes, toApiGraph, toFlowEdge, toFlowNode } from "../lib/graph";
 import { blockLabel, localizeWarning, useI18n } from "../i18n";
 
@@ -62,6 +63,7 @@ export default function EditorPage({
 }) {
   const { t, lang, roleLabel } = useI18n();
   const { user: currentUser } = useAuth();
+  const draftKey = editorDraftKey(currentUser?.username, projectId);
   const [project, setProject] = useState<Project | null>(null);
   const projectTeam = project?.team_id || "default";
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
@@ -108,7 +110,7 @@ export default function EditorPage({
   const startingRef = useRef(false);
   const runRef = useRef<Run | null>(null);
   const projectVersionRef = useRef<number>(1);
-  const myRole = project?.my_role || "owner";
+  const myRole = project?.my_role || "viewer";
   const [editorBlocked, setEditorBlocked] = useState("");
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -177,6 +179,7 @@ export default function EditorPage({
     setNotice,
     runRef,
     projectVersionRef,
+    draftOwner: currentUser?.username,
   });
 
   const scheduleTargetNodes = useMemo(
@@ -252,7 +255,7 @@ export default function EditorPage({
         resetHistory(dec.nodes, decEdges);
         setPendingDraft(null);
         try {
-          const rawDraft = localStorage.getItem(`mlstudio_draft_${projectId}`);
+          const rawDraft = localStorage.getItem(draftKey);
           if (rawDraft) {
             const parsed = JSON.parse(rawDraft);
             const draftGraph: Graph | undefined = parsed?.graph;
@@ -324,7 +327,7 @@ export default function EditorPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, blocks.length]);
   useEffect(() => {
-    if (!project || project.my_role === "viewer") {
+    if (!project || (project.my_role !== "owner" && project.my_role !== "editor")) {
       setEditorBlocked("");
       return;
     }
@@ -363,7 +366,7 @@ export default function EditorPage({
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       try {
         localStorage.setItem(
-          `mlstudio_draft_${projectId}`,
+          draftKey,
           JSON.stringify({ savedAt: Date.now(), graph: toApiGraph(nodes, edges) })
         );
       } catch {
@@ -374,7 +377,7 @@ export default function EditorPage({
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty, nodes, edges, projectId]);
+  }, [dirty, nodes, edges, projectId, draftKey]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -410,11 +413,14 @@ export default function EditorPage({
     }
     let stopped = false;
     let timer: number | undefined;
+    let failures = 0;
+    const MAX_FAILURES = 5;
     const tick = async () => {
       if (stopped) return;
       try {
         const r = await api<Run>(`/api/runs/${activeRunId}`);
         if (stopped) return;
+        failures = 0;
         handleRunUpdate(r);
         if (["queued", "running"].includes(r.status)) {
           timer = window.setTimeout(tick, 600);
@@ -425,11 +431,19 @@ export default function EditorPage({
           if (r.status === "failed") setError(t("editor.runFailed", { error: r.error || t("editor.errorFallback") }));
         }
       } catch (e) {
-        if (!stopped) {
-          // Keep run lock active and retry: server run may still be executing.
+        if (stopped) return;
+        const status = e instanceof ApiError ? e.status : 0;
+        const terminal = status === 401 || status === 403 || status === 404 || status === 410;
+        failures += 1;
+        if (terminal || failures >= MAX_FAILURES) {
+          setRunning(false);
+          setActiveRunId(null);
           setError(errorMessage(e));
-          timer = window.setTimeout(tick, 2000);
+          return;
         }
+        // Retry bounded transient failures: server run may still be executing.
+        setError(errorMessage(e));
+        timer = window.setTimeout(tick, 2000);
       }
     };
     timer = window.setTimeout(tick, 350);
@@ -451,7 +465,7 @@ export default function EditorPage({
     setPreviewError("");
     const params = new URLSearchParams({ limit: "50" });
     if (activeRunId) params.set("run_id", activeRunId);
-    api<Preview>(`/api/projects/${projectId}/nodes/${selectedNodeId}/preview?${params.toString()}`)
+    api<Preview>(`/api/projects/${projectId}/nodes/${encodeURIComponent(selectedNodeId)}/preview?${params.toString()}`)
       .then((p) => {
         if (!cancelled) setPreview(p);
       })
@@ -669,7 +683,7 @@ export default function EditorPage({
               if (dirty) {
                 try {
                   localStorage.setItem(
-                    `mlstudio_draft_${projectId}`,
+                    draftKey,
                     JSON.stringify({ savedAt: Date.now(), graph: toApiGraph(nodes, edges) })
                   );
                 } catch {

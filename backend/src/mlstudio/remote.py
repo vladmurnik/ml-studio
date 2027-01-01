@@ -184,6 +184,11 @@ class SshTransport:
         rc, _out, err = self._exec(self.scp_args("download", str(local_path), remote), timeout=60)
         if rc != 0:
             raise RemoteError(f"Скачивание не удалось: {err.strip() or 'код ' + str(rc)}")
+    def remove_file(self, filename: str) -> None:
+        remote = safe_remote_path(self.host.get("remote_dir") or "", filename)
+        rc, _out, err = self._exec(self.ssh_args(["rm", "-f", "--", remote]), timeout=30)
+        if rc != 0:
+            raise RemoteError(f"Не удалось удалить файл: {err.strip() or 'код ' + str(rc)}")
 
     def run_python_file(self, filename: str, args: list[str] | None = None, timeout: int = 300) -> dict[str, Any]:
         remote = safe_remote_path(self.host.get("remote_dir") or "", filename)

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from ..blocks import inspect_dataset_file, query_dataset_rows
 from ..deps import AppContext, request_user
-from ..services import _jsonable
+from ..services import _jsonable, _read_request_body_limited
 from ..storage import now_iso
 
 MAX_DATASET_BYTES_DEFAULT = 200 * 1024 * 1024
@@ -158,11 +158,11 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         content_type = request.headers.get("content-type", "")
         if "multipart/form-data" not in content_type.lower():
             raise HTTPException(400, "Передайте CSV/Parquet файл в multipart-поле file")
-        raw = await request.body()
+        limit = max_dataset_bytes()
+        raw = await _read_request_body_limited(request, limit + 64 * 1024)
         file_bytes, filename, fields = _parse_dataset_multipart(content_type, raw)
         if not file_bytes:
             raise HTTPException(400, "Файл датасета пустой")
-        limit = max_dataset_bytes()
         if len(file_bytes) > limit:
             raise HTTPException(413, f"Файл больше лимита {limit} байт")
         team_id = (fields.get("team_id") or "default").strip() or "default"

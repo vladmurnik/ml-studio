@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable
 
 import duckdb
@@ -1118,16 +1119,49 @@ def safe_connection_options_json(raw: Any) -> str | None:
     return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
 
 
-def db_engine_from_profile(profile: dict[str, Any]):
+def ensure_local_db_path_allowed(
+    kind: Any, database: Any, data_dir: str | Path | None = None
+) -> None:
+    """Reject local SQLite/DuckDB files pointing at the ML Studio application database."""
+    if str(kind or "").strip().lower() not in ("sqlite", "duckdb"):
+        return
+    raw = str(database or "").strip()
+    if not raw:
+        return
+    if data_dir is None:
+        base = os.environ.get("MLSTUDIO_DATA_DIR")
+        root = Path(base) if base else Path(__file__).resolve().parents[3] / "data"
+    else:
+        root = Path(data_dir)
+    try:
+        resolved = Path(raw).expanduser().resolve()
+        resolved_root = root.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise BlockError("Некорректный путь к файлу локальной БД")
+    if resolved.parent == resolved_root and resolved.name in (
+        "app.db",
+        "app.db-wal",
+        "app.db-shm",
+        "app.db-journal",
+    ):
+        raise BlockError("Файл локальной БД не может указывать на внутреннюю базу ML Studio")
+
+
+def db_engine_from_profile(profile: dict[str, Any], data_dir: str | Path | None = None):
     kind = normalize_db_kind(profile.get("kind"))
     database = profile.get("database")
     if not database:
         raise BlockError("Не указана база данных или путь к файлу")
     if kind in ("sqlite", "duckdb"):
+        ensure_local_db_path_allowed(kind, database, data_dir)
         if not os.path.isfile(str(database)):
             raise BlockError(f"Файл базы данных не найден: {database}")
-        scheme = "sqlite" if kind == "sqlite" else "duckdb"
-        return create_engine(f"{scheme}:///" + str(database))
+        if kind == "duckdb":
+            return create_engine(
+                "duckdb:///" + str(database),
+                connect_args={"config": {"enable_external_access": False}},
+            )
+        return create_engine("sqlite:///" + str(database))
     options = safe_connection_options_dict(profile.get("options"))
     password_env = safe_password_env(profile.get("password_env"))
     password = os.environ.get(password_env or "", "")
@@ -2436,7 +2470,7 @@ def infer_schemas(
         query = _strip_trailing_sql(params.get("query") or "")
         if not query:
             raise BlockError("SQL-запрос пустой")
-        engine = db_engine_from_profile(profile)
+        engine = db_engine_from_profile(profile, data_dir=getattr(store, "data_dir", None))
         dialect = engine.dialect.name
         try:
             with engine.connect() as conn:

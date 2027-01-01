@@ -130,7 +130,7 @@ export default function ResultPreview({
                 <span className="meta-chip">{t("result.port", { port: preview.port ?? "" })}</span>
                 <a
                   className="ghost-link small"
-                  href={`/api/projects/${projectId}/nodes/${selectedNode.id}/preview.csv${
+                  href={`/api/projects/${projectId}/nodes/${encodeURIComponent(selectedNode.id)}/preview.csv${
                     preview.run_id ? `?run_id=${encodeURIComponent(preview.run_id)}` : ""
                   }`}
                   download

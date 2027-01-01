@@ -136,7 +136,9 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         if not store.get_team(team_id):
             raise HTTPException(404, "Команда не найдена")
         _team_role(request, team_id, ("owner", "editor"))
-        created = store.add_connection(_validated_connection(body), team_id=team_id)
+        created = store.add_connection(
+            _validated_connection(body, data_dir=store.data_dir), team_id=team_id
+        )
         store.add_audit(
             user.get("username"), "connection.created", target=created["id"],
             detail=f"{created['name']} team={team_id}", ip=client_ip(request.scope),
@@ -146,7 +148,7 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
     @app.post("/api/connections/{connection_id}/test", tags=["connections"], summary="Проверить подключение")
     def test_connection(connection_id: str, request: Request) -> dict[str, Any]:
         conn = _connection_for_user(request, connection_id, ("owner", "editor"))
-        return _test_connection_profile(conn)
+        return _test_connection_profile(conn, data_dir=store.data_dir)
 
     @app.put("/api/connections/{connection_id}", tags=["connections"], summary="Обновить подключение")
     def update_connection(connection_id: str, body: ConnectionCreate, request: Request) -> dict[str, Any]:
@@ -158,7 +160,9 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
             raise HTTPException(404, "Команда не найдена")
         if team_id != old_team:
             _team_role(request, team_id, ("owner", "editor"))
-        updated = store.update_connection(connection_id, _validated_connection(body), team_id=team_id)
+        updated = store.update_connection(
+            connection_id, _validated_connection(body, data_dir=store.data_dir), team_id=team_id
+        )
         if not updated:
             raise HTTPException(404, "Подключение не найдено")
         user = _request_user(request)

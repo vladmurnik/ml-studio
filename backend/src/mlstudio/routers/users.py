@@ -121,6 +121,7 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
 
     @app.post("/api/users", tags=["users"], summary="Создать пользователя")
     def create_user(body: UserCreateBody, request: Request) -> dict[str, Any]:
+        _require_session(request)
         _require_admin(request)
         if body.role not in ("admin", "member"):
             raise HTTPException(400, "Роль должна быть admin или member")
@@ -154,6 +155,7 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
 
     @app.patch("/api/users/{user_id}", tags=["users"], summary="Изменить пользователя")
     def update_user(user_id: str, body: UserUpdateBody, request: Request) -> dict[str, Any]:
+        _require_session(request)
         admin = _require_admin(request)
         target = store.get_user(user_id)
         if not target:

@@ -26,8 +26,17 @@ RUN uv sync --frozen --no-dev
 
 COPY --from=frontend-build /app/frontend/dist ./frontend/dist
 
-RUN mkdir -p /app/data
+RUN /usr/local/bin/python -m pip uninstall -y pip setuptools wheel \
+    && groupadd --gid 1000 mlstudio \
+    && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin mlstudio \
+    && mkdir -p /app/data \
+    && chown -R mlstudio:mlstudio /app/data
+
+USER 1000:1000
 
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
 
 CMD ["uvicorn", "mlstudio.main:app", "--host", "0.0.0.0", "--port", "8000"]

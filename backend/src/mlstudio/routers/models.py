@@ -81,6 +81,7 @@ from ..services import (
     _jsonable,
     _load_prediction_model,
     _prepare_features,
+    _read_request_body_limited,
     _run_prediction,
     _test_connection_profile,
     _validated_connection,
@@ -409,7 +410,7 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         record = _model_for_user(request, model_id)
         content_type = request.headers.get("content-type", "").lower()
         filename = ""
-        raw = await request.body()
+        raw = await _read_request_body_limited(request, 5_000_000 + 64 * 1024)
         if "multipart/form-data" in content_type:
             raw, filename = _extract_multipart_file(content_type, raw)
         if raw is None:
@@ -480,6 +481,7 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
 
     @app.post("/api/service-tokens", tags=["models"], summary="Создать сервисный токен предсказаний")
     def create_service_token(body: ServiceTokenCreateBody, request: Request) -> dict[str, Any]:
+        _require_session(request)
         actor = _request_user(request)
         team_id = (body.team_id or "").strip()
         if not team_id:
@@ -530,6 +532,7 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
 
     @app.delete("/api/service-tokens/{token_id}", tags=["models"], summary="Отозвать сервисный токен")
     def revoke_service_token(token_id: str, request: Request) -> dict[str, Any]:
+        _require_session(request)
         actor = _request_user(request)
         token = store.get_service_token(token_id)
         if not token:

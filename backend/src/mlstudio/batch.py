@@ -124,7 +124,7 @@ def _write_target_table(store: Store, job: dict[str, Any], out: pd.DataFrame) ->
     if (connection.get("team_id") or "default") != (job.get("team_id") or "default"):
         raise BatchJobError("Целевое подключение принадлежит другой команде")
     try:
-        engine = db_engine_from_profile(connection)
+        engine = db_engine_from_profile(connection, data_dir=getattr(store, "data_dir", None))
     except BlockError as exc:
         raise BatchJobError(str(exc)) from exc
     try:

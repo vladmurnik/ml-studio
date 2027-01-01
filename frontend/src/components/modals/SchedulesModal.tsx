@@ -99,7 +99,7 @@ export default function SchedulesModal({
 
   const role = useMemo(() => {
     const fromSchedules = data?.schedules.find((s) => s.my_role)?.my_role;
-    return fromSchedules || projectRole || "owner";
+    return fromSchedules || projectRole || "viewer";
   }, [data, projectRole]);
   const readOnly = role === "viewer";
 

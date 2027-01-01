@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorMessage, formatTime, HostInfo, HostRun, ProjectSummary, RemoteRunResult, TeamInfo } from "../../api";
 import { useAuth } from "../../AuthGate";
 import { useI18n } from "../../i18n";
@@ -38,6 +38,8 @@ export default function HostsModal({
   const [selectedId, setSelectedId] = useState("");
   const [projectId, setProjectId] = useState(defaultProjectId || "");
   const [files, setFiles] = useState<string[]>([]);
+  const [filesHostId, setFilesHostId] = useState("");
+  const filesReqRef = useRef(0);
   const [form, setForm] = useState({ ...EMPTY_FORM });
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -53,17 +55,32 @@ export default function HostsModal({
   }, []);
 
   const loadFiles = useCallback(async (hostId: string) => {
+    const req = ++filesReqRef.current;
     if (!hostId) {
       setFiles([]);
+      setFilesHostId("");
       return;
     }
     try {
-      setFiles(await api<string[]>(`/api/hosts/${hostId}/files`));
+      const list = await api<string[]>(`/api/hosts/${hostId}/files`);
+      if (req !== filesReqRef.current) return;
+      setFiles(list);
+      setFilesHostId(hostId);
     } catch (e) {
+      if (req !== filesReqRef.current) return;
       setFiles([]);
+      setFilesHostId(hostId);
       setError(errorMessage(e));
     }
   }, []);
+
+  useEffect(() => {
+    filesReqRef.current += 1;
+    setFiles([]);
+    setFilesHostId(selectedId);
+    if (!selectedId) return;
+    loadFiles(selectedId);
+  }, [selectedId, loadFiles]);
 
   useEffect(() => {
     (async () => {
@@ -81,7 +98,10 @@ export default function HostsModal({
         const list = await api<ProjectSummary[]>("/api/projects");
         const editable = list.filter((p) => p.my_role === "owner" || p.my_role === "editor");
         setProjects(editable);
-        setProjectId((cur) => (cur && editable.some((p) => p.id === cur) ? cur : defaultProjectId || editable[0]?.id || ""));
+        const fallback = defaultProjectId && editable.some((p) => p.id === defaultProjectId)
+          ? defaultProjectId
+          : editable[0]?.id || "";
+        setProjectId((cur) => (cur && editable.some((p) => p.id === cur) ? cur : fallback));
       } catch {
         setProjects([]);
       }
@@ -89,6 +109,7 @@ export default function HostsModal({
   }, [loadHosts, defaultProjectId]);
 
   const selected = hosts.find((h) => h.id === selectedId) || null;
+  const visibleFiles = filesHostId === selectedId ? files : [];
   const canContribute = isAdmin || selected?.my_role !== "viewer";
 
   useEffect(() => {
@@ -248,7 +269,7 @@ export default function HostsModal({
     });
 
   const download = (name: string) => {
-    if (!selectedId) return;
+    if (!selectedId || filesHostId !== selectedId) return;
     const link = document.createElement("a");
     link.href = `/api/hosts/${selectedId}/files/${encodeURIComponent(name)}`;
     link.download = name;
@@ -500,13 +521,13 @@ export default function HostsModal({
                     <span className="muted small">{t("hosts.upTo16")}</span>
                   </div>
                   <div className="member-list">
-                    {files.map((name) => (
+                    {visibleFiles.map((name) => (
                       <div className="member-row" key={name}>
                         <span>{name}</span>
                         <button className="ghost small" onClick={() => download(name)}>{t("common.download")}</button>
                       </div>
                     ))}
-                    {!files.length && <div className="muted small">{t("hosts.filesEmpty")}</div>}
+                    {!visibleFiles.length && <div className="muted small">{t("hosts.filesEmpty")}</div>}
                   </div>
                 </div>
                 <p className="muted small">

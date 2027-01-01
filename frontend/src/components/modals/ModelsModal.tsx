@@ -370,7 +370,7 @@ console.log(await res.json());`
     a.href = url;
     a.download = (batchName.replace(/\.[^.]+$/, "") || "predictions") + "_predictions.csv";
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   async function copyText(text: string, label: string) {

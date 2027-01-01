@@ -20,10 +20,12 @@ import joblib
 import numpy as np
 import pandas as pd
 from fastapi import HTTPException
+from fastapi import Request
 
 from .blocks import (
     BlockError,
     connection_options_json,
+    ensure_local_db_path_allowed,
     normalize_db_kind,
     validate_connection_port,
     validate_password_env,
@@ -31,7 +33,9 @@ from .blocks import (
 from .schemas import ConnectionCreate
 
 
-def _validated_connection(body: ConnectionCreate) -> dict[str, Any]:
+def _validated_connection(
+    body: ConnectionCreate, data_dir: str | Path | None = None
+) -> dict[str, Any]:
     try:
         kind = normalize_db_kind(body.kind)
         options = connection_options_json(body.options) if body.options else None
@@ -43,6 +47,10 @@ def _validated_connection(body: ConnectionCreate) -> dict[str, Any]:
         raise HTTPException(400, "Укажите название подключения")
     if not (body.database or "").strip():
         raise HTTPException(400, "Укажите базу или путь к файлу БД")
+    try:
+        ensure_local_db_path_allowed(kind, body.database, data_dir)
+    except BlockError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if kind not in ("sqlite", "duckdb"):
         if not body.host or not body.username:
             raise HTTPException(400, "Для сервера БД укажите host и username")
@@ -55,13 +63,19 @@ def _validated_connection(body: ConnectionCreate) -> dict[str, Any]:
     return data
 
 
-def _test_connection_profile(conn: dict[str, Any]) -> dict[str, Any]:
+def _test_connection_profile(
+    conn: dict[str, Any], data_dir: str | Path | None = None
+) -> dict[str, Any]:
     kind = normalize_db_kind(conn.get("kind") or "sqlite")
     database = str(conn.get("database") or "").strip()
     if not database:
         return {"ok": False, "message": "Не указана база или путь к файлу БД"}
     if kind not in ("sqlite", "duckdb"):
         return {"ok": False, "message": "Локальная проверка доступна только для SQLite и DuckDB"}
+    try:
+        ensure_local_db_path_allowed(kind, database, data_dir)
+    except BlockError as exc:
+        return {"ok": False, "message": str(exc)}
     path = Path(database)
     if not path.is_file():
         return {"ok": False, "message": f"Файл {kind} не найден: {database}"}
@@ -83,6 +97,25 @@ def _test_connection_profile(conn: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "message": "DuckDB доступна для чтения"}
     except Exception as exc:
         return {"ok": False, "message": f"Не удалось открыть {kind}: {exc}"}
+
+
+async def _read_request_body_limited(request: Request, limit: int) -> bytes:
+    """Read request body stopping early when it exceeds ``limit`` bytes."""
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            if int(declared) > limit:
+                raise HTTPException(413, "Слишком большое тело запроса")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, "Слишком большое тело запроса")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _jsonable(value: Any) -> Any:

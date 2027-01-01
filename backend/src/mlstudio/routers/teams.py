@@ -344,25 +344,38 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         wait = login_limiter.retry_after(key)
         if wait:
             raise HTTPException(429, f"Слишком много попыток, повторите через {wait} с")
+        def reject(status_code: int, detail: str) -> None:
+            login_limiter.fail(key)
+            raise HTTPException(status_code, detail)
         try:
             username = validate_username(body.username)
             validate_password(body.password, username)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        result = store.register_with_invite(hash_token(token), username, hash_password(body.password))
+            reject(400, str(exc))
+        token_hash = hash_token(token)
+        preview = store.get_team_invite_by_token_hash(token_hash)
+        if not preview:
+            reject(404, "Приглашение не найдено")
+        if preview.get("revoked_at"):
+            reject(410, "Приглашение отозвано")
+        if preview.get("used_at"):
+            reject(410, "Приглашение уже использовано")
+        if store.get_user_by_username(username):
+            reject(409, "Пользователь с таким логином уже существует")
+        result = store.register_with_invite(token_hash, username, hash_password(body.password))
         if not result.get("ok"):
             error = result.get("error")
             if error == "not_found":
-                raise HTTPException(404, "Приглашение не найдено")
+                reject(404, "Приглашение не найдено")
             if error == "used":
-                raise HTTPException(410, "Приглашение уже использовано")
+                reject(410, "Приглашение уже использовано")
             if error == "revoked":
-                raise HTTPException(410, "Приглашение отозвано")
+                reject(410, "Приглашение отозвано")
             if error == "expired":
-                raise HTTPException(410, "Срок действия приглашения истёк")
+                reject(410, "Срок действия приглашения истёк")
             if error == "username_taken":
-                raise HTTPException(409, "Пользователь с таким логином уже существует")
-            raise HTTPException(400, "Не удалось зарегистрироваться по приглашению")
+                reject(409, "Пользователь с таким логином уже существует")
+            reject(400, "Не удалось зарегистрироваться по приглашению")
         login_limiter.reset(key)
         invite = result["invite"]
         user = result["user"]

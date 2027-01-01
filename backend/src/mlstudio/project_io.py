@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -11,6 +12,7 @@ from .blocks import (
     db_kinds_for_api,
     edge_rows_error,
     edge_rows_spec,
+    ensure_local_db_path_allowed,
     normalize_db_kind,
     safe_connection_options_json,
     safe_password_env,
@@ -107,8 +109,10 @@ def _referenced_dataset_ids(graph: dict[str, Any]) -> list[str]:
 
 def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, Any]:
     graph = _project_graph(project)
+    team_id = project.get("team_id") or "default"
     connections: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    warnings: list[str] = []
     for node in graph["nodes"]:
         if not isinstance(node, dict) or node.get("type") != "sql_source":
             continue
@@ -121,6 +125,10 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
         connection = store.get_connection(connection_id)
         if not connection:
             continue
+        if (connection.get("team_id") or "default") != team_id:
+            seen_ids.add(connection_id)
+            warnings.append(f"Подключение {connection_id} принадлежит другой команде и не включено в экспорт")
+            continue
         seen_ids.add(connection_id)
         item = {field: connection.get(field) for field in CONNECTION_EXPORT_FIELDS}
         item["password_env"] = safe_password_env(connection.get("password_env"))
@@ -129,12 +137,14 @@ def export_project_document(store: Store, project: dict[str, Any]) -> dict[str, 
             item["options"] = safe_options
         connections.append(item)
     datasets: list[dict[str, Any]] = []
-    warnings: list[str] = []
     referenced = _referenced_dataset_ids(graph)
     for dataset_id in referenced:
         record = store.get_dataset(dataset_id)
         if not record:
             warnings.append(f"Датасет {dataset_id} не найден в хранилище и не включён в экспорт")
+            continue
+        if (record.get("team_id") or "default") != team_id:
+            warnings.append(f"Датасет {dataset_id} принадлежит другой команде и не включён в экспорт")
             continue
         datasets.append(
             {
@@ -271,7 +281,9 @@ def _graph_for_store(graph: Graph) -> dict[str, Any]:
     return graph_to_payload(graph)
 
 
-def _connection_data(connection: ImportConnection) -> tuple[str, dict[str, Any]]:
+def _connection_data(
+    connection: ImportConnection, data_dir: str | Path | None = None
+) -> tuple[str, dict[str, Any]]:
     conn_id = connection.id.strip()
     if not conn_id:
         raise ProjectImportError("Подключение: пустой id")
@@ -280,6 +292,7 @@ def _connection_data(connection: ImportConnection) -> tuple[str, dict[str, Any]]
         options = connection_options_json(connection.options) if connection.options else None
         port = validate_connection_port(connection.port)
         password_env = validate_password_env(connection.password_env)
+        ensure_local_db_path_allowed(kind, connection.database, data_dir)
     except BlockError as exc:
         raise ProjectImportError(f"Подключение {conn_id}: {exc}") from exc
     if not (connection.name or "").strip():
@@ -323,7 +336,7 @@ def import_project_document(
     connection_specs: list[tuple[str, dict[str, Any]]] = []
     seen_ids: set[str] = set()
     for connection in document.connections:
-        conn_id, data = _connection_data(connection)
+        conn_id, data = _connection_data(connection, store.data_dir)
         if conn_id in seen_ids:
             continue
         seen_ids.add(conn_id)
@@ -335,7 +348,7 @@ def import_project_document(
         if existing is not None:
             if (existing.get("team_id") or "default") != team_id:
                 raise ProjectImportError(
-                    "Подключение с таким же id уже существует в другой команде: импорт отменён"
+                    "Подключение с таким же id уже существует: импорт отменён"
                 )
             continue
         store.add_connection(data, connection_id=conn_id, team_id=team_id)

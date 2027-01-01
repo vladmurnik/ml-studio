@@ -4,6 +4,12 @@ All notable changes to ML Studio are documented in this file.
 
 ## Unreleased
 
+### Security
+- Security audit and fixes (see `docs/SECURITY_AUDIT.md`): API tokens can no longer manage users or service tokens; local SQLite/DuckDB connections cannot read `data/app.db*`; DuckDB runs with external file access disabled; global request body limit (`MLSTUDIO_MAX_REQUEST_BYTES`, 413 `PAYLOAD_TOO_LARGE`) and streaming upload limits; host runs require host/project in the same team, delete uploaded remote scripts and hide `identity_file` from viewers; rightmost `X-Forwarded-For` parsing; invite registration records rate-limit failures and checks invites before hashing; project export excludes foreign-team resources and import collisions are generic; `MLSTUDIO_CORS_ORIGINS=*` is rejected.
+- Frontend security fixes: serialized editor saves read the latest project version (no false 409), bounded run polling, host file list scoped to the selected host, user-scoped drafts flushed on unload, URL-encoded node IDs, CSV formula injection protection, viewer-only UI restrictions and fail-closed role defaults.
+- Container/CI hardening: runtime runs as UID/GID 1000 with `/app/data` ownership and `HEALTHCHECK`, pip/setuptools/wheel removed from the runtime image; CI read-only permissions and SHA-pinned actions.
+- Regression tests in `backend/tests/test_security_regressions.py`.
+
 ### Changed
 - Frontend split from a single `App.tsx`/`styles.css` into pages, editor components, modals, hooks, shared graph helpers and stylesheet sections without visual or behavior changes.
 - Backend split into `deps.py`, `schemas.py`, `services.py`, and per-domain routers under `mlstudio/routers/` (`auth`, `users`, `teams`, `projects`, `connections`, `models`, `runs`, `hosts`, `system`); `main.py` now only assembles the app.

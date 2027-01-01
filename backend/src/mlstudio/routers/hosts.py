@@ -175,6 +175,8 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
                     continue
             item = dict(host)
             item["my_role"] = role
+            if role == "viewer":
+                item.pop("identity_file", None)
             result.append(item)
         return result
 
@@ -294,6 +296,8 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
         host = _host_for_user(request, host_id, ("owner", "editor"))
         project = project_or_404(body.project_id)
         _require_project_role(request, project)
+        if (host.get("team_id") or "default") != (project.get("team_id") or "default"):
+            raise HTTPException(403, "Машина и проект должны принадлежать одной команде")
         if not 30 <= body.timeout_seconds <= 900:
             raise HTTPException(400, "Таймаут должен быть от 30 до 900 секунд")
         graph = Graph.model_validate(project["graph"])
@@ -371,6 +375,10 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
             with _ACTIVE_HOST_RUNS_LOCK:
                 _ACTIVE_HOST_RUNS.pop(run_id, None)
             local.unlink(missing_ok=True)
+            try:
+                _transport(host).remove_file(filename)
+            except RemoteError:
+                pass
         store.trim_host_runs(host_id, host_run_history_limit())
         if status != "cancelled":
             store.add_audit(

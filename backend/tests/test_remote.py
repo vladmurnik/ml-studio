@@ -132,10 +132,12 @@ def test_hosts_api_crud_and_safe_file_exchange_and_remote_run(tmp_path: Path, mo
     assert ran.status_code == 200, ran.text
     body = ran.json()
     assert body["exit_code"] == 0 and "trained ok" in body["stdout"]
-    assert calls[-2][0] == "scp" and calls[-1][0] == "ssh"
-    remote_cmd = calls[-1][calls[-1].index("--") + 1:]
+    assert calls[-3][0] == "scp" and calls[-2][0] == "ssh" and calls[-1][0] == "ssh"
+    remote_cmd = calls[-2][calls[-2].index("--") + 1:]
     assert remote_cmd[0] == "python3" and remote_cmd[1].startswith("/srv/mlstudio/mlstudio_")
     assert body["script"] == remote_cmd[1].split("/")[-1]
+    cleanup_cmd = calls[-1][calls[-1].index("--") + 1:]
+    assert cleanup_cmd[0] == "rm" and cleanup_cmd[-1].endswith(body["script"])
     assert client.post(f"/api/hosts/{host_id}/run-script", json={"project_id": "demo", "timeout_seconds": 5}).status_code == 400
 
     assert client.put(f"/api/hosts/{host_id}", json={**host_body, "name": "GPU 2"}).json()["name"] == "GPU 2"

@@ -13,6 +13,10 @@ import { api, ApiError, BlockDef, Graph, Preview, Project, Run, Validation, erro
 import { decorateEdges, decorateNodes, edgeLabel, toApiGraph, toFlowEdge, toFlowNode } from "../lib/graph";
 import { tGlobal } from "../i18n";
 
+export function editorDraftKey(username: string | null | undefined, projectId: string): string {
+  return `mlstudio_draft_${username || "anonymous"}_${projectId}`;
+}
+
 export function useEditorGraph({
   projectId,
   blocks,
@@ -26,6 +30,7 @@ export function useEditorGraph({
   setNotice,
   runRef,
   projectVersionRef,
+  draftOwner,
 }: {
   projectId: string;
   blocks: BlockDef[];
@@ -39,8 +44,10 @@ export function useEditorGraph({
   setNotice: Dispatch<SetStateAction<string>>;
   runRef: MutableRefObject<Run | null>;
   projectVersionRef: MutableRefObject<number>;
+  draftOwner?: string | null;
 }) {
   const defs = useMemo(() => Object.fromEntries(blocks.map((b) => [b.type, b])), [blocks]);
+  const draftKey = editorDraftKey(draftOwner, projectId);
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<any>([]);
   const [validation, setValidation] = useState<Validation | null>(null);
@@ -63,6 +70,8 @@ export function useEditorGraph({
   const saveChainRef = useRef<Promise<any>>(Promise.resolve());
   const graphRevRef = useRef(0);
   const validationRef = useRef<Validation | null>(null);
+  const draftStateRef = useRef({ key: draftKey, dirty: false, nodes: [] as any[], edges: [] as any[] });
+  draftStateRef.current = { key: draftKey, dirty, nodes, edges };
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
   const refreshValidation = useCallback(async () => {
@@ -93,8 +102,9 @@ export function useEditorGraph({
       const seq = ++saveSeqRef.current;
       const rev = graphRevRef.current;
       const graph = toApiGraph(nodesArg, edgesArg);
-      const version = projectVersionRef.current;
       const task = saveChainRef.current.then(async () => {
+        if (conflictRef.current) return null;
+        const version = projectVersionRef.current;
         try {
           const res = await api<{ project: Project; validation: Validation }>(
             `/api/projects/${projectId}/graph?version=${version}`,
@@ -121,7 +131,8 @@ export function useEditorGraph({
           setEdges(decorateEdges(edgesArg, res.validation));
           setDirty(false);
           try {
-            localStorage.removeItem(`mlstudio_draft_${projectId}`);
+            localStorage.removeItem(draftKey);
+            draftStateRef.current.dirty = false;
           } catch {
             // storage may be unavailable
           }
@@ -143,7 +154,7 @@ export function useEditorGraph({
       saveChainRef.current = task.then(() => undefined, () => undefined);
       return task;
     },
-    [projectId, setEdges, setNodes, readOnly]
+    [projectId, setEdges, setNodes, readOnly, draftKey]
   );
 
   const syncHistory = useCallback(() => {
@@ -269,7 +280,7 @@ export function useEditorGraph({
       try {
         const graph = toApiGraph(nodes, edges);
         localStorage.setItem(
-          `mlstudio_draft_${projectId}`,
+          draftKey,
           JSON.stringify({ savedAt: Date.now(), graph })
         );
       } catch {
@@ -277,15 +288,36 @@ export function useEditorGraph({
       }
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [nodes, edges, dirty, projectId]);
+  }, [nodes, edges, dirty, projectId, draftKey]);
+
+  useEffect(() => {
+    const flush = () => {
+      const latest = draftStateRef.current;
+      if (!latest.dirty) return;
+      try {
+        localStorage.setItem(
+          latest.key,
+          JSON.stringify({ savedAt: Date.now(), graph: toApiGraph(latest.nodes, latest.edges) })
+        );
+      } catch {
+        // storage may be unavailable or full
+      }
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
 
   const discardDraft = useCallback(() => {
     try {
-      localStorage.removeItem(`mlstudio_draft_${projectId}`);
+      localStorage.removeItem(draftKey);
     } catch {
       // ignore
     }
-  }, [projectId]);
+    draftStateRef.current.dirty = false;
+  }, [draftKey]);
 
   const restoreDraft = useCallback(
     (graph: Graph) => {

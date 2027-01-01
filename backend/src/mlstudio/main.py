@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -35,6 +36,89 @@ from .routers import (
     users as user_routes,
 )
 from .storage import Store
+
+
+DEFAULT_MAX_REQUEST_BYTES = 256 * 1024 * 1024
+
+
+class _RequestTooLarge(Exception):
+    pass
+
+
+def max_request_bytes() -> int:
+    raw = os.environ.get("MLSTUDIO_MAX_REQUEST_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return DEFAULT_MAX_REQUEST_BYTES
+
+
+class BodySizeLimitMiddleware:
+    """Reject requests whose body exceeds MLSTUDIO_MAX_REQUEST_BYTES (default 256 MiB)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = max_request_bytes()
+        for name, value in scope.get("headers") or []:
+            if name.lower() == b"content-length":
+                try:
+                    if int(value) > limit:
+                        await self._reject(send)
+                        return
+                except ValueError:
+                    pass
+                break
+        received = 0
+        started = False
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body") or b"")
+                if received > limit:
+                    raise _RequestTooLarge()
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send_wrapper)
+        except _RequestTooLarge:
+            if started:
+                raise
+            await self._reject(send)
+
+    @staticmethod
+    async def _reject(send: Any) -> None:
+        body = json.dumps(
+            {"detail": "Слишком большое тело запроса", "code": "PAYLOAD_TOO_LARGE"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
 
 def create_app(store: Store | None = None) -> FastAPI:
@@ -105,6 +189,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         ).split(",")
         if item.strip()
     ]
+    if "*" in cors_origins:
+        raise ValueError("MLSTUDIO_CORS_ORIGINS не может содержать '*' при включённых cookies")
+    app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
