@@ -60,6 +60,8 @@ function csvEscape(value: unknown): string {
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+const MAX_COMPARE_RUNS = 5;
+
 const PARAM_KEYS = [
   "model_type",
   "task",
@@ -99,6 +101,7 @@ export default function ExperimentsModal({
   const [error, setError] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [chartMetric, setChartMetric] = useState("");
+  const [excludedMetrics, setExcludedMetrics] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -108,7 +111,9 @@ export default function ExperimentsModal({
       const list = res.experiments || res.runs || [];
       setRuns(list);
       setSelectedIds((current) => {
-        const valid = current.filter((id) => list.some((run) => run.id === id));
+        const valid = current
+          .filter((id) => list.some((run) => run.id === id))
+          .slice(0, MAX_COMPARE_RUNS);
         if (valid.length) return valid;
         const successful = list.filter((run) => run.status === "success").slice(0, 4);
         return (successful.length ? successful : list.slice(0, 3)).map((run) => run.id);
@@ -137,10 +142,23 @@ export default function ExperimentsModal({
     return Array.from(keys).sort();
   }, [runs, selectedRuns]);
 
+  const activeMetrics = useMemo(() => {
+    const visible = allMetrics.filter((key) => !excludedMetrics.includes(key));
+    return visible.length ? visible : allMetrics;
+  }, [allMetrics, excludedMetrics]);
+
   useEffect(() => {
-    if (chartMetric && allMetrics.includes(chartMetric)) return;
-    setChartMetric(allMetrics[0] || "");
-  }, [allMetrics, chartMetric]);
+    setExcludedMetrics((current) => {
+      const next = current.filter((key) => allMetrics.includes(key));
+      if (allMetrics.length && allMetrics.every((key) => next.includes(key))) return [];
+      return next.length === current.length ? current : next;
+    });
+  }, [allMetrics]);
+
+  useEffect(() => {
+    if (chartMetric && activeMetrics.includes(chartMetric)) return;
+    setChartMetric(activeMetrics[0] || "");
+  }, [activeMetrics, chartMetric]);
 
   const paramKeys = useMemo(() => {
     const keys = new Set<string>(PARAM_KEYS);
@@ -158,10 +176,23 @@ export default function ExperimentsModal({
     );
   }, [selectedRuns]);
 
+  const limitReached = selectedIds.length >= MAX_COMPARE_RUNS;
+
   const toggleRun = (id: string) => {
-    setSelectedIds((current) =>
-      current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
-    );
+    setSelectedIds((current) => {
+      if (current.includes(id)) return current.filter((item) => item !== id);
+      if (current.length >= MAX_COMPARE_RUNS) return current;
+      return [...current, id];
+    });
+  };
+
+  const toggleMetric = (key: string) => {
+    setExcludedMetrics((current) => {
+      if (current.includes(key)) return current.filter((item) => item !== key);
+      const next = [...current, key];
+      if (allMetrics.every((item) => next.includes(item))) return current;
+      return next;
+    });
   };
 
   const chartValues = useMemo(() => {
@@ -249,6 +280,11 @@ export default function ExperimentsModal({
             {t("experiments.exportCsv")}
           </button>
           <span className="muted small">{t("experiments.selectedHint", { count: selectedRuns.length })}</span>
+          {limitReached && (
+            <span className="muted small exp-limit-hint">
+              {t("experiments.limitHint", { max: MAX_COMPARE_RUNS })}
+            </span>
+          )}
         </div>
 
         {error && <div className="box error">{error}</div>}
@@ -265,7 +301,8 @@ export default function ExperimentsModal({
                 <div className="exp-select-actions">
                   <button
                     className="ghost small"
-                    onClick={() => setSelectedIds(runs.map((run) => run.id))}
+                    onClick={() => setSelectedIds(runs.slice(0, MAX_COMPARE_RUNS).map((run) => run.id))}
+                    title={runs.length > MAX_COMPARE_RUNS ? t("experiments.limitHint", { max: MAX_COMPARE_RUNS }) : undefined}
                   >
                     {t("experiments.selectAll")}
                   </button>
@@ -302,6 +339,8 @@ export default function ExperimentsModal({
                             <input
                               type="checkbox"
                               checked={selected}
+                              disabled={!selected && limitReached}
+                              title={!selected && limitReached ? t("experiments.limitHint", { max: MAX_COMPARE_RUNS }) : undefined}
                               onChange={() => toggleRun(run.id)}
                               aria-label={t("experiments.selectRun", { id: run.id })}
                             />
@@ -363,6 +402,33 @@ export default function ExperimentsModal({
                     <div className="muted small">{t("experiments.noMetrics")}</div>
                   )}
                   {allMetrics.length > 0 && (
+                    <div className="exp-metric-filter">
+                      <div className="exp-metric-filter-head">
+                        <span className="muted small">{t("experiments.metricFilterTitle")}</span>
+                        <span className="muted small">{t("experiments.metricFilterHint")}</span>
+                      </div>
+                      <div className="exp-metric-options">
+                        {allMetrics.map((key) => {
+                          const checked = activeMetrics.includes(key);
+                          return (
+                            <label
+                              key={key}
+                              className={`exp-metric-option${checked ? " active" : ""}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={checked && activeMetrics.length === 1}
+                                onChange={() => toggleMetric(key)}
+                              />
+                              <span>{key}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {allMetrics.length > 0 && (
                     <div className="table-scroll exp-table-scroll">
                       <table className="preview-table exp-table exp-compare-table">
                         <thead>
@@ -377,7 +443,7 @@ export default function ExperimentsModal({
                           </tr>
                         </thead>
                         <tbody>
-                          {allMetrics.map((key) => {
+                          {activeMetrics.map((key) => {
                             const values = selectedRuns.map((run) => metricFor(run, key));
                             const present = values.filter((v): v is number => typeof v === "number");
                             const best = present.length
@@ -430,7 +496,7 @@ export default function ExperimentsModal({
                         onChange={(e) => setChartMetric(e.target.value)}
                         aria-label={t("experiments.chartMetricAria")}
                       >
-                        {allMetrics.map((key) => (
+                        {activeMetrics.map((key) => (
                           <option key={key} value={key}>
                             {key}
                           </option>

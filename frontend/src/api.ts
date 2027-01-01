@@ -175,6 +175,36 @@ export type SavedModel = {
   my_role?: string;
   created_at: string;
 };
+export type ModelEvaluationCurve = {
+  label: string;
+  auc: number | null;
+  points: [number, number][];
+};
+export type ModelEvaluationPerClass = {
+  label: string;
+  precision: number;
+  recall: number;
+  f1: number;
+  support: number;
+};
+export type ModelEvaluationRegressionPoint = {
+  actual: number;
+  predicted: number;
+  residual: number;
+};
+export type ModelEvaluation = {
+  version: number;
+  task: "classification" | "regression";
+  n_samples: number;
+  metrics: Record<string, number | null>;
+  classes: string[];
+  confusion_matrix: { labels: string[]; matrix: number[][] } | null;
+  per_class: ModelEvaluationPerClass[];
+  roc_curves: ModelEvaluationCurve[];
+  pr_curves: ModelEvaluationCurve[];
+  regression: { points: ModelEvaluationRegressionPoint[] } | null;
+  feature_importance: { feature: string; importance: number }[];
+};
 export type MaintenanceResult = {
   dry_run: boolean;
   runs_deleted: number;
@@ -745,6 +775,10 @@ export type ProjectComment = {
   text: string;
   created_at: string;
 };
+
+export async function getModelEvaluation(modelId: string): Promise<ModelEvaluation> {
+  return api<ModelEvaluation>(`/api/models/${encodeURIComponent(modelId)}/evaluation`);
+}
 
 export async function listDatasets(teamId?: string): Promise<DatasetInfo[]> {
   const query = teamId ? `?team_id=${encodeURIComponent(teamId)}` : "";

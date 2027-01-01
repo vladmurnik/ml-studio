@@ -12,8 +12,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import joblib
+import numpy as np
+import pandas as pd
+
 from .blocks import BLOCKS
 from .compiler import compile_graph
+from .evaluation import build_report
 from .graph import Graph, validate_graph
 from .planner import build_plan
 from .storage import Store, now_iso, safe_path_component
@@ -248,6 +253,130 @@ def _register_model(store: Store, project_id: str, node_id: str, run_id: str, mo
     )
 
 
+def _find_evaluation_model(
+    store: Store, project_id: str, run_id: str, source_node_id: str
+) -> dict[str, Any] | None:
+    models = store.list_models(project_id)
+    for record in models:
+        if record.get("run_id") == run_id and record.get("node_id") == source_node_id:
+            return record
+    for record in models:
+        if record.get("node_id") == source_node_id:
+            return record
+    return None
+
+
+def _build_evaluation_report(
+    store: Store,
+    project_id: str,
+    run_id: str,
+    node: Any,
+    outputs: dict[str, str],
+    graph: Graph,
+) -> None:
+    out_path = outputs.get("out")
+    if not out_path or not os.path.exists(out_path):
+        return
+    source_node_id = None
+    for edge in graph.edges:
+        if edge.target == node.id and (
+            edge.targetHandle == "model" or edge.sourceHandle == "model"
+        ):
+            source_node_id = edge.source
+            break
+    if not source_node_id:
+        return
+    record = _find_evaluation_model(store, project_id, run_id, source_node_id)
+    if record is None:
+        source_node = next((item for item in graph.nodes if item.id == source_node_id), None)
+        if source_node is not None and source_node.type == "model_input":
+            model_id = str((source_node.params or {}).get("model_id") or "").strip()
+            if model_id:
+                record = store.get_model(model_id)
+    if record is None:
+        return
+    meta = dict(record.get("meta") or {})
+    task = str(meta.get("task") or record.get("task") or "").strip().lower()
+    target = meta.get("target") or record.get("target")
+    features = list(meta.get("features") or record.get("features") or [])
+    prediction_column = (
+        str((node.params or {}).get("prediction_column") or "prediction").strip()
+        or "prediction"
+    )
+    if task not in ("classification", "regression") or not target or not features:
+        return
+    artifact_path = Path(str(record.get("path") or ""))
+    if not artifact_path.is_file():
+        return
+    try:
+        df = pd.read_parquet(out_path)
+    except Exception:
+        return
+    if target not in df.columns or prediction_column not in df.columns:
+        return
+    df = df.dropna(subset=[target, prediction_column])
+    if df.empty:
+        return
+    artifact = joblib.load(artifact_path)
+    y_true = df[target].to_numpy()
+    y_pred = df[prediction_column].to_numpy()
+    classes_raw = getattr(artifact, "classes_", None)
+    classes = None
+    if classes_raw is not None:
+        classes = [
+            value.item() if hasattr(value, "item") else value
+            for value in list(classes_raw)
+        ]
+    proba = None
+    X = df[features] if all(feature in df.columns for feature in features) else None
+    if task == "classification":
+        predict_proba = getattr(artifact, "predict_proba", None)
+        if callable(predict_proba) and X is not None:
+            try:
+                full_proba = np.asarray(predict_proba(X), dtype=float)
+                expected = len(classes) if classes else None
+                if full_proba.ndim == 2 and (
+                    expected is None or full_proba.shape[1] == expected
+                ):
+                    proba = full_proba
+            except Exception:
+                proba = None
+        proba_column = prediction_column + "_proba"
+        if proba is None and proba_column in df.columns:
+            if classes is None or len(classes) == 2:
+                proba = df[proba_column].to_numpy()
+    report = build_report(
+        task,
+        y_true,
+        y_pred,
+        proba=proba,
+        classes=classes,
+        feature_importance=meta.get("feature_importance"),
+        estimator=artifact,
+        X=X,
+    )
+    store.update_model_meta(record["id"], {"evaluation": report})
+
+
+def _persist_evaluation_report(
+    store: Store,
+    project_id: str,
+    run_id: str,
+    node: Any,
+    outputs: dict[str, str],
+    graph: Graph,
+) -> None:
+    if node.type != "evaluate":
+        return
+    try:
+        _build_evaluation_report(store, project_id, run_id, node, outputs, graph)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"Evaluation report skipped for node {node.id}: {_short_error(exc)}",
+            file=sys.stderr,
+        )
+
+
 def execute_run(run_id: str, store: Store | None = None) -> int:
     store = store or Store()
     run = store.get_run(run_id)
@@ -379,6 +508,10 @@ def execute_run(run_id: str, store: Store | None = None) -> int:
                 )
                 if metrics:
                     store.add_run_metrics(run_id, project_id, nid, metrics)
+                if node.type == "evaluate":
+                    _persist_evaluation_report(
+                        store, project_id, run_id, node, outputs, graph
+                    )
             except Exception as exc:  # noqa: BLE001
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 err = _short_error(exc)

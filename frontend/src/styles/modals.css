@@ -2146,3 +2146,225 @@
     padding-top: 0;
   }
 }
+
+/* Model evaluation report */
+.model-detail-tabs {
+  margin-bottom: 2px;
+}
+.eval-report-wrap {
+  min-width: 0;
+}
+.eval-empty {
+  padding: 10px 0;
+}
+.eval-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.eval-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.eval-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.eval-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.eval-metric-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 92px;
+  padding: 6px 10px;
+  border: 1px solid var(--g40);
+  border-radius: 8px;
+  background: var(--g43);
+}
+.eval-metric-label {
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.eval-metric-value {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.eval-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.eval-chart-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--g40);
+  border-radius: 10px;
+  background: var(--g55);
+}
+.eval-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.eval-chart-empty {
+  padding: 14px 0;
+  text-align: center;
+}
+.eval-chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+}
+.eval-grid-line {
+  stroke: var(--k40);
+  stroke-width: 0.7;
+}
+.eval-diagonal {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+  opacity: 0.7;
+}
+.eval-axis-text,
+.eval-axis-label {
+  fill: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 9px;
+}
+.eval-axis-label {
+  font-size: 10px;
+}
+.eval-scatter-dot {
+  fill: var(--accent-2);
+  opacity: 0.75;
+}
+.eval-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  font-size: 11px;
+}
+.eval-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.eval-legend-swatch {
+  width: 12px;
+  height: 3px;
+  border-radius: 999px;
+  flex: none;
+}
+.eval-legend-label {
+  color: var(--k211);
+  overflow-wrap: anywhere;
+}
+.eval-table-scroll {
+  max-height: 320px;
+  max-width: 100%;
+}
+.eval-table th,
+.eval-table td {
+  padding: 6px 9px;
+}
+.eval-table td:first-child {
+  max-width: 220px;
+}
+.eval-cm-table td,
+.eval-cm-table th {
+  text-align: center;
+}
+.eval-cm-table td:first-child,
+.eval-cm-table th:first-child {
+  text-align: left;
+}
+.eval-cm-table td.eval-cm-diag {
+  background: var(--g98);
+  color: var(--green);
+  font-weight: 650;
+}
+.eval-cm-table tbody tr:hover td.eval-cm-diag {
+  background: var(--g98);
+}
+
+/* Experiments metric filter */
+.exp-limit-hint {
+  color: var(--yellow, var(--k240));
+}
+.exp-metric-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--g40);
+  border-radius: 10px;
+  background: var(--g43);
+}
+.exp-metric-filter-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.exp-metric-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.exp-metric-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--g52);
+  border-radius: 999px;
+  background: var(--g55);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.exp-metric-option.active {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--g98);
+}
+.exp-metric-option input[type="checkbox"] {
+  width: auto;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.exp-metric-option input[type="checkbox"]:hover,
+.exp-metric-option input[type="checkbox"]:focus {
+  background: transparent;
+  box-shadow: none;
+}
+.exp-metric-option input[type="checkbox"]:disabled {
+  cursor: default;
+}

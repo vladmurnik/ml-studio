@@ -1,5 +1,21 @@
 import { useEffect, useState } from "react";
-import { api, csrfHeaders, errorFromText, errorMessage, formatTime, LineageItem, ModelLineage, readError, SavedModel, ServiceTokenInfo } from "../../api";
+import {
+  api,
+  ApiError,
+  csrfHeaders,
+  errorFromText,
+  errorMessage,
+  formatTime,
+  getModelEvaluation,
+  LineageItem,
+  metricValue,
+  ModelEvaluation,
+  ModelEvaluationCurve,
+  ModelLineage,
+  readError,
+  SavedModel,
+  ServiceTokenInfo,
+} from "../../api";
 import { Icon } from "../ui";
 import { useI18n } from "../../i18n";
 
@@ -10,8 +26,562 @@ type PredictionHistoryEntry = {
   summary: string;
 };
 
+type EvalViewState =
+  | { modelId: string; status: "loading" }
+  | { modelId: string; status: "notFound" }
+  | { modelId: string; status: "error"; error: string }
+  | { modelId: string; status: "ready"; report: ModelEvaluation };
+
 const PREDICTION_HISTORY_LIMIT = 5;
 const PREDICTION_HISTORY = new Map<string, PredictionHistoryEntry[]>();
+
+const CURVE_COLORS = [
+  "var(--k93)",
+  "var(--k124)",
+  "var(--green)",
+  "var(--yellow)",
+  "var(--red)",
+  "var(--accent)",
+  "var(--accent-2)",
+  "var(--cyan)",
+];
+
+const METRIC_LABELS: Record<string, string> = {
+  accuracy: "accuracy",
+  precision: "precision",
+  recall: "recall",
+  f1: "F1",
+  roc_auc: "ROC AUC",
+  mae: "MAE",
+  rmse: "RMSE",
+  r2: "R²",
+};
+
+function metricLabel(key: string): string {
+  return METRIC_LABELS[key] || key;
+}
+
+function formatAxisNumber(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  if (Math.abs(value) >= 1000) return value.toFixed(0);
+  if (Math.abs(value) >= 10) return Number(value.toFixed(1)).toString();
+  return Number(value.toFixed(2)).toString();
+}
+
+function formatMetricOrDash(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  const num = Number(value);
+  return Number.isFinite(num) ? metricValue(num) : "—";
+}
+
+function EvalMetricChips({ report }: { report: ModelEvaluation }) {
+  const { t } = useI18n();
+  const metrics = report.metrics || {};
+  const ordered =
+    report.task === "regression"
+      ? ["mae", "rmse", "r2"]
+      : ["accuracy", "precision", "recall", "f1", "roc_auc"];
+  const keys = Array.from(
+    new Set([...ordered.filter((key) => key in metrics), ...Object.keys(metrics)])
+  );
+  if (!keys.length) {
+    return <div className="muted small">{t("model.evalMetricsNone")}</div>;
+  }
+  return (
+    <div className="eval-metrics">
+      {keys.map((key) => (
+        <div className="eval-metric-chip" key={key}>
+          <span className="eval-metric-label">{metricLabel(key)}</span>
+          <span className="eval-metric-value">{formatMetricOrDash(metrics[key])}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function CurveChart({
+  title,
+  curves,
+  xLabel,
+  yLabel,
+  diagonal,
+  emptyText,
+}: {
+  title: string;
+  curves: ModelEvaluationCurve[];
+  xLabel: string;
+  yLabel: string;
+  diagonal?: boolean;
+  emptyText: string;
+}) {
+  const width = 340;
+  const height = 240;
+  const left = 42;
+  const top = 14;
+  const right = 14;
+  const bottom = 34;
+  const plotW = width - left - right;
+  const plotH = height - top - bottom;
+  const px = (value: number) => left + Math.max(0, Math.min(1, value)) * plotW;
+  const py = (value: number) => top + (1 - Math.max(0, Math.min(1, value))) * plotH;
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
+  const list = curves || [];
+
+  return (
+    <div className="eval-chart-card">
+      <div className="eval-chart-head">
+        <span className="section-title">{title}</span>
+      </div>
+      {!list.length ? (
+        <div className="muted small eval-chart-empty">{emptyText}</div>
+      ) : (
+        <>
+          <svg
+            className="eval-chart-svg"
+            viewBox={`0 0 ${width} ${height}`}
+            role="img"
+            aria-label={title}
+          >
+            {ticks.map((tick) => (
+              <g key={tick}>
+                <line
+                  x1={px(tick)}
+                  y1={top}
+                  x2={px(tick)}
+                  y2={top + plotH}
+                  className="eval-grid-line"
+                />
+                <line
+                  x1={left}
+                  y1={py(tick)}
+                  x2={left + plotW}
+                  y2={py(tick)}
+                  className="eval-grid-line"
+                />
+                <text
+                  x={px(tick)}
+                  y={top + plotH + 14}
+                  textAnchor="middle"
+                  className="eval-axis-text"
+                >
+                  {tick}
+                </text>
+                <text
+                  x={left - 6}
+                  y={py(tick) + 3}
+                  textAnchor="end"
+                  className="eval-axis-text"
+                >
+                  {tick}
+                </text>
+              </g>
+            ))}
+            {diagonal && (
+              <line
+                x1={px(0)}
+                y1={py(0)}
+                x2={px(1)}
+                y2={py(1)}
+                className="eval-diagonal"
+              />
+            )}
+            {list.map((curve, idx) => {
+              const points = (curve.points || []).filter(
+                (point) =>
+                  Array.isArray(point) &&
+                  point.length >= 2 &&
+                  Number.isFinite(point[0]) &&
+                  Number.isFinite(point[1])
+              );
+              if (!points.length) return null;
+              return (
+                <polyline
+                  key={`${curve.label}-${idx}`}
+                  fill="none"
+                  style={{ stroke: CURVE_COLORS[idx % CURVE_COLORS.length] }}
+                  strokeWidth={1.8}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  points={points
+                    .map((point) => `${px(point[0]).toFixed(2)},${py(point[1]).toFixed(2)}`)
+                    .join(" ")}
+                />
+              );
+            })}
+            <text
+              x={left + plotW / 2}
+              y={height - 4}
+              textAnchor="middle"
+              className="eval-axis-label"
+            >
+              {xLabel}
+            </text>
+            <text
+              x={12}
+              y={top + plotH / 2}
+              textAnchor="middle"
+              transform={`rotate(-90 12 ${top + plotH / 2})`}
+              className="eval-axis-label"
+            >
+              {yLabel}
+            </text>
+          </svg>
+          <div className="eval-legend">
+            {list.map((curve, idx) => (
+              <div className="eval-legend-item" key={`${curve.label}-${idx}`}>
+                <span
+                  className="eval-legend-swatch"
+                  style={{ background: CURVE_COLORS[idx % CURVE_COLORS.length] }}
+                />
+                <span className="eval-legend-label">{curve.label}</span>
+                <span className="muted small">AUC {formatMetricOrDash(curve.auc)}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function ScatterChart({
+  title,
+  points,
+  xLabel,
+  yLabel,
+  diagonal,
+  zeroLine,
+  emptyText,
+}: {
+  title: string;
+  points: { x: number; y: number }[];
+  xLabel: string;
+  yLabel: string;
+  diagonal?: boolean;
+  zeroLine?: boolean;
+  emptyText: string;
+}) {
+  const width = 340;
+  const height = 250;
+  const left = 44;
+  const top = 14;
+  const right = 14;
+  const bottom = 34;
+  const plotW = width - left - right;
+  const plotH = height - top - bottom;
+  const valid = (points || []).filter(
+    (point) => Number.isFinite(point.x) && Number.isFinite(point.y)
+  );
+
+  if (!valid.length) {
+    return (
+      <div className="eval-chart-card">
+        <div className="eval-chart-head">
+          <span className="section-title">{title}</span>
+        </div>
+        <div className="muted small eval-chart-empty">{emptyText}</div>
+      </div>
+    );
+  }
+
+  let xMin = Math.min(...valid.map((point) => point.x));
+  let xMax = Math.max(...valid.map((point) => point.x));
+  let yMin: number;
+  let yMax: number;
+  if (diagonal) {
+    const lo = Math.min(xMin, ...valid.map((point) => point.y));
+    const hi = Math.max(xMax, ...valid.map((point) => point.y));
+    xMin = lo;
+    xMax = hi;
+    yMin = lo;
+    yMax = hi;
+  } else {
+    yMin = Math.min(0, ...valid.map((point) => point.y));
+    yMax = Math.max(0, ...valid.map((point) => point.y));
+  }
+  if (xMin === xMax) {
+    const pad = Math.abs(xMin) * 0.1 || 1;
+    xMin -= pad;
+    xMax += pad;
+  }
+  if (yMin === yMax) {
+    const pad = Math.abs(yMin) * 0.1 || 1;
+    yMin -= pad;
+    yMax += pad;
+  }
+  const px = (value: number) => left + ((value - xMin) / (xMax - xMin)) * plotW;
+  const py = (value: number) => top + (1 - (value - yMin) / (yMax - yMin)) * plotH;
+  const ticks = [0, 1, 2, 3, 4].map((i) => i / 4);
+
+  return (
+    <div className="eval-chart-card">
+      <div className="eval-chart-head">
+        <span className="section-title">{title}</span>
+      </div>
+      <svg
+        className="eval-chart-svg"
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={title}
+      >
+        {ticks.map((tick) => {
+          const xv = xMin + (xMax - xMin) * tick;
+          const yv = yMin + (yMax - yMin) * tick;
+          return (
+            <g key={tick}>
+              <line
+                x1={px(xv)}
+                y1={top}
+                x2={px(xv)}
+                y2={top + plotH}
+                className="eval-grid-line"
+              />
+              <line
+                x1={left}
+                y1={py(yv)}
+                x2={left + plotW}
+                y2={py(yv)}
+                className="eval-grid-line"
+              />
+              <text
+                x={px(xv)}
+                y={top + plotH + 14}
+                textAnchor="middle"
+                className="eval-axis-text"
+              >
+                {formatAxisNumber(xv)}
+              </text>
+              <text
+                x={left - 6}
+                y={py(yv) + 3}
+                textAnchor="end"
+                className="eval-axis-text"
+              >
+                {formatAxisNumber(yv)}
+              </text>
+            </g>
+          );
+        })}
+        {diagonal && (
+          <line
+            x1={px(xMin)}
+            y1={py(yMin)}
+            x2={px(xMax)}
+            y2={py(yMax)}
+            className="eval-diagonal"
+          />
+        )}
+        {zeroLine && (
+          <line
+            x1={left}
+            y1={py(0)}
+            x2={left + plotW}
+            y2={py(0)}
+            className="eval-diagonal"
+          />
+        )}
+        {valid.map((point, idx) => (
+          <circle
+            key={idx}
+            cx={px(point.x)}
+            cy={py(point.y)}
+            r={2.6}
+            className="eval-scatter-dot"
+          />
+        ))}
+        <text
+          x={left + plotW / 2}
+          y={height - 4}
+          textAnchor="middle"
+          className="eval-axis-label"
+        >
+          {xLabel}
+        </text>
+        <text
+          x={12}
+          y={top + plotH / 2}
+          textAnchor="middle"
+          transform={`rotate(-90 12 ${top + plotH / 2})`}
+          className="eval-axis-label"
+        >
+          {yLabel}
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+function EvaluationReport({ report }: { report: ModelEvaluation }) {
+  const { t } = useI18n();
+  const isClassification = report.task === "classification";
+  const matrix = report.confusion_matrix;
+  const perClass = report.per_class || [];
+  const importance = report.feature_importance || [];
+  const regressionPoints = report.regression?.points || [];
+
+  return (
+    <div className="eval-report">
+      <div className="eval-summary">
+        <span className="tag-chip">
+          {isClassification ? t("task.classification") : t("task.regression")}
+        </span>
+        <span className="muted small">
+          {t("model.evalSamples", { count: report.n_samples })}
+        </span>
+      </div>
+
+      <div className="eval-section">
+        <div className="section-title">{t("model.evalMetrics")}</div>
+        <EvalMetricChips report={report} />
+      </div>
+
+      {isClassification ? (
+        <>
+          <div className="eval-grid">
+            <CurveChart
+              title={t("model.rocCurve")}
+              curves={report.roc_curves || []}
+              xLabel="FPR"
+              yLabel="TPR"
+              diagonal
+              emptyText={t("model.rocEmpty")}
+            />
+            <CurveChart
+              title={t("model.prCurve")}
+              curves={report.pr_curves || []}
+              xLabel="Recall"
+              yLabel="Precision"
+              emptyText={t("model.prEmpty")}
+            />
+          </div>
+
+          <div className="eval-section">
+            <div className="section-title">{t("model.confusionMatrix")}</div>
+            {!matrix || !matrix.labels?.length || !matrix.matrix?.length ? (
+              <div className="muted small">{t("model.confusionMatrixEmpty")}</div>
+            ) : (
+              <div className="table-scroll eval-table-scroll">
+                <table className="preview-table eval-table eval-cm-table">
+                  <thead>
+                    <tr>
+                      <th>{t("model.cmCorner")}</th>
+                      {matrix.labels.map((label, idx) => (
+                        <th key={`${label}-${idx}`} title={label}>
+                          {label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {matrix.matrix.map((row, rowIdx) => (
+                      <tr key={`${matrix.labels[rowIdx] ?? rowIdx}-${rowIdx}`}>
+                        <td title={matrix.labels[rowIdx] ?? String(rowIdx)}>
+                          {matrix.labels[rowIdx] ?? rowIdx}
+                        </td>
+                        {row.map((count, colIdx) => (
+                          <td
+                            key={colIdx}
+                            className={rowIdx === colIdx ? "eval-cm-diag" : ""}
+                          >
+                            {count}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="eval-section">
+            <div className="section-title">{t("model.perClass")}</div>
+            {!perClass.length ? (
+              <div className="muted small">{t("model.perClassEmpty")}</div>
+            ) : (
+              <div className="table-scroll eval-table-scroll">
+                <table className="preview-table eval-table">
+                  <thead>
+                    <tr>
+                      <th>{t("model.colClass")}</th>
+                      <th>precision</th>
+                      <th>recall</th>
+                      <th>F1</th>
+                      <th>{t("model.colSupport")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {perClass.map((item, idx) => (
+                      <tr key={`${item.label}-${idx}`}>
+                        <td title={item.label}>{item.label}</td>
+                        <td>{formatMetricOrDash(item.precision)}</td>
+                        <td>{formatMetricOrDash(item.recall)}</td>
+                        <td>{formatMetricOrDash(item.f1)}</td>
+                        <td>{item.support}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="eval-grid">
+          <ScatterChart
+            title={t("model.regressionScatter")}
+            points={regressionPoints.map((point) => ({
+              x: Number(point.actual),
+              y: Number(point.predicted),
+            }))}
+            xLabel={t("model.axisActual")}
+            yLabel={t("model.axisPredicted")}
+            diagonal
+            emptyText={t("model.scatterEmpty")}
+          />
+          <ScatterChart
+            title={t("model.residualScatter")}
+            points={regressionPoints.map((point) => ({
+              x: Number(point.predicted),
+              y: Number(point.residual),
+            }))}
+            xLabel={t("model.axisPredicted")}
+            yLabel={t("model.axisResidual")}
+            zeroLine
+            emptyText={t("model.scatterEmpty")}
+          />
+        </div>
+      )}
+
+      <div className="eval-section">
+        <div className="section-title">{t("model.featureImportance")}</div>
+        {!importance.length ? (
+          <div className="muted small">{t("model.featureImportanceEmpty")}</div>
+        ) : (
+          <div className="model-importance">
+            {importance.map((item, idx) => {
+              const importanceValue = Number(item.importance);
+              const width = Number.isFinite(importanceValue)
+                ? Math.max(2, Math.min(100, importanceValue * 100))
+                : 2;
+              return (
+                <div className="importance-row" key={`${item.feature}-${idx}`}>
+                  <span className="importance-name">{item.feature}</span>
+                  <span className="importance-bar">
+                    <span className="importance-fill" style={{ width: `${width}%` }} />
+                  </span>
+                  <span className="importance-value">
+                    {Number.isFinite(importanceValue) ? importanceValue.toFixed(3) : "—"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function ModelsModal({
   models,
@@ -48,6 +618,8 @@ export default function ModelsModal({
   const [batchName, setBatchName] = useState("");
   const [batchErr, setBatchErr] = useState("");
   const [batchBusy, setBatchBusy] = useState(false);
+  const [detailTab, setDetailTab] = useState<"overview" | "evaluation">("overview");
+  const [evalState, setEvalState] = useState<EvalViewState | null>(null);
 
   const needle = query.trim().toLowerCase();
   const visible = needle
@@ -113,6 +685,29 @@ export default function ModelsModal({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.team_id]);
+
+  useEffect(() => {
+    if (detailTab !== "evaluation" || !selected) return;
+    const modelId = selected.id;
+    let cancelled = false;
+    setEvalState({ modelId, status: "loading" });
+    getModelEvaluation(modelId)
+      .then((report) => {
+        if (!cancelled) setEvalState({ modelId, status: "ready", report });
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        if (e instanceof ApiError && e.status === 404) {
+          setEvalState({ modelId, status: "notFound" });
+        } else {
+          setEvalState({ modelId, status: "error", error: errorMessage(e) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailTab, selected?.id]);
 
   async function loadServiceTokens() {
     if (!selected) return;
@@ -541,6 +1136,39 @@ console.log(await res.json());`
                     </button>
                   </div>
                 </div>
+                <div className="tabs-row model-detail-tabs">
+                  <button
+                    type="button"
+                    className={detailTab === "overview" ? "tab active" : "tab"}
+                    onClick={() => {
+                      setDetailTab("overview");
+                      setEvalState(null);
+                    }}
+                  >
+                    {t("model.tabOverview")}
+                  </button>
+                  <button
+                    type="button"
+                    className={detailTab === "evaluation" ? "tab active" : "tab"}
+                    onClick={() => setDetailTab("evaluation")}
+                  >
+                    {t("model.tabEvaluation")}
+                  </button>
+                </div>
+                {detailTab === "evaluation" ? (
+                  <div className="eval-report-wrap">
+                    {!evalState || evalState.modelId !== selected.id || evalState.status === "loading" ? (
+                      <div className="muted small">{t("common.loading")}</div>
+                    ) : evalState.status === "notFound" ? (
+                      <div className="muted small eval-empty">{t("model.evaluationEmpty")}</div>
+                    ) : evalState.status === "error" ? (
+                      <div className="box error">{evalState.error}</div>
+                    ) : (
+                      <EvaluationReport report={evalState.report} />
+                    )}
+                  </div>
+                ) : (
+                <>
                 {lineageOpen && (
                   <div className="lineage-panel">
                     <div className="section-heading">
@@ -870,6 +1498,8 @@ console.log(await res.json());`
                     <pre className="code-block">{jsCode}</pre>
                   </div>
                 </details>
+                </>
+                )}
               </div>
             )}
           </div>

@@ -19,6 +19,8 @@ All notable changes to ML Studio are documented in this file.
 - Worker runs use a dedicated process group and enforce `MLSTUDIO_RUN_TIMEOUT_SECONDS`; logs are bounded by `MLSTUDIO_MAX_LOG_BYTES` with rotation.
 
 ### Added
+- Detailed model evaluation reports (`GET /api/models/{id}/evaluation`): classification confusion matrix, per-class precision/recall/F1/support, ROC/PR curves with AUC; regression MAE/RMSE/R², predicted-vs-actual and residual points; native feature importance with permutation-importance fallback. Reports are stored in model metadata after an `evaluate` run, are strict JSON (finite values, capped curves/points), and do not fail a run if report generation is skipped. New evaluation tab in the models modal with inline SVG charts and tables; regression tests in `backend/tests/test_evaluation.py`.
+- Experiment comparison now allows selecting 2–5 runs, choosing which metrics appear in the side-by-side table, and enforces the selection limit in the UI.
 - GitHub Actions CI (backend tests, frontend type-check and build), multi-stage `Dockerfile`, `docker-compose.yml` with `/api/health` healthcheck and `.dockerignore`.
 - Backup and restore CLI: `python -m mlstudio.backup create --out <archive.tar.gz>` and `python -m mlstudio.backup restore <archive.tar.gz>`, with a consistent SQLite backup, model artifacts, optional checkpoints, manifest metadata and path-traversal protection.
 - Retention and cleanup: `python -m mlstudio.maintenance cleanup [--dry-run]` and `POST /api/maintenance/cleanup` (admin), configured by `MLSTUDIO_RUN_RETENTION_DAYS`, `MLSTUDIO_CACHE_MAX_GB` and `MLSTUDIO_MAX_LOG_BYTES`; active runs are preserved and cleanup results are audited. Admin UI button in the account modal.

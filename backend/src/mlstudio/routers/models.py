@@ -253,6 +253,17 @@ def build_router(app: FastAPI, ctx: AppContext) -> None:
                 pass
         return _jsonable(result)
 
+    @app.get("/api/models/{model_id}/evaluation", tags=["models"], summary="Отчёт об оценке модели")
+    def get_model_evaluation(model_id: str, request: Request) -> dict[str, Any]:
+        record = _model_for_user(request, model_id)
+        report = (record.get("meta") or {}).get("evaluation")
+        if not isinstance(report, dict):
+            raise HTTPException(
+                404,
+                "Отчёт об оценке модели не найден. Запустите пайплайн с блоком «Оценка модели».",
+            )
+        return _jsonable(report)
+
     @app.get("/api/models/{model_id}/lineage", tags=["models"], summary="Линия версий модели")
     def get_model_lineage(model_id: str, request: Request) -> dict[str, Any]:
         _model_for_user(request, model_id)

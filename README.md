@@ -93,8 +93,8 @@ See [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) for the latest audit and sc
 
 - **Projects**: create from templates (blank, classification, regression, cross-validation, tuning), rename, duplicate, search, filter by team, delete, move between teams with automatic transfer of unshared connections/models, JSON export/import (`mlstudio.project` v1), standalone Python export.
 - **Editor**: SQL and dataset file sources → transforms → train/evaluate/apply; undo/redo, localStorage draft autosave bound to project version, unsaved indicator, 409 conflict dialog, draft blocks excluded from validation, runs and export; row/column selection on edges; drafts and runs cached by fingerprint; checkpoints; previews with column profiles, CSV download and "save node result as dataset".
-- **Runs**: whole graph or up to a selected node, cancel, re-read sources, history, metric comparison, experiment table/chart with CSV export, run script and worker log download, timeout and log rotation.
-- **Models**: 32 sklearn regressors/classifiers, stacking/voting ensembles, cross-validation (`cross_validate`), grid/random hyperparameter tuning (`tune_model`), fine-tuning (`partial_fit`, `warm_start`, `refit`), feature importance, saved model library, versions/stages (`development`/`staging`/`production`) with lineage, REST prediction and CSV/JSONL batch inference, service tokens.
+- **Runs**: whole graph or up to a selected node, cancel, re-read sources, history, metric comparison, side-by-side comparison of 2–5 experiments with metric selection, chart with CSV export, run script and worker log download, timeout and log rotation.
+- **Models**: 32 sklearn regressors/classifiers, stacking/voting ensembles, cross-validation (`cross_validate`), grid/random hyperparameter tuning (`tune_model`), fine-tuning (`partial_fit`, `warm_start`, `refit`), feature importance (native or permutation fallback), detailed evaluation report (confusion matrix, per-class metrics, ROC/PR curves, residuals), saved model library, versions/stages (`development`/`staging`/`production`) with lineage, REST prediction and CSV/JSONL batch inference, service tokens.
 - **Data**: dataset library (CSV/Parquet upload, preview, delete, save node output), `file_source` block, one-hot encoding, rule-based missing value filling, stratified split, duplicate removal, column rename/casting.
 - **Scheduling**: cron schedules with IANA timezones, manual run now, history, scheduler heartbeat warning; batch scoring jobs with dataset results and optional SQL table write.
 - **Collaboration**: teams and roles, team invitations, project comments, project activity feed, audit log, RU/EN interface, four UI themes (dark, light, warm, cold), dashboard with recent projects, runs and models.
@@ -114,7 +114,7 @@ Regression: LinearRegression, Ridge, Lasso, ElasticNet, SGDRegressor, HuberRegre
 
 Classification: LogisticRegression, SGDClassifier, DecisionTreeClassifier, RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier, HistGradientBoostingClassifier, AdaBoostClassifier, KNeighborsClassifier, SVC, LinearSVC, GaussianNB, MLPClassifier, LDA, QDA.
 
-Metrics: accuracy, precision, recall, F1, ROC-AUC; RMSE, MAE, R².
+Metrics: accuracy, precision, recall, F1, ROC-AUC; RMSE, MAE, R². The evaluation report also includes a confusion matrix, per-class metrics, ROC/PR curve points, regression residuals and feature importance; it is available at `GET /api/models/<model_id>/evaluation` after an `evaluate` run.
 
 ## API
 
